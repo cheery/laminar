@@ -1,0 +1,15 @@
+# Local reference material (never commit or cite by path)
+papers/
+
+# Build and language toolchains
+/target/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Editor and OS swap files
+*.swp
+*~
+.DS_Store

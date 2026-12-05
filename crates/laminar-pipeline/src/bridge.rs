@@ -124,6 +124,7 @@ pub fn canonicalize_flow_lpvm(flow: &FlowModule, module: &mut LpvmModule) {
     }
 
     canonicalize_zippers(module);
+    canonicalize_closures_and_shared(module);
 
     for proc_ir in &mut module.procs {
         simplify_local_pair_roundtrips(proc_ir);
@@ -901,6 +902,506 @@ fn make_move_or_copy_goal(src: LpvmVal, dst: TypedReg) -> LpvmGoal {
         op: op.to_string(),
         inputs: vec![src],
         outputs: vec![dst],
+    }
+}
+
+// ============================================================================
+// First-Class Closure (`Fn(...)`) & `!T` (`promote_shared`) Defunctionalization
+// ============================================================================
+
+#[derive(Clone, Debug)]
+struct ClosSitePlan {
+    site_id: usize,
+    fn_key: String,
+    cap_tys: Vec<PlainType>,
+}
+
+fn canonicalize_closures_and_shared(module: &mut LpvmModule) {
+    let mut raw_sites: BTreeMap<usize, (String, usize)> = BTreeMap::new();
+    for proc_ir in &module.procs {
+        collect_pack_clos_sites(&proc_ir.body, &mut raw_sites);
+    }
+
+    let body_inputs_by_site: BTreeMap<usize, Vec<PlainType>> = module
+        .procs
+        .iter()
+        .filter_map(|p| {
+            let sid = p
+                .name
+                .strip_prefix("clos_")?
+                .strip_suffix("_body")?
+                .parse::<usize>()
+                .ok()?;
+            Some((sid, p.inputs.iter().map(|r| r.ty.clone()).collect()))
+        })
+        .collect();
+
+    let mut fn_reprs: BTreeMap<String, PlainType> = BTreeMap::new();
+    let mut site_plans: BTreeMap<usize, ClosSitePlan> = BTreeMap::new();
+
+    // Process sites in creation order so nested closure captures resolve cleanly.
+    for (&site_id, (fn_key, cap_arity)) in &raw_sites {
+        let raw_caps = body_inputs_by_site
+            .get(&site_id)
+            .map(|ins| ins[..(*cap_arity).min(ins.len())].to_vec())
+            .unwrap_or_default();
+        let resolved_caps: Vec<PlainType> = raw_caps
+            .iter()
+            .map(|t| rewrite_fn_and_shared_ty(t, &fn_reprs))
+            .collect();
+        site_plans.insert(
+            site_id,
+            ClosSitePlan {
+                site_id,
+                fn_key: fn_key.clone(),
+                cap_tys: resolved_caps,
+            },
+        );
+
+        // Recompute `fn_reprs[fn_key]` over all sites seen so far for `fn_key`:
+        let group_caps: Vec<Vec<PlainType>> = site_plans
+            .values()
+            .filter(|sp| &sp.fn_key == fn_key)
+            .map(|sp| sp.cap_tys.clone())
+            .collect();
+        fn_reprs.insert(fn_key.clone(), closure_group_repr_ty(&group_caps));
+    }
+
+    let mut groups_by_fn: BTreeMap<String, Vec<ClosSitePlan>> = BTreeMap::new();
+    for sp in site_plans.values() {
+        groups_by_fn
+            .entry(sp.fn_key.clone())
+            .or_default()
+            .push(sp.clone());
+    }
+
+    // Rewrite `apply_clos_*` dispatch procedures before erasing `Fn(...)` types on their head input.
+    for proc_ir in &mut module.procs {
+        if proc_ir.name.starts_with("apply_clos_") {
+            if let Some(clos_in) = proc_ir.inputs.first().cloned() {
+                let fn_key = clos_in.ty.to_string();
+                if let Some(group) = groups_by_fn.get(&fn_key) {
+                    let repr_ty = fn_reprs[&fn_key].clone();
+                    let param_in = proc_ir.inputs.get(1).cloned();
+                    let disp_outs: Vec<TypedReg> = proc_ir
+                        .outputs
+                        .iter()
+                        .map(|r| TypedReg::new(r.name.clone(), rewrite_fn_and_shared_ty(&r.ty, &fn_reprs)))
+                        .collect();
+                    let mut fresh = 0usize;
+                    let clos_head = TypedReg::new(clos_in.name, repr_ty);
+                    proc_ir.body = build_ground_clos_dispatch(
+                        group,
+                        0,
+                        &clos_head,
+                        param_in.as_ref(),
+                        &disp_outs,
+                        &mut fresh,
+                    );
+                }
+            }
+        }
+    }
+
+    // Rewrite all `Fn(...)` and unrestricted `!T` types across every procedure.
+    for proc_ir in &mut module.procs {
+        for r in &mut proc_ir.inputs {
+            r.ty = rewrite_fn_and_shared_ty(&r.ty, &fn_reprs);
+        }
+        for r in &mut proc_ir.outputs {
+            r.ty = rewrite_fn_and_shared_ty(&r.ty, &fn_reprs);
+        }
+        rewrite_fn_and_shared_in_body(&mut proc_ir.body, &fn_reprs);
+    }
+
+    // Lower `pack_clos_<id>`, `promote_shared`, and `unshare_clos` in all procedure bodies.
+    for proc_ir in &mut module.procs {
+        let mut fresh_idx = max_numeric_suffix_in_proc(proc_ir) + 1;
+        rewrite_clos_ops_in_body(&mut proc_ir.body, &site_plans, &groups_by_fn, &mut fresh_idx);
+    }
+}
+
+fn collect_pack_clos_sites(body: &LpvmBody, out: &mut BTreeMap<usize, (String, usize)>) {
+    for goal in &body.goals {
+        if let LpvmGoal::PrimOp {
+            op,
+            inputs,
+            outputs,
+        } = goal
+        {
+            if let Some(id_str) = op.strip_prefix("pack_clos_") {
+                if let (Ok(sid), Some(clos_out)) = (id_str.parse::<usize>(), outputs.first()) {
+                    out.insert(sid, (clos_out.ty.to_string(), inputs.len()));
+                }
+            }
+        }
+    }
+    if let LpvmEnd::SwitchCmp {
+        on_true, on_false, ..
+    } = &body.end
+    {
+        collect_pack_clos_sites(on_true, out);
+        collect_pack_clos_sites(on_false, out);
+    }
+}
+
+fn cap_tuple_ty(caps: &[PlainType]) -> PlainType {
+    match caps {
+        [] => PlainType::int(),
+        [single] => single.clone(),
+        [first, rest @ ..] => PlainType::tensor(first.clone(), cap_tuple_ty(rest)),
+    }
+}
+
+fn closure_group_repr_ty(group_caps: &[Vec<PlainType>]) -> PlainType {
+    match group_caps {
+        [] => PlainType::int(),
+        [single] => cap_tuple_ty(single),
+        [first, rest @ ..] => PlainType::sum(cap_tuple_ty(first), closure_group_repr_ty(rest)),
+    }
+}
+
+fn rewrite_fn_and_shared_ty(ty: &PlainType, fn_reprs: &BTreeMap<String, PlainType>) -> PlainType {
+    match ty {
+        PlainType::Fn { .. } => fn_reprs
+            .get(&ty.to_string())
+            .cloned()
+            .unwrap_or_else(PlainType::int),
+        PlainType::Tensor(a, b) => PlainType::tensor(
+            rewrite_fn_and_shared_ty(a, fn_reprs),
+            rewrite_fn_and_shared_ty(b, fn_reprs),
+        ),
+        PlainType::Sum(a, b) => PlainType::sum(
+            rewrite_fn_and_shared_ty(a, fn_reprs),
+            rewrite_fn_and_shared_ty(b, fn_reprs),
+        ),
+        PlainType::Shared(inner) => {
+            let r_inner = rewrite_fn_and_shared_ty(inner, fn_reprs);
+            if r_inner.is_unrestricted() {
+                r_inner
+            } else {
+                PlainType::shared(r_inner)
+            }
+        }
+        PlainType::Resource(_) | PlainType::Scalar(_) | PlainType::Empty => ty.clone(),
+    }
+}
+
+fn rewrite_fn_and_shared_in_body(body: &mut LpvmBody, fn_reprs: &BTreeMap<String, PlainType>) {
+    for goal in &mut body.goals {
+        match goal {
+            LpvmGoal::PrimOp { outputs, .. } | LpvmGoal::Call { outputs, .. } => {
+                for r in outputs {
+                    r.ty = rewrite_fn_and_shared_ty(&r.ty, fn_reprs);
+                }
+            }
+            LpvmGoal::AssertCmp { .. } => {}
+            LpvmGoal::InspectTag {
+                tag_out, sum_out, ..
+            } => {
+                tag_out.ty = rewrite_fn_and_shared_ty(&tag_out.ty, fn_reprs);
+                sum_out.ty = rewrite_fn_and_shared_ty(&sum_out.ty, fn_reprs);
+            }
+            LpvmGoal::UnpackInl { out: Some(r), .. }
+            | LpvmGoal::UnpackInr { out: Some(r), .. }
+            | LpvmGoal::PackInl { sum_out: r, .. }
+            | LpvmGoal::PackInr { sum_out: r, .. }
+            | LpvmGoal::PackPair { pair_out: r, .. } => {
+                r.ty = rewrite_fn_and_shared_ty(&r.ty, fn_reprs);
+            }
+            LpvmGoal::UnpackInl { out: None, .. } | LpvmGoal::UnpackInr { out: None, .. } => {}
+            LpvmGoal::UnpackPair {
+                left_out,
+                right_out,
+                ..
+            } => {
+                left_out.ty = rewrite_fn_and_shared_ty(&left_out.ty, fn_reprs);
+                right_out.ty = rewrite_fn_and_shared_ty(&right_out.ty, fn_reprs);
+            }
+        }
+    }
+    if let LpvmEnd::SwitchCmp {
+        on_true, on_false, ..
+    } = &mut body.end
+    {
+        rewrite_fn_and_shared_in_body(on_true, fn_reprs);
+        rewrite_fn_and_shared_in_body(on_false, fn_reprs);
+    }
+}
+
+fn rewrite_clos_ops_in_body(
+    body: &mut LpvmBody,
+    site_plans: &BTreeMap<usize, ClosSitePlan>,
+    groups_by_fn: &BTreeMap<String, Vec<ClosSitePlan>>,
+    fresh_idx: &mut usize,
+) {
+    let mut new_goals = Vec::with_capacity(body.goals.len());
+    for goal in std::mem::take(&mut body.goals) {
+        match goal {
+            LpvmGoal::PrimOp {
+                op,
+                inputs,
+                outputs,
+            } if op.starts_with("pack_clos_") && outputs.len() == 1 => {
+                let sid = op
+                    .strip_prefix("pack_clos_")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .expect("valid site_id");
+                let plan = &site_plans[&sid];
+                let group = &groups_by_fn[&plan.fn_key];
+                let pos = group
+                    .iter()
+                    .position(|sp| sp.site_id == sid)
+                    .expect("site in group");
+                let group_caps: Vec<Vec<PlainType>> =
+                    group.iter().map(|sp| sp.cap_tys.clone()).collect();
+                emit_pack_clos_goals(
+                    &inputs,
+                    &plan.cap_tys,
+                    pos,
+                    &group_caps,
+                    outputs[0].clone(),
+                    fresh_idx,
+                    &mut new_goals,
+                );
+            }
+            LpvmGoal::PrimOp {
+                op,
+                inputs,
+                outputs,
+            } if (op == "promote_shared" || op == "unshare_clos") && outputs.len() == 1 => {
+                if inputs.is_empty() {
+                    new_goals.push(LpvmGoal::PrimOp {
+                        op: "const_int".to_string(),
+                        inputs: vec![LpvmVal::IntLit(0)],
+                        outputs,
+                    });
+                } else {
+                    new_goals.push(make_move_or_copy_goal(
+                        inputs[0].clone(),
+                        outputs[0].clone(),
+                    ));
+                }
+            }
+            other => new_goals.push(other),
+        }
+    }
+    body.goals = new_goals;
+
+    if let LpvmEnd::SwitchCmp {
+        on_true, on_false, ..
+    } = &mut body.end
+    {
+        rewrite_clos_ops_in_body(on_true, site_plans, groups_by_fn, fresh_idx);
+        rewrite_clos_ops_in_body(on_false, site_plans, groups_by_fn, fresh_idx);
+    }
+}
+
+fn emit_pack_clos_goals(
+    cap_vals: &[LpvmVal],
+    cap_tys: &[PlainType],
+    pos: usize,
+    group_caps: &[Vec<PlainType>],
+    clos_out: TypedReg,
+    fresh_idx: &mut usize,
+    goals: &mut Vec<LpvmGoal>,
+) {
+    let m = group_caps.len();
+    let tuple_ty = cap_tuple_ty(cap_tys);
+
+    // If `m == 1`, write directly into `clos_out` when possible:
+    if m == 1 {
+        emit_pack_tuple_into(cap_vals, cap_tys, clos_out, fresh_idx, goals);
+        return;
+    }
+
+    let cap_reg = TypedReg::new(format!("_clos_cap_{}", *fresh_idx), tuple_ty);
+    *fresh_idx += 1;
+    emit_pack_tuple_into(cap_vals, cap_tys, cap_reg.clone(), fresh_idx, goals);
+
+    // Inject `cap_reg` at `pos` into `S_0 = T_0 ⊕ (T_1 ⊕ ... ⊕ T_{m-1})`:
+    let mut cur_val = LpvmVal::Reg(cap_reg.name);
+    if pos + 1 < m {
+        let sum_at_pos = closure_group_repr_ty(&group_caps[pos..]);
+        let dst = if pos == 0 {
+            clos_out.clone()
+        } else {
+            let r = TypedReg::new(format!("_clos_sum_{}", *fresh_idx), sum_at_pos);
+            *fresh_idx += 1;
+            r
+        };
+        goals.push(LpvmGoal::PackInl {
+            in_val: Some(cur_val),
+            sum_out: dst.clone(),
+        });
+        cur_val = LpvmVal::Reg(dst.name);
+    }
+
+    for k in (0..pos).rev() {
+        let sum_at_k = closure_group_repr_ty(&group_caps[k..]);
+        let dst = if k == 0 {
+            clos_out.clone()
+        } else {
+            let r = TypedReg::new(format!("_clos_sum_{}", *fresh_idx), sum_at_k);
+            *fresh_idx += 1;
+            r
+        };
+        goals.push(LpvmGoal::PackInr {
+            in_val: Some(cur_val),
+            sum_out: dst.clone(),
+        });
+        cur_val = LpvmVal::Reg(dst.name);
+    }
+}
+
+fn emit_pack_tuple_into(
+    vals: &[LpvmVal],
+    tys: &[PlainType],
+    dst: TypedReg,
+    fresh_idx: &mut usize,
+    goals: &mut Vec<LpvmGoal>,
+) {
+    match (vals, tys) {
+        ([], []) => {
+            goals.push(LpvmGoal::PrimOp {
+                op: "const_int".to_string(),
+                inputs: vec![LpvmVal::IntLit(0)],
+                outputs: vec![dst],
+            });
+        }
+        ([v], [_]) => {
+            match v {
+                LpvmVal::IntLit(n) => goals.push(LpvmGoal::PrimOp {
+                    op: "const_int".to_string(),
+                    inputs: vec![LpvmVal::IntLit(*n)],
+                    outputs: vec![dst],
+                }),
+                LpvmVal::BoolLit(b) => goals.push(LpvmGoal::PrimOp {
+                    op: "const_bool".to_string(),
+                    inputs: vec![LpvmVal::BoolLit(*b)],
+                    outputs: vec![dst],
+                }),
+                reg_v => goals.push(make_move_or_copy_goal(reg_v.clone(), dst)),
+            }
+        }
+        ([v_head, v_rest @ ..], [_t_head, t_rest @ ..]) => {
+            let rest_ty = cap_tuple_ty(t_rest);
+            let rest_reg = TypedReg::new(format!("_clos_tup_{}", *fresh_idx), rest_ty);
+            *fresh_idx += 1;
+            emit_pack_tuple_into(v_rest, t_rest, rest_reg.clone(), fresh_idx, goals);
+            goals.push(LpvmGoal::PackPair {
+                left: v_head.clone(),
+                right: LpvmVal::Reg(rest_reg.name),
+                pair_out: dst,
+            });
+        }
+        _ => unreachable!("capture value/type arity matched"),
+    }
+}
+
+fn build_ground_clos_dispatch(
+    group: &[ClosSitePlan],
+    idx: usize,
+    clos_reg: &TypedReg,
+    param_in: Option<&TypedReg>,
+    disp_outputs: &[TypedReg],
+    fresh: &mut usize,
+) -> LpvmBody {
+    let site = &group[idx];
+    if idx + 1 == group.len() {
+        let mut goals = Vec::new();
+        let cap_vals = emit_unpack_tuple(&clos_reg.name, &site.cap_tys, fresh, &mut goals);
+        let mut call_inputs = cap_vals;
+        if let Some(p_reg) = param_in {
+            call_inputs.push(LpvmVal::Reg(p_reg.name.clone()));
+        }
+        goals.push(LpvmGoal::Call {
+            callee: format!("clos_{}_body", site.site_id),
+            inputs: call_inputs,
+            outputs: disp_outputs.to_vec(),
+        });
+        return LpvmBody::done(goals);
+    }
+
+    let tag_reg = TypedReg::new(format!("_ctag_{}", *fresh), PlainType::int());
+    let mid_reg = TypedReg::new(format!("_cmid_{}", *fresh), clos_reg.ty.clone());
+    let left_ty = cap_tuple_ty(&site.cap_tys);
+    let left_reg = TypedReg::new(format!("_cleft_{}", *fresh), left_ty);
+    let rest_caps: Vec<Vec<PlainType>> = group[(idx + 1)..]
+        .iter()
+        .map(|sp| sp.cap_tys.clone())
+        .collect();
+    let right_ty = closure_group_repr_ty(&rest_caps);
+    let right_reg = TypedReg::new(format!("_cright_{}", *fresh), right_ty);
+    *fresh += 1;
+
+    let mut true_goals = vec![LpvmGoal::UnpackInl {
+        sum_in: mid_reg.name.clone(),
+        out: Some(left_reg.clone()),
+    }];
+    let cap_vals = emit_unpack_tuple(&left_reg.name, &site.cap_tys, fresh, &mut true_goals);
+    let mut call_inputs = cap_vals;
+    if let Some(p_reg) = param_in {
+        call_inputs.push(LpvmVal::Reg(p_reg.name.clone()));
+    }
+    true_goals.push(LpvmGoal::Call {
+        callee: format!("clos_{}_body", site.site_id),
+        inputs: call_inputs,
+        outputs: disp_outputs.to_vec(),
+    });
+
+    let mut false_sub = build_ground_clos_dispatch(
+        group,
+        idx + 1,
+        &right_reg,
+        param_in,
+        disp_outputs,
+        fresh,
+    );
+    false_sub.goals.insert(
+        0,
+        LpvmGoal::UnpackInr {
+            sum_in: mid_reg.name.clone(),
+            out: Some(right_reg),
+        },
+    );
+
+    LpvmBody::switch_cmp(
+        vec![LpvmGoal::InspectTag {
+            sum_in: clos_reg.name.clone(),
+            tag_out: tag_reg.clone(),
+            sum_out: mid_reg,
+        }],
+        CmpOp::Eq,
+        LpvmVal::Reg(tag_reg.name),
+        LpvmVal::IntLit(0),
+        LpvmBody::done(true_goals),
+        false_sub,
+    )
+}
+
+fn emit_unpack_tuple(
+    tuple_reg_name: &str,
+    tys: &[PlainType],
+    fresh: &mut usize,
+    goals: &mut Vec<LpvmGoal>,
+) -> Vec<LpvmVal> {
+    match tys {
+        [] => Vec::new(),
+        [_] => vec![LpvmVal::Reg(tuple_reg_name.to_string())],
+        [t_head, t_rest @ ..] => {
+            let l_reg = TypedReg::new(format!("_ccap_{}", *fresh), t_head.clone());
+            let r_reg = TypedReg::new(format!("_crest_{}", *fresh), cap_tuple_ty(t_rest));
+            *fresh += 1;
+            goals.push(LpvmGoal::UnpackPair {
+                pair_in: tuple_reg_name.to_string(),
+                left_out: l_reg.clone(),
+                right_out: r_reg.clone(),
+            });
+            let mut out = vec![LpvmVal::Reg(l_reg.name)];
+            out.extend(emit_unpack_tuple(&r_reg.name, t_rest, fresh, goals));
+            out
+        }
     }
 }
 
@@ -1983,9 +2484,11 @@ fn synthesize_scalar_bool_op(
 /// Builds the extended [`PrimRegistry`] used by `laminar-verify` (`Oct_≠` + DCE),
 /// augmenting `PrimRegistry::with_builtins()` with zipper destructors, linear
 /// buffer finalizers (`freeze_buf`, `checksum_and_free`), list constructors,
-/// and user-declared external procedures.
+/// and user-declared external procedures (including optional `extern proc` contracts).
 pub fn build_pipeline_prim_registry(
     externs: &[(String, Vec<PlainType>, Vec<PlainType>)],
+    extern_decls: &[ExternProcDecl],
+    contracts_map: &BTreeMap<String, ProcContracts>,
 ) -> PrimRegistry {
     let mut reg = PrimRegistry::with_builtins();
 
@@ -2091,6 +2594,11 @@ pub fn build_pipeline_prim_registry(
         effect_class: PrimEffectClass::Pure,
     });
 
+    let ext_by_name: BTreeMap<&str, &ExternProcDecl> = extern_decls
+        .iter()
+        .map(|e| (e.name.as_str(), e))
+        .collect();
+
     // Register user-declared externs without overwriting rich built-in specs.
     for (name, ins, outs) in externs {
         if reg.get(name).is_some() || name == "alloc_buf" {
@@ -2102,17 +2610,58 @@ pub fn build_pipeline_prim_registry(
         } else {
             PrimEffectClass::Pure
         };
+        let in_names: Vec<String> = (0..ins.len()).map(|i| format!("in_{i}")).collect();
+        let out_names: Vec<String> = (0..outs.len()).map(|j| format!("out_{j}")).collect();
+
+        let (requires, ensures) = match (
+            contracts_map.get(name.as_str()),
+            ext_by_name.get(name.as_str()),
+        ) {
+            (Some(raw_c), Some(&ext_decl)) => {
+                let resolved = resolve_contracts_for_extern(raw_c, ext_decl, ins, outs);
+                (resolved.requires, resolved.ensures)
+            }
+            _ => (vec![], vec![]),
+        };
+
         reg.register(PrimSpec {
             name: name.clone(),
-            inputs: (0..ins.len()).map(|i| format!("in_{i}")).collect(),
-            outputs: (0..outs.len()).map(|j| format!("out_{j}")).collect(),
-            requires: vec![],
-            ensures: vec![],
+            inputs: in_names,
+            outputs: out_names,
+            requires,
+            ensures,
             effect_class,
         });
     }
 
     reg
+}
+
+fn resolve_contracts_for_extern(
+    contracts: &ProcContracts,
+    ext: &ExternProcDecl,
+    ins: &[PlainType],
+    outs: &[PlainType],
+) -> ProcContracts {
+    let inputs: Vec<TypedReg> = ins
+        .iter()
+        .enumerate()
+        .map(|(i, ty)| TypedReg::new(format!("in_{i}"), ty.clone()))
+        .collect();
+    let outputs: Vec<TypedReg> = outs
+        .iter()
+        .enumerate()
+        .map(|(j, ty)| TypedReg::new(format!("out_{j}"), ty.clone()))
+        .collect();
+    let synth_proc = LpvmProc::new(ext.name.clone(), inputs, outputs, LpvmBody::done(vec![]));
+    let synth_flow = FlowProcDecl {
+        name: ext.name.clone(),
+        params: ext.params.clone(),
+        ret: ext.ret.clone(),
+        body: laminar_flow::FlowBody::Plain(laminar_flow::Expr::unit(ext.span.clone())),
+        span: ext.span.clone(),
+    };
+    resolve_contracts_for_proc(contracts, &synth_proc, Some(&synth_flow))
 }
 
 /// Resolves canonical parameter/output aliases inside `contracts` onto the

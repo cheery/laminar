@@ -244,7 +244,12 @@ pub fn compile_and_verify(
 
     // Stage 3: Unified `LPVM_L` Module Assembly & Contract Attachment.
     let mut merged = merge_lpvm_procs(flow_lpvm.procs, reactor_procs)?;
-    attach_proc_contracts(&mut merged, &unit.flow.procs, &unit.proc_contracts)?;
+    attach_proc_contracts(
+        &mut merged,
+        &unit.flow.procs,
+        &unit.flow.externs,
+        &unit.proc_contracts,
+    )?;
 
     // Stage 4: Pre-Optimization Translation Validation via `laminar-lpvm`.
     laminar_lpvm::verify_module(&merged, &extern_sigs)?;
@@ -252,7 +257,11 @@ pub fn compile_and_verify(
 
     // Stage 5: Horn Safety Verification (`Oct_≠`), Assertion Erasure & 2-Phase DCE.
     let final_lpvm = if opts.verify_horn {
-        let prim_registry = build_pipeline_prim_registry(&raw_extern_tuples);
+        let prim_registry = build_pipeline_prim_registry(
+            &raw_extern_tuples,
+            &unit.flow.externs,
+            &unit.proc_contracts,
+        );
         let effective_roots = compute_effective_roots(unit, step_proc_name.as_deref());
         let root_refs: Vec<&str> = effective_roots.iter().map(String::as_str).collect();
         let optimized = laminar_verify::verify_and_optimize_with_registry(
@@ -382,6 +391,7 @@ fn merge_lpvm_procs(
 fn attach_proc_contracts(
     module: &mut LpvmModule,
     flow_procs: &[FlowProcDecl],
+    flow_externs: &[ExternProcDecl],
     contracts_map: &BTreeMap<String, ProcContracts>,
 ) -> Result<(), Vec<Diagnostic>> {
     if contracts_map.is_empty() {
@@ -392,9 +402,13 @@ fn attach_proc_contracts(
         .iter()
         .map(|d| (d.name.as_str(), d))
         .collect();
+    let extern_names: BTreeSet<&str> = flow_externs.iter().map(|e| e.name.as_str()).collect();
     let mut diags = Vec::new();
 
     for (target_name, raw_contracts) in contracts_map {
+        if extern_names.contains(target_name.as_str()) {
+            continue;
+        }
         // Direct match (`foo`, `foo_get`, `foo_put`, `step_tag_<root>`, `react_<r>`),
         // or lens-returning `FlowProcDecl` `<name>` mapping onto `<name>_get`.
         let get_fallback = format!("{target_name}_get");

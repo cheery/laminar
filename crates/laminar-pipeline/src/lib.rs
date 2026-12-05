@@ -1455,4 +1455,366 @@ mod tests {
         .expect_err("Flow/Reactor procedure collision must fail with E-LPVM-REDEF");
         assert_eq!(dup_diags[0].code, E_LPVM_REDEF);
     }
+
+    #[test]
+    fn bug_002_carrier_preserving_startup_reaction_executes_at_origin() {
+        let buf = PlainType::resource("Buf");
+        let f = "retry_worker.lam";
+
+        let externs = vec![
+            ExternProcDecl::plain(
+                "alloc_buf",
+                vec![ProcParam::value("seed", PlainType::int(), pt(f, 1, 23))],
+                buf.clone(),
+                pt(f, 1, 1),
+            ),
+            ExternProcDecl::plain(
+                "append_int",
+                vec![
+                    ProcParam::borrow("b", buf.clone(), pt(f, 2, 24)),
+                    ProcParam::value("x", PlainType::int(), pt(f, 2, 36)),
+                ],
+                PlainType::unit(),
+                pt(f, 2, 1),
+            ),
+            ExternProcDecl::plain(
+                "checksum_and_free",
+                vec![ProcParam::value("b", buf.clone(), pt(f, 3, 31))],
+                PlainType::int(),
+                pt(f, 3, 1),
+            ),
+        ];
+
+        let mut worker = ReactorDecl::new("RetryWorker", pt(f, 5, 1));
+        worker.state = Some(StateDecl::with_init("attempts", PlainType::int(), pt(f, 6, 3)));
+        worker
+            .outputs
+            .push(PortDecl::new("done", PlainType::int(), pt(f, 7, 3)));
+        worker.actions.push(
+            ActionDecl::logical("retry", buf.clone(), pt(f, 8, 3))
+                .with_min_delay(0)
+                .with_min_spacing(0)
+                .with_policy(SpacingPolicy::Defer),
+        );
+
+        worker.reactions.push(ReactionDecl {
+            name: "boot".into(),
+            priority: Priority::Ordered(1),
+            state_flow: Some(FlowType::invariant(PlainType::int())),
+            triggers: vec![TriggerBinding::startup(pt(f, 12, 17))],
+            sources: vec![],
+            effects: vec![],
+            actions: vec![ActionCapBinding::new("retry", pt(f, 13, 17))],
+            body: ReactionBody::with_state_in(
+                "att_0",
+                ReactionBlock::done(vec![
+                    ReactionOp::PrimOp {
+                        op: "alloc_buf".into(),
+                        inputs: vec![LpvmVal::IntLit(10)],
+                        outputs: vec![TypedReg::new("b_0", buf.clone())],
+                        span: pt(f, 15, 5),
+                    },
+                    ReactionOp::WriteState {
+                        val: LpvmVal::IntLit(1),
+                        span: pt(f, 16, 5),
+                    },
+                    ReactionOp::ScheduleAction {
+                        action: "retry".into(),
+                        delay: LpvmVal::IntLit(0),
+                        payload: Some(LpvmVal::reg("b_0")),
+                        span: pt(f, 17, 5),
+                    },
+                ]),
+            ),
+            span: pt(f, 10, 3),
+        });
+
+        worker.reactions.push(ReactionDecl {
+            name: "step".into(),
+            priority: Priority::Ordered(2),
+            state_flow: Some(FlowType::invariant(PlainType::int())),
+            triggers: vec![TriggerBinding::action("b_in", "retry", pt(f, 22, 17))],
+            sources: vec![],
+            effects: vec![EffectBinding::new(PortRef::local("done"), pt(f, 23, 17))],
+            actions: vec![ActionCapBinding::new("retry", pt(f, 24, 17))],
+            body: ReactionBody::with_state_in(
+                "att_0",
+                ReactionBlock::switch_cmp(
+                    vec![ReactionOp::PrimOp {
+                        op: "append_int".into(),
+                        inputs: vec![LpvmVal::reg("b_in"), LpvmVal::reg("att_0")],
+                        outputs: vec![TypedReg::new("b_1", buf)],
+                        span: pt(f, 26, 5),
+                    }],
+                    CmpOp::Ge,
+                    LpvmVal::reg("att_0"),
+                    LpvmVal::IntLit(3),
+                    ReactionBlock::done(vec![
+                        ReactionOp::PrimOp {
+                            op: "checksum_and_free".into(),
+                            inputs: vec![LpvmVal::reg("b_1")],
+                            outputs: vec![TypedReg::new("tot_0", PlainType::int())],
+                            span: pt(f, 28, 7),
+                        },
+                        ReactionOp::SetSharedPort {
+                            port: PortRef::local("done"),
+                            val: Some(LpvmVal::reg("tot_0")),
+                            span: pt(f, 29, 7),
+                        },
+                    ]),
+                    ReactionBlock::done(vec![
+                        ReactionOp::PrimOp {
+                            op: "add_int".into(),
+                            inputs: vec![LpvmVal::reg("att_0"), LpvmVal::IntLit(1)],
+                            outputs: vec![TypedReg::new("att_1", PlainType::int())],
+                            span: pt(f, 31, 7),
+                        },
+                        ReactionOp::WriteState {
+                            val: LpvmVal::reg("att_1"),
+                            span: pt(f, 31, 7),
+                        },
+                        ReactionOp::ScheduleAction {
+                            action: "retry".into(),
+                            delay: LpvmVal::IntLit(0),
+                            payload: Some(LpvmVal::reg("b_1")),
+                            span: pt(f, 32, 7),
+                        },
+                    ]),
+                    pt(f, 27, 5),
+                ),
+            ),
+            span: pt(f, 20, 3),
+        });
+
+        let unit = ProgramUnit::from_flow(FlowModule::new(externs, vec![]))
+            .with_reactors(ReactorModule::new(vec![worker], "RetryWorker"));
+        let artifact = compile_and_verify(&unit, &CompileOptions::new())
+            .expect("RetryWorker with startup reaction must compile and validate");
+
+        let mut sim = ReactorSim::with_default_states(&artifact, DEFAULT_STEP_BUDGET)
+            .expect("default attempts = 0")
+            .with_max_tag_steps(5);
+        let trace = sim
+            .run_timed(vec![(Tag::ORIGIN, vec![])])
+            .expect("RetryWorker must step (0, 0)..(0, 3)");
+
+        assert_eq!(trace.steps.len(), 4);
+        assert_eq!(trace.steps.last().unwrap().tag, Tag::new(0, 3));
+        assert_eq!(trace.final_state, vec![RtVal::Int(3)]);
+        assert_eq!(
+            trace.steps.last().unwrap().root_outputs,
+            vec![port_present(RtVal::Int(16))]
+        );
+        assert!(trace.steps.last().unwrap().exec_trace.live_bufs.is_empty());
+    }
+
+    #[test]
+    fn bug_003_extern_proc_contracts_resolve_onto_prim_registry() {
+        let f = "extern_contract.lam";
+        let buf = PlainType::resource("Buf");
+        let list_buf = PlainType::resource("List(Buf)");
+
+        // 1. Custom `extern proc clamp_pos(x: Int) -> Int requires 0 <= x ensures 1 <= result;`
+        let externs = vec![
+            ExternProcDecl::plain(
+                "clamp_pos",
+                vec![ProcParam::value("x", PlainType::int(), pt(f, 1, 23))],
+                PlainType::int(),
+                pt(f, 1, 1),
+            ),
+            ExternProcDecl::plain(
+                "uncons_buf",
+                vec![ProcParam::value("xs", list_buf.clone(), pt(f, 2, 24))],
+                PlainType::tensor(buf, list_buf),
+                pt(f, 2, 1),
+            ),
+            ExternProcDecl::plain(
+                "div_int",
+                vec![
+                    ProcParam::value("a", PlainType::int(), pt(f, 3, 21)),
+                    ProcParam::value("b", PlainType::int(), pt(f, 3, 29)),
+                ],
+                PlainType::int(),
+                pt(f, 3, 1),
+            ),
+        ];
+
+        // `safe_scale(n: Int)` requires `0 <= n`, calls `d = clamp_pos(n)` (`1 <= d`), then `div_int(100, d)`!
+        let safe_scale = FlowProcDecl::plain(
+            "safe_scale",
+            vec![ProcParam::value("n", PlainType::int(), pt(f, 5, 17))],
+            PlainType::int(),
+            Expr::let_in(
+                "d",
+                Expr::call(
+                    "clamp_pos",
+                    vec![CallArg::Val(Expr::var("n", pt(f, 6, 21)))],
+                    pt(f, 6, 11),
+                ),
+                Expr::call(
+                    "div_int",
+                    vec![
+                        CallArg::Val(Expr::int(100, pt(f, 7, 11))),
+                        CallArg::Val(Expr::var("d", pt(f, 7, 16))),
+                    ],
+                    pt(f, 7, 3),
+                ),
+                pt(f, 6, 3),
+            ),
+            pt(f, 5, 1),
+        );
+
+        let unit = ProgramUnit::from_flow(FlowModule::new(externs.clone(), vec![safe_scale.clone()]))
+            .with_contract(
+                "clamp_pos",
+                ProcContracts {
+                    requires: vec![atom(CmpOp::Le, cst(0), var("x"))],
+                    ensures: vec![atom(CmpOp::Le, cst(1), var("result"))],
+                    decreases: None,
+                },
+            )
+            .with_contract(
+                "uncons_buf",
+                ProcContracts {
+                    requires: vec![atom(CmpOp::Le, cst(1), meas("len", "xs"))],
+                    ensures: vec![atom(CmpOp::Ge, meas("len", "xs"), cst(1))],
+                    decreases: None,
+                },
+            )
+            .with_contract(
+                "safe_scale",
+                ProcContracts {
+                    requires: vec![atom(CmpOp::Le, cst(0), var("n"))],
+                    ensures: vec![],
+                    decreases: None,
+                },
+            );
+
+        compile_and_verify(&unit, &CompileOptions::new())
+            .expect("custom and intrinsic extern proc contracts must verify cleanly");
+
+        // Non-vacuity: omitting `requires 0 <= n` on `safe_scale` must fail `clamp_pos` precondition!
+        let bad_unit = ProgramUnit::from_flow(FlowModule::new(externs, vec![safe_scale]))
+            .with_contract(
+                "clamp_pos",
+                ProcContracts {
+                    requires: vec![atom(CmpOp::Le, cst(0), var("x"))],
+                    ensures: vec![atom(CmpOp::Le, cst(1), var("result"))],
+                    decreases: None,
+                },
+            );
+        let errs = compile_and_verify(&bad_unit, &CompileOptions::new())
+            .expect_err("unmet custom extern proc precondition must fail");
+        assert!(errs.iter().any(|d| d.code == "E-VERIFY-PRECOND-UNMET"));
+    }
+
+    #[test]
+    fn bug_004_closures_and_promote_shared_defunctionalize_and_execute() {
+        let f = "closures.lam";
+        let int_ty = PlainType::int();
+        let fn_ty = PlainType::func(
+            vec![laminar_core::ParamType::value(int_ty.clone())],
+            laminar_core::RetType::Plain(int_ty.clone()),
+        );
+
+        // Two distinct closure sites sharing `Fn(Int, Int)` + `!fn(...)` shared closure invoked twice!
+        let run_clos = FlowProcDecl::plain(
+            "run_clos",
+            vec![
+                ProcParam::value("x", int_ty.clone(), pt(f, 1, 15)),
+                ProcParam::value("flag", PlainType::bool_ty(), pt(f, 1, 23)),
+            ],
+            int_ty.clone(),
+            Expr::let_in(
+                "inc",
+                Expr::promote_shared(
+                    Expr::closure(
+                        "v",
+                        laminar_core::ParamType::value(int_ty.clone()),
+                        int_ty.clone(),
+                        Expr::bin_op(
+                            BinOp::Add,
+                            Expr::var("v", pt(f, 2, 29)),
+                            Expr::int(1, pt(f, 2, 33)),
+                            pt(f, 2, 29),
+                        ),
+                        pt(f, 2, 13),
+                    ),
+                    pt(f, 2, 12),
+                ),
+                Expr::let_in(
+                    "dyn_fn",
+                    Expr::if_expr(
+                        Expr::var("flag", pt(f, 3, 19)),
+                        Expr::closure(
+                            "y",
+                            laminar_core::ParamType::value(int_ty.clone()),
+                            int_ty.clone(),
+                            Expr::bin_op(
+                                BinOp::Add,
+                                Expr::var("y", pt(f, 4, 24)),
+                                Expr::var("x", pt(f, 4, 28)),
+                                pt(f, 4, 24),
+                            ),
+                            pt(f, 4, 5),
+                        ),
+                        Expr::closure(
+                            "z",
+                            laminar_core::ParamType::value(int_ty.clone()),
+                            int_ty,
+                            Expr::bin_op(
+                                BinOp::Mul,
+                                Expr::var("z", pt(f, 5, 24)),
+                                Expr::int(2, pt(f, 5, 28)),
+                                pt(f, 5, 24),
+                            ),
+                            pt(f, 5, 5),
+                        ),
+                        pt(f, 3, 16),
+                    ),
+                    Expr::apply_closure(
+                        Expr::var("inc", pt(f, 7, 3)),
+                        CallArg::Val(Expr::apply_closure(
+                            Expr::var("inc", pt(f, 7, 7)),
+                            CallArg::Val(Expr::apply_closure(
+                                Expr::var("dyn_fn", pt(f, 7, 11)),
+                                CallArg::Val(Expr::int(5, pt(f, 7, 18))),
+                                pt(f, 7, 11),
+                            )),
+                            pt(f, 7, 7),
+                        )),
+                        pt(f, 7, 3),
+                    ),
+                    pt(f, 3, 3),
+                ),
+                pt(f, 2, 3),
+            ),
+            pt(f, 1, 1),
+        );
+        let _ = fn_ty;
+
+        let unit = ProgramUnit::from_flow(FlowModule::new(vec![], vec![run_clos]));
+        let artifact = compile_and_verify(&unit, &CompileOptions::new())
+            .expect("multi-site closures and !fn(...) must defunctionalize, verify, and validate");
+
+        // `flag == true`: `dyn_fn(5) = 5 + 10 = 15`, `inc(inc(15)) = 17`.
+        let (out_t, _) = run_proc(
+            &artifact,
+            "run_clos",
+            vec![RtVal::Int(10), RtVal::Bool(true)],
+            DEFAULT_STEP_BUDGET,
+        )
+        .expect("run_clos true");
+        assert_eq!(out_t, vec![RtVal::Int(17)]);
+
+        // `flag == false`: `dyn_fn(5) = 5 * 2 = 10`, `inc(inc(10)) = 12`.
+        let (out_f, _) = run_proc(
+            &artifact,
+            "run_clos",
+            vec![RtVal::Int(10), RtVal::Bool(false)],
+            DEFAULT_STEP_BUDGET,
+        )
+        .expect("run_clos false");
+        assert_eq!(out_f, vec![RtVal::Int(12)]);
+    }
 }

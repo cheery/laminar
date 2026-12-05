@@ -3,6 +3,17 @@
 version = 4
 
 [[package]]
+name = "laminar-cli"
+version = "0.1.0"
+dependencies = [
+ "laminar-core",
+ "laminar-lpvm",
+ "laminar-pipeline",
+ "laminar-reactor",
+ "laminar-syntax",
+]
+
+[[package]]
 name = "laminar-core"
 version = "0.1.0"
 
@@ -36,6 +47,17 @@ name = "laminar-reactor"
 version = "0.1.0"
 dependencies = [
  "laminar-core",
+]
+
+[[package]]
+name = "laminar-syntax"
+version = "0.1.0"
+dependencies = [
+ "laminar-core",
+ "laminar-flow",
+ "laminar-lpvm",
+ "laminar-pipeline",
+ "laminar-reactor",
 ]
 
 [[package]]

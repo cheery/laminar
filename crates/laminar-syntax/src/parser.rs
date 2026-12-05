@@ -1,0 +1,2505 @@
+//! Zero-backtracking `LL(1)` recursive-descent parser for `.lam`
+//! (`specs/004-surface-and-pipeline.md` §3).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use laminar_core::{
+    CmpOp, Diagnostic, FlowType, LinTerm, ParamType, PlainType, PosTerm, ProcContracts, RelAtom,
+    RetType, Span, VarExpr,
+};
+use laminar_flow::{
+    BinOp, CallArg, Expr, ExprKind, ExternProcDecl, FlowBody, FlowProcDecl, LensExpr,
+    LensExprKind, ProcParam,
+};
+use laminar_reactor::{
+    ActionDecl, ChildDecl, Connection, PortDecl, PortRef, Priority, SourceBinding, SpacingPolicy,
+};
+
+use crate::lexer::{lex, Keyword, Token, TokenKind};
+use crate::surface::{
+    EffectMode, SurfaceActionCap, SurfaceEffect, SurfaceInvariant, SurfaceProgram,
+    SurfaceReactionDecl, SurfaceReactorDecl, SurfaceStateDecl, SurfaceTrigger,
+};
+use crate::{E_PARSE_CURRIED_FN, E_PARSE_MISSING_TILDE, E_PARSE_UNEXPECTED_TOKEN};
+
+const MISSING_TILDE_BLIND_SPOT: &str =
+    "Enforces syntactic `~` lens markers at parse time, not flow-type compatibility (`Stage 2`).";
+const CURRIED_FN_BLIND_SPOT: &str =
+    "Rejects curried `->` type syntax (`T01`), not illegal borrow captures inside closure bodies (`E-FLOW-CLOSURE-BORROW`).";
+const UNEXPECTED_TOKEN_BLIND_SPOT: &str =
+    "Reports first `LL(1)` syntactic mismatch per parse path before semantic typing (`Stage 2`).";
+
+type ParseResult<T> = Result<T, Box<Diagnostic>>;
+
+/// Parses a UTF-8 `.lam` translation unit into [`SurfaceProgram`].
+pub fn parse_surface_program(file: &str, source: &str) -> Result<SurfaceProgram, Vec<Diagnostic>> {
+    let tokens = lex(file, source)?;
+    let mut parser = Parser::new(source, tokens);
+    parser.parse_program().map_err(|d| vec![*d])
+}
+
+#[derive(Clone, Copy)]
+enum ContractTargetCtx<'a> {
+    ProcPlain,
+    ProcLens,
+    ReactorInvariant,
+    Extern(&'a RetType),
+}
+
+struct Parser<'a> {
+    source: &'a str,
+    tokens: Vec<Token>,
+    pos: usize,
+    needed_assert_ops: BTreeMap<String, Span>,
+}
+
+impl<'a> Parser<'a> {
+    fn new(source: &'a str, tokens: Vec<Token>) -> Self {
+        Self {
+            source,
+            tokens,
+            pos: 0,
+            needed_assert_ops: BTreeMap::new(),
+        }
+    }
+
+    fn cur(&self) -> &Token {
+        &self.tokens[self.pos.min(self.tokens.len() - 1)]
+    }
+
+    fn peek(&self) -> &TokenKind {
+        &self.cur().kind
+    }
+
+    fn peek_next(&self) -> &TokenKind {
+        let idx = (self.pos + 1).min(self.tokens.len() - 1);
+        &self.tokens[idx].kind
+    }
+
+    fn advance(&mut self) -> Token {
+        let tok = self.cur().clone();
+        if self.pos + 1 < self.tokens.len() {
+            self.pos += 1;
+        }
+        tok
+    }
+
+    fn slice(&self, byte_start: usize, byte_end: usize) -> &str {
+        self.source.get(byte_start..byte_end).unwrap_or("").trim()
+    }
+
+    fn unexpected(
+        &self,
+        expected: &str,
+        repairs: impl IntoIterator<Item = String>,
+    ) -> Box<Diagnostic> {
+        let tok = self.cur();
+        Box::new(
+            Diagnostic::new(
+                E_PARSE_UNEXPECTED_TOKEN,
+                tok.span.clone(),
+                format!("Expected {expected}, found {}.", tok.kind),
+            )
+            .with_repairs(repairs)
+            .with_blind_spot(UNEXPECTED_TOKEN_BLIND_SPOT),
+        )
+    }
+
+    fn expect(&mut self, expected: &TokenKind, label: &str) -> ParseResult<Token> {
+        if self.peek() == expected {
+            Ok(self.advance())
+        } else {
+            Err(self.unexpected(
+                label,
+                [format!("Insert {label} before {}", self.cur().kind)],
+            ))
+        }
+    }
+
+    fn expect_kw(&mut self, kw: Keyword) -> ParseResult<Token> {
+        let target = TokenKind::Kw(kw);
+        let label = format!("`{}`", kw.as_str());
+        self.expect(&target, &label)
+    }
+
+    fn eat(&mut self, kind: &TokenKind) -> Option<Token> {
+        if self.peek() == kind {
+            Some(self.advance())
+        } else {
+            None
+        }
+    }
+
+    fn eat_kw(&mut self, kw: Keyword) -> Option<Token> {
+        if self.peek() == &TokenKind::Kw(kw) {
+            Some(self.advance())
+        } else {
+            None
+        }
+    }
+
+    fn peek_is_ident_or_proj(&self) -> bool {
+        matches!(
+            self.peek(),
+            TokenKind::Ident(_) | TokenKind::Kw(Keyword::Fst | Keyword::Snd)
+        )
+    }
+
+    fn expect_ident(&mut self, role: &str) -> ParseResult<(String, Span)> {
+        match self.peek().clone() {
+            TokenKind::Ident(s) => {
+                let tok = self.advance();
+                Ok((s, tok.span))
+            }
+            // Contextual lens projection names `fst`/`snd` remain valid identifiers
+            // outside `~fst(...)`/`~snd(...)` lens projection calls (e.g., `child snd = Sender;` in `POS-03`).
+            TokenKind::Kw(kw @ (Keyword::Fst | Keyword::Snd)) => {
+                let tok = self.advance();
+                Ok((kw.as_str().to_string(), tok.span))
+            }
+            TokenKind::Kw(kw) => Err(Box::new(Diagnostic::new(
+                E_PARSE_UNEXPECTED_TOKEN,
+                self.cur().span.clone(),
+                format!(
+                    "Expected {role}, found reserved keyword `{}`.",
+                    kw.as_str()
+                ),
+            )
+            .with_repair(format!(
+                "Rename `{}` to a non-reserved identifier",
+                kw.as_str()
+            ))
+            .with_blind_spot(UNEXPECTED_TOKEN_BLIND_SPOT))),
+            TokenKind::Underscore => Err(Box::new(Diagnostic::new(
+                E_PARSE_UNEXPECTED_TOKEN,
+                self.cur().span.clone(),
+                format!("Expected {role}, found wildcard `_`."),
+            )
+            .with_repair(format!("Use a named identifier for {role} instead of `_`"))
+            .with_blind_spot(UNEXPECTED_TOKEN_BLIND_SPOT))),
+            _ => Err(self.unexpected(
+                role,
+                [format!("Provide a valid identifier for {role}")],
+            )),
+        }
+    }
+
+    fn expect_bind_ident(&mut self, role: &str) -> ParseResult<(String, Span)> {
+        if let Some(tok) = self.eat(&TokenKind::Underscore) {
+            return Ok(("_".to_string(), tok.span));
+        }
+        self.expect_ident(role)
+    }
+
+    fn expect_int_u64(&mut self, role: &str) -> ParseResult<(u64, Span)> {
+        match self.peek().clone() {
+            TokenKind::IntLit(n) => {
+                let tok = self.advance();
+                Ok((n, tok.span))
+            }
+            _ => Err(self.unexpected(
+                role,
+                [format!("Provide a non-negative integer literal for {role}")],
+            )),
+        }
+    }
+
+    fn expect_int_i64(&mut self, role: &str) -> ParseResult<(i64, Span)> {
+        let (raw, span) = self.expect_int_u64(role)?;
+        i64::try_from(raw).map(|v| (v, span.clone())).map_err(|_| {
+            Box::new(
+                Diagnostic::new(
+                    E_PARSE_UNEXPECTED_TOKEN,
+                    span,
+                    format!("Integer literal `{raw}` exceeds signed 64-bit `Int` maximum."),
+                )
+                .with_repair("Keep positive `Int` literals within `0..=9223372036854775807`")
+                .with_blind_spot(UNEXPECTED_TOKEN_BLIND_SPOT),
+            )
+        })
+    }
+
+    // =========================================================================
+    // §3.1 Compilation Unit & Top-Level Declarations
+    // =========================================================================
+
+    fn parse_program(&mut self) -> ParseResult<SurfaceProgram> {
+        let mut externs = Vec::new();
+        let mut procs = Vec::new();
+        let mut proc_contracts: BTreeMap<String, ProcContracts> = BTreeMap::new();
+        let mut reactors = Vec::new();
+
+        while self.peek() != &TokenKind::Eof {
+            if self.peek() == &TokenKind::Kw(Keyword::Reactor) {
+                reactors.push(self.parse_reactor_decl()?);
+                continue;
+            }
+
+            let leading_raw = self.parse_raw_contract_clauses()?;
+
+            match self.peek() {
+                TokenKind::Kw(Keyword::Extern) => {
+                    let (ext, contracts) = self.parse_extern_decl(leading_raw)?;
+                    if !contracts.requires.is_empty()
+                        || !contracts.ensures.is_empty()
+                        || contracts.decreases.is_some()
+                    {
+                        proc_contracts.insert(ext.name.clone(), contracts);
+                    }
+                    externs.push(ext);
+                }
+                TokenKind::Kw(Keyword::Proc) => {
+                    let (decl, contracts) = self.parse_proc_decl(leading_raw)?;
+                    if !contracts.requires.is_empty()
+                        || !contracts.ensures.is_empty()
+                        || contracts.decreases.is_some()
+                    {
+                        proc_contracts.insert(decl.name.clone(), contracts);
+                    }
+                    procs.push(decl);
+                }
+                _ => {
+                    let expected = if leading_raw.is_empty() {
+                        "`extern proc`, `proc`, contract clause (`requires`/`ensures`/`decreases`), or `reactor`"
+                    } else {
+                        "`extern proc` or `proc` declaration after contract clause(s)"
+                    };
+                    return Err(self.unexpected(
+                        expected,
+                        [
+                            "Start top-level declarations with `proc name(...) -> Ret { ... }`, `extern proc name(...) -> Ret;`, or `reactor Name { ... }`".to_string(),
+                        ],
+                    ));
+                }
+            }
+        }
+
+        // Synthesize any `assert_<op>` intrinsics not already declared by the user.
+        let declared_names: BTreeSet<&str> = externs
+            .iter()
+            .map(|e| e.name.as_str())
+            .chain(procs.iter().map(|p| p.name.as_str()))
+            .collect();
+        let mut synthesized_asserts = Vec::new();
+        for (op_name, sp) in &self.needed_assert_ops {
+            if !declared_names.contains(op_name.as_str()) {
+                synthesized_asserts.push(ExternProcDecl::plain(
+                    op_name.clone(),
+                    vec![
+                        ProcParam::value("lhs", PlainType::int(), sp.clone()),
+                        ProcParam::value("rhs", PlainType::int(), sp.clone()),
+                    ],
+                    PlainType::unit(),
+                    sp.clone(),
+                ));
+            }
+        }
+
+        Ok(SurfaceProgram {
+            externs,
+            procs,
+            proc_contracts,
+            reactors,
+            synthesized_asserts,
+        })
+    }
+
+    fn parse_extern_decl(
+        &mut self,
+        mut raw_clauses: Vec<RawContractClause>,
+    ) -> ParseResult<(ExternProcDecl, ProcContracts)> {
+        let ext_tok = self.expect_kw(Keyword::Extern)?;
+        let _ = self.expect_kw(Keyword::Proc)?;
+        let (name, _) = self.expect_ident("external procedure name")?;
+        let _ = self.expect(&TokenKind::LParen, "`(`")?;
+        let params = self.parse_param_list()?;
+        let _ = self.expect(&TokenKind::RParen, "`)`")?;
+        let _ = self.expect(&TokenKind::Arrow, "`->`")?;
+        let ret = self.parse_ret_type_for_header(&name, &params)?;
+
+        let trailing = self.parse_raw_contract_clauses()?;
+        raw_clauses.extend(trailing);
+
+        for clause in &raw_clauses {
+            if matches!(clause, RawContractClause::Decreases(_, _)) {
+                return Err(Box::new(Diagnostic::new(
+                    E_PARSE_UNEXPECTED_TOKEN,
+                    clause.span().clone(),
+                    format!(
+                        "`decreases` termination clause is not permitted on `extern proc {name}`."
+                    ),
+                )
+                .with_repairs([
+                    format!("Remove `decreases` from `extern proc {name}`"),
+                    format!("replace `extern proc {name}` with a concrete `proc {name}(...) {{ ... }}` body"),
+                ])
+                .with_blind_spot(UNEXPECTED_TOKEN_BLIND_SPOT)));
+            }
+        }
+
+        let semi = self.expect(&TokenKind::Semi, "`;`")?;
+        let span = ext_tok.span.merge(&semi.span);
+        let contracts = Self::finalize_contracts(raw_clauses, ContractTargetCtx::Extern(&ret))?;
+        let decl = ExternProcDecl {
+            name,
+            params,
+            ret,
+            span,
+        };
+        Ok((decl, contracts))
+    }
+
+    fn parse_proc_decl(
+        &mut self,
+        mut raw_clauses: Vec<RawContractClause>,
+    ) -> ParseResult<(FlowProcDecl, ProcContracts)> {
+        let proc_tok = self.expect_kw(Keyword::Proc)?;
+        let (name, _) = self.expect_ident("procedure name")?;
+        let _ = self.expect(&TokenKind::LParen, "`(`")?;
+        let params = self.parse_param_list()?;
+        let _ = self.expect(&TokenKind::RParen, "`)`")?;
+        let _ = self.expect(&TokenKind::Arrow, "`->`")?;
+        let ret = self.parse_ret_type_for_header(&name, &params)?;
+
+        // Also accept optional trailing contract clauses before `{` if written header-style.
+        if matches!(
+            self.peek(),
+            TokenKind::Kw(Keyword::Requires | Keyword::Ensures | Keyword::Decreases)
+        ) {
+            raw_clauses.extend(self.parse_raw_contract_clauses()?);
+        }
+
+        let mut local_vars = BTreeSet::new();
+        for p in &params {
+            local_vars.insert(p.name.clone());
+        }
+
+        let (body, end_span, ctx_kind) = match &ret {
+            RetType::Plain(_) => {
+                let (expr, blk_span) = self.parse_block(&local_vars)?;
+                (FlowBody::Plain(expr), blk_span, ContractTargetCtx::ProcPlain)
+            }
+            RetType::Flow(_) => {
+                let lbrace = self.expect(&TokenKind::LBrace, "`{`")?;
+                let lens = self.parse_lens_expr(&local_vars)?;
+                let rbrace = self.expect(&TokenKind::RBrace, "`}`")?;
+                (
+                    FlowBody::Lens(lens),
+                    lbrace.span.merge(&rbrace.span),
+                    ContractTargetCtx::ProcLens,
+                )
+            }
+        };
+
+        let span = proc_tok.span.merge(&end_span);
+        let contracts = Self::finalize_contracts(raw_clauses, ctx_kind)?;
+        let decl = FlowProcDecl {
+            name,
+            params,
+            ret,
+            body,
+            span,
+        };
+        Ok((decl, contracts))
+    }
+
+    fn parse_param_list(&mut self) -> ParseResult<Vec<ProcParam>> {
+        let mut params = Vec::new();
+        let mut seen = BTreeSet::new();
+        while self.peek() != &TokenKind::RParen && self.peek() != &TokenKind::Eof {
+            let (p_name, p_span) = self.expect_ident("parameter name")?;
+            let _ = self.expect(&TokenKind::Colon, "`:`")?;
+            let (p_ty, ty_span) = self.parse_param_type("parameter type")?;
+            let full_span = p_span.merge(&ty_span);
+            if !seen.insert(p_name.clone()) {
+                return Err(Box::new(Diagnostic::new(
+                    E_PARSE_UNEXPECTED_TOKEN,
+                    p_span,
+                    format!("Duplicate parameter name `{p_name}` in procedure header."),
+                )
+                .with_repair(format!("Give each parameter a distinct identifier instead of repeating `{p_name}`"))
+                .with_blind_spot(UNEXPECTED_TOKEN_BLIND_SPOT)));
+            }
+            params.push(ProcParam::new(p_name, p_ty, full_span));
+            if self.eat(&TokenKind::Comma).is_none() {
+                break;
+            }
+        }
+        Ok(params)
+    }
+
+    // =========================================================================
+    // §3.2 Types (`PlainType`, `FlowType`, `ParamType`, `RetType`)
+    // =========================================================================
+
+    fn parse_ret_type_for_header(
+        &mut self,
+        proc_name: &str,
+        params: &[ProcParam],
+    ) -> ParseResult<RetType> {
+        let (before, _) = self.parse_plain_type()?;
+        let ret = if self.eat(&TokenKind::Slash).is_some() {
+            let (after, _) = self.parse_plain_type()?;
+            RetType::Flow(FlowType::new(before, after))
+        } else {
+            RetType::Plain(before)
+        };
+
+        if self.peek() == &TokenKind::Arrow {
+            let arrow_tok = self.advance();
+            let rhs_preview = self
+                .parse_ret_type_quiet()
+                .unwrap_or_else(|| "Ret".to_string());
+            let mut param_strs: Vec<String> = params
+                .iter()
+                .map(|p| format!("{}: {}", p.name, p.ty))
+                .collect();
+            let fresh_param = if params.iter().any(|p| p.name == "y") {
+                "arg"
+            } else {
+                "y"
+            };
+            param_strs.push(format!("{fresh_param}: {ret}"));
+            let uncurried = format!(
+                "proc {proc_name}({}) -> {rhs_preview}",
+                param_strs.join(", ")
+            );
+            return Err(Box::new(Diagnostic::new(
+                E_PARSE_CURRIED_FN,
+                arrow_tok.span,
+                format!(
+                    "Unexpected `->` in return type after `{ret}`: flow functions in Laminar do not curry (`T01`)."
+                ),
+            )
+            .with_repairs([
+                format!("Uncurry into a multi-parameter procedure header `{uncurried}`"),
+                format!(
+                    "write an explicit closure return type `-> Fn({ret}, {rhs_preview})` (or `-> !Fn({ret}, {rhs_preview})` when captures are `Unrestricted`)"
+                ),
+            ])
+            .with_blind_spot(CURRIED_FN_BLIND_SPOT)));
+        }
+
+        Ok(ret)
+    }
+
+    fn parse_ret_type(&mut self, context: &str) -> ParseResult<(RetType, Span)> {
+        let (before, s1) = self.parse_plain_type()?;
+        let (ret, span) = if self.eat(&TokenKind::Slash).is_some() {
+            let (after, s2) = self.parse_plain_type()?;
+            (RetType::Flow(FlowType::new(before, after)), s1.merge(&s2))
+        } else {
+            (RetType::Plain(before), s1)
+        };
+        self.reject_curried_arrow(context, &ret.to_string())?;
+        Ok((ret, span))
+    }
+
+    fn parse_param_type(&mut self, context: &str) -> ParseResult<(ParamType, Span)> {
+        let (before, s1) = self.parse_plain_type()?;
+        let (pty, span) = if self.eat(&TokenKind::Slash).is_some() {
+            let (after, s2) = self.parse_plain_type()?;
+            (ParamType::Flow(FlowType::new(before, after)), s1.merge(&s2))
+        } else {
+            (ParamType::Value(before), s1)
+        };
+        self.reject_curried_arrow(context, &pty.to_string())?;
+        Ok((pty, span))
+    }
+
+    fn parse_flow_type(&mut self, context: &str) -> ParseResult<(FlowType, Span)> {
+        let (before, s1) = self.parse_plain_type()?;
+        let _ = self.expect(
+            &TokenKind::Slash,
+            "`/` in flow lens type `Before / After`",
+        )?;
+        let (after, s2) = self.parse_plain_type()?;
+        let ft = FlowType::new(before, after);
+        self.reject_curried_arrow(context, &ft.to_string())?;
+        Ok((ft, s1.merge(&s2)))
+    }
+
+    fn reject_curried_arrow(&mut self, context: &str, lhs_ty: &str) -> ParseResult<()> {
+        if self.peek() == &TokenKind::Arrow {
+            let arrow_tok = self.advance();
+            let rhs_preview = self
+                .parse_ret_type_quiet()
+                .unwrap_or_else(|| "Ret".to_string());
+            return Err(Box::new(Diagnostic::new(
+                E_PARSE_CURRIED_FN,
+                arrow_tok.span,
+                format!(
+                    "Unexpected `->` in {context} after `{lhs_ty}`: flow functions in Laminar do not curry (`T01`)."
+                ),
+            )
+            .with_repairs([
+                format!("Write explicit first-class closure type `Fn({lhs_ty}, {rhs_preview})` instead of `{lhs_ty} -> {rhs_preview}`"),
+                "uncurry multi-argument procedures into flat parameter lists `(x: A, y: B)`".to_string(),
+            ])
+            .with_blind_spot(CURRIED_FN_BLIND_SPOT)));
+        }
+        Ok(())
+    }
+
+    fn parse_ret_type_quiet(&mut self) -> Option<String> {
+        let saved = self.pos;
+        let res = self.parse_plain_type().ok().map(|(t, _)| t.to_string());
+        self.pos = saved;
+        res
+    }
+
+    fn parse_plain_type(&mut self) -> ParseResult<(PlainType, Span)> {
+        let (first, first_span) = self.parse_tensor_type()?;
+        let mut items = vec![(first, first_span)];
+        while matches!(self.peek(), TokenKind::Plus | TokenKind::SumSym) {
+            let _ = self.advance();
+            items.push(self.parse_tensor_type()?);
+        }
+        let mut iter = items.into_iter().rev();
+        let (mut acc_ty, mut acc_span) = iter.next().expect("non-empty");
+        for (lhs_ty, lhs_span) in iter {
+            acc_ty = PlainType::sum(lhs_ty, acc_ty);
+            acc_span = lhs_span.merge(&acc_span);
+        }
+        Ok((acc_ty, acc_span))
+    }
+
+    fn parse_tensor_type(&mut self) -> ParseResult<(PlainType, Span)> {
+        let (first, first_span) = self.parse_prefix_type()?;
+        let mut items = vec![(first, first_span)];
+        while matches!(self.peek(), TokenKind::Star | TokenKind::TensorSym) {
+            let _ = self.advance();
+            items.push(self.parse_prefix_type()?);
+        }
+        let mut iter = items.into_iter().rev();
+        let (mut acc_ty, mut acc_span) = iter.next().expect("non-empty");
+        for (lhs_ty, lhs_span) in iter {
+            acc_ty = PlainType::tensor(lhs_ty, acc_ty);
+            acc_span = lhs_span.merge(&acc_span);
+        }
+        Ok((acc_ty, acc_span))
+    }
+
+    fn parse_prefix_type(&mut self) -> ParseResult<(PlainType, Span)> {
+        if let Some(bang) = self.eat(&TokenKind::Bang) {
+            let (inner, inner_span) = self.parse_prefix_type()?;
+            return Ok((PlainType::shared(inner), bang.span.merge(&inner_span)));
+        }
+        self.parse_atom_type()
+    }
+
+    fn parse_atom_type(&mut self) -> ParseResult<(PlainType, Span)> {
+        match self.peek().clone() {
+            TokenKind::IntLit(1) => {
+                let tok = self.advance();
+                Ok((PlainType::unit(), tok.span))
+            }
+            TokenKind::IntLit(0) => {
+                let tok = self.advance();
+                Ok((PlainType::Empty, tok.span))
+            }
+            TokenKind::Kw(Keyword::Int) => {
+                let tok = self.advance();
+                Ok((PlainType::int(), tok.span))
+            }
+            TokenKind::Kw(Keyword::Bool) => {
+                let tok = self.advance();
+                Ok((PlainType::bool_ty(), tok.span))
+            }
+            TokenKind::Kw(Keyword::Maybe) => {
+                let start = self.advance().span;
+                let _ = self.expect(&TokenKind::LParen, "`(` after `Maybe`")?;
+                let (inner, _) = self.parse_plain_type()?;
+                let end = self.expect(&TokenKind::RParen, "`)`")?.span;
+                Ok((
+                    PlainType::sum(PlainType::unit(), inner),
+                    start.merge(&end),
+                ))
+            }
+            TokenKind::Ident(ref name) if name == "Fn" => {
+                let start = self.advance().span;
+                let _ = self.expect(&TokenKind::LParen, "`(` after `Fn`")?;
+                let params = self.parse_fn_param_spec()?;
+                let _ = self.expect(&TokenKind::Comma, "`,` separating `Fn` parameters and return type")?;
+                let (ret, _) = self.parse_ret_type("`Fn` return type")?;
+                let end = self.expect(&TokenKind::RParen, "`)` closing `Fn(...)`")?.span;
+                Ok((PlainType::func(params, ret), start.merge(&end)))
+            }
+            TokenKind::Ident(name) => {
+                let start = self.advance().span;
+                if self.eat(&TokenKind::LParen).is_some() {
+                    let (arg_ty, _) = self.parse_plain_type()?;
+                    if self.peek() == &TokenKind::Slash {
+                        return Err(Box::new(Diagnostic::new(
+                            E_PARSE_UNEXPECTED_TOKEN,
+                            self.cur().span.clone(),
+                            format!(
+                                "Flow lens type `{arg_ty} / ...` cannot be nested inside parameterized resource `{name}(...)`."
+                            ),
+                        )
+                        .with_repair(format!(
+                            "Pass a plain type inside `{name}(...)` and place `/` at parameter or return boundary (`xs: {name}(A) / {name}(B)`)"
+                        ))
+                        .with_blind_spot(UNEXPECTED_TOKEN_BLIND_SPOT)));
+                    }
+                    let end = self.expect(&TokenKind::RParen, "`)`")?.span;
+                    Ok((
+                        PlainType::resource(format!("{name}({arg_ty})")),
+                        start.merge(&end),
+                    ))
+                } else {
+                    Ok((PlainType::resource(name), start))
+                }
+            }
+            TokenKind::LParen => {
+                let start = self.advance().span;
+                let (inner, _) = self.parse_plain_type()?;
+                if self.peek() == &TokenKind::Slash {
+                    return Err(Box::new(Diagnostic::new(
+                        E_PARSE_UNEXPECTED_TOKEN,
+                        self.cur().span.clone(),
+                        format!(
+                            "Flow lens type `{inner} / ...` cannot be nested inside a plain type `( ... )`."
+                        ),
+                    )
+                    .with_repair("Flow lenses `A / B` are only valid as top-level parameter types (`x: A / B`), procedure return types (`-> A / B`), or `Fn` parameters")
+                    .with_blind_spot(UNEXPECTED_TOKEN_BLIND_SPOT)));
+                }
+                let end = self.expect(&TokenKind::RParen, "`)`")?.span;
+                Ok((inner, start.merge(&end)))
+            }
+            _ => Err(self.unexpected(
+                "type (`1`, `0`, `Int`, `Bool`, `!T`, `Maybe(T)`, `Fn(...)`, or resource name)",
+                ["Write an explicit Laminar type such as `Int`, `Bool`, `1`, `Buf`, `!Bytes`, or `List(Buf)`".to_string()],
+            )),
+        }
+    }
+
+    /// Deterministic zero-backtracking `FnParamSpec` factorization (`specs/004` §3.2).
+    fn parse_fn_param_spec(&mut self) -> ParseResult<Vec<ParamType>> {
+        if self.peek() == &TokenKind::LParen && self.peek_next() == &TokenKind::RParen {
+            let _ = self.advance();
+            let _ = self.advance();
+            return Ok(Vec::new());
+        }
+
+        if self.peek() == &TokenKind::LParen {
+            let _ = self.advance();
+            let (first_plain, _) = self.parse_plain_type()?;
+
+            if self.eat(&TokenKind::Slash).is_some() {
+                let (after, _) = self.parse_plain_type()?;
+                let first_param = ParamType::Flow(FlowType::new(first_plain, after));
+                self.reject_curried_arrow("`Fn` parameter type", &first_param.to_string())?;
+                if self.eat(&TokenKind::Comma).is_some() {
+                    let mut params = vec![first_param];
+                    while self.peek() != &TokenKind::RParen && self.peek() != &TokenKind::Eof {
+                        let (pt, _) = self.parse_param_type("`Fn` parameter type")?;
+                        params.push(pt);
+                        if self.eat(&TokenKind::Comma).is_none() {
+                            break;
+                        }
+                    }
+                    let _ = self.expect(&TokenKind::RParen, "`)`")?;
+                    return Ok(params);
+                }
+                let _ = self.expect(&TokenKind::RParen, "`)`")?;
+                return Ok(vec![first_param]);
+            }
+
+            if self.eat(&TokenKind::Comma).is_some() {
+                self.reject_curried_arrow("`Fn` parameter type", &first_plain.to_string())?;
+                let mut params = vec![ParamType::Value(first_plain)];
+                while self.peek() != &TokenKind::RParen && self.peek() != &TokenKind::Eof {
+                    let (pt, _) = self.parse_param_type("`Fn` parameter type")?;
+                    params.push(pt);
+                    if self.eat(&TokenKind::Comma).is_none() {
+                        break;
+                    }
+                }
+                let _ = self.expect(&TokenKind::RParen, "`)`")?;
+                return Ok(params);
+            }
+
+            // Parenthesized `AtomType` `(first_plain)` at the head of a single `ParamType`:
+            let _ = self.expect(&TokenKind::RParen, "`)`")?;
+            let mut tensor_items = vec![first_plain];
+            while matches!(self.peek(), TokenKind::Star | TokenKind::TensorSym) {
+                let _ = self.advance();
+                tensor_items.push(self.parse_prefix_type()?.0);
+            }
+            let first_tensor = tensor_items
+                .into_iter()
+                .rev()
+                .reduce(|acc, lhs| PlainType::tensor(lhs, acc))
+                .expect("non-empty");
+
+            let mut sum_items = vec![first_tensor];
+            while matches!(self.peek(), TokenKind::Plus | TokenKind::SumSym) {
+                let _ = self.advance();
+                sum_items.push(self.parse_tensor_type()?.0);
+            }
+            let full_plain = sum_items
+                .into_iter()
+                .rev()
+                .reduce(|acc, lhs| PlainType::sum(lhs, acc))
+                .expect("non-empty");
+
+            let single_param = if self.eat(&TokenKind::Slash).is_some() {
+                let (after, _) = self.parse_plain_type()?;
+                ParamType::Flow(FlowType::new(full_plain, after))
+            } else {
+                ParamType::Value(full_plain)
+            };
+            self.reject_curried_arrow("`Fn` parameter type", &single_param.to_string())?;
+            return Ok(vec![single_param]);
+        }
+
+        let (single, _) = self.parse_param_type("`Fn` parameter type")?;
+        Ok(vec![single])
+    }
+
+    // =========================================================================
+    // §3.3 Declarative Relational Contracts (`requires`, `ensures`, `decreases`, `invariant`)
+    // =========================================================================
+
+    fn parse_raw_contract_clauses(&mut self) -> ParseResult<Vec<RawContractClause>> {
+        let mut clauses = Vec::new();
+        loop {
+            match self.peek() {
+                TokenKind::Kw(Keyword::Requires) => {
+                    let kw = self.advance();
+                    let atoms = self.parse_rel_formula()?;
+                    clauses.push(RawContractClause::Requires(atoms, kw.span));
+                }
+                TokenKind::Kw(Keyword::Ensures) => {
+                    let kw = self.advance();
+                    let atoms = self.parse_rel_formula()?;
+                    clauses.push(RawContractClause::Ensures(atoms, kw.span));
+                }
+                TokenKind::Kw(Keyword::Decreases) => {
+                    let kw = self.advance();
+                    let vexpr = self.parse_var_expr()?;
+                    clauses.push(RawContractClause::Decreases(vexpr, kw.span));
+                }
+                _ => break,
+            }
+        }
+        Ok(clauses)
+    }
+
+    fn finalize_contracts(
+        clauses: Vec<RawContractClause>,
+        ctx: ContractTargetCtx<'_>,
+    ) -> ParseResult<ProcContracts> {
+        let mut out = ProcContracts::default();
+        for c in clauses {
+            match c {
+                RawContractClause::Requires(atoms, _) => {
+                    for a in atoms {
+                        out.requires.push(Self::map_rel_atom(a, ctx));
+                    }
+                }
+                RawContractClause::Ensures(atoms, _) => {
+                    for a in atoms {
+                        out.ensures.push(Self::map_rel_atom(a, ctx));
+                    }
+                }
+                RawContractClause::Decreases(v, sp) => {
+                    if out.decreases.is_some() {
+                        return Err(Box::new(Diagnostic::new(
+                            E_PARSE_UNEXPECTED_TOKEN,
+                            sp,
+                            "Duplicate `decreases` clause on the same procedure.".to_string(),
+                        )
+                        .with_repair("Combine termination measures into a single `decreases` clause")
+                        .with_blind_spot(UNEXPECTED_TOKEN_BLIND_SPOT)));
+                    }
+                    out.decreases = Some(Self::map_var_expr(v, ctx));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn map_target_name(raw: &str, ctx: ContractTargetCtx<'_>) -> String {
+        if raw == "result" {
+            match ctx {
+                ContractTargetCtx::ProcLens => "focus".to_string(),
+                ContractTargetCtx::Extern(RetType::Flow(_)) => "focus".to_string(),
+                ContractTargetCtx::ProcPlain
+                | ContractTargetCtx::ReactorInvariant
+                | ContractTargetCtx::Extern(RetType::Plain(_)) => "result".to_string(),
+            }
+        } else {
+            raw.to_string()
+        }
+    }
+
+    fn map_pos_term(pt: PosTerm, ctx: ContractTargetCtx<'_>) -> PosTerm {
+        match pt {
+            PosTerm::Const(c) => PosTerm::Const(c),
+            PosTerm::Var(v) => PosTerm::Var(Self::map_target_name(&v, ctx)),
+            PosTerm::Measure { measure, reg } => PosTerm::Measure {
+                measure,
+                reg: Self::map_target_name(&reg, ctx),
+            },
+        }
+    }
+
+    fn map_lin_term(lt: LinTerm, ctx: ContractTargetCtx<'_>) -> LinTerm {
+        match lt {
+            LinTerm::Base(p) => LinTerm::Base(Self::map_pos_term(p, ctx)),
+            LinTerm::VarOffset { reg, offset } => LinTerm::VarOffset {
+                reg: Self::map_target_name(&reg, ctx),
+                offset,
+            },
+            LinTerm::MeasureOffset {
+                measure,
+                reg,
+                offset,
+            } => LinTerm::MeasureOffset {
+                measure,
+                reg: Self::map_target_name(&reg, ctx),
+                offset,
+            },
+        }
+    }
+
+    fn map_rel_atom(a: RelAtom, ctx: ContractTargetCtx<'_>) -> RelAtom {
+        RelAtom {
+            op: a.op,
+            lhs: Self::map_lin_term(a.lhs, ctx),
+            rhs: Self::map_lin_term(a.rhs, ctx),
+        }
+    }
+
+    fn map_var_expr(v: VarExpr, ctx: ContractTargetCtx<'_>) -> VarExpr {
+        match v {
+            VarExpr::Term(lt) => VarExpr::Term(Self::map_lin_term(lt, ctx)),
+            VarExpr::Diff(a, b) => {
+                VarExpr::Diff(Self::map_pos_term(a, ctx), Self::map_pos_term(b, ctx))
+            }
+        }
+    }
+
+    fn parse_rel_formula(&mut self) -> ParseResult<Vec<RelAtom>> {
+        if let Some(tok) = self.eat(&TokenKind::BoolLit(true)) {
+            let _ = tok;
+            return Ok(Vec::new());
+        }
+        if let Some(tok) = self.eat(&TokenKind::BoolLit(false)) {
+            let _ = tok;
+            return Ok(vec![RelAtom {
+                op: CmpOp::Lt,
+                lhs: LinTerm::Base(PosTerm::Const(1)),
+                rhs: LinTerm::Base(PosTerm::Const(0)),
+            }]);
+        }
+
+        let mut atoms = vec![self.parse_rel_atom()?];
+        while matches!(self.peek(), TokenKind::AmpAmp | TokenKind::AndSym) {
+            let _ = self.advance();
+            atoms.push(self.parse_rel_atom()?);
+        }
+        Ok(atoms)
+    }
+
+    fn parse_rel_atom(&mut self) -> ParseResult<RelAtom> {
+        // Prefix canonical form `CmpOp(lhs, rhs)`:
+        if let Some(op) = self.peek_cmp_op() {
+            let _ = self.advance();
+            let _ = self.expect(&TokenKind::LParen, "`(` after comparison operator")?;
+            let lhs = self.parse_rel_lin_or_diff()?;
+            let _ = self.expect(&TokenKind::Comma, "`,`")?;
+            let rhs = self.parse_rel_lin_or_diff()?;
+            let _ = self.expect(&TokenKind::RParen, "`)`")?;
+            return self.normalize_rel_atom(op, lhs, rhs);
+        }
+
+        let lhs = self.parse_rel_lin_or_diff()?;
+        let op = self.expect_cmp_op()?;
+        let rhs = self.parse_rel_lin_or_diff()?;
+        self.normalize_rel_atom(op, lhs, rhs)
+    }
+
+    fn normalize_rel_atom(
+        &self,
+        op: CmpOp,
+        lhs: RelExprPiece,
+        rhs: RelExprPiece,
+    ) -> ParseResult<RelAtom> {
+        match (lhs, rhs) {
+            (RelExprPiece::Lin(l), RelExprPiece::Lin(r)) => Ok(RelAtom { op, lhs: l, rhs: r }),
+            // `x - y <op> c` ==> `x <op> y + c` (`x <op> y` when `c == 0`)
+            (
+                RelExprPiece::VarDiff(x, y, _),
+                RelExprPiece::Lin(LinTerm::Base(PosTerm::Const(c))),
+            ) => {
+                let norm_rhs = if c == 0 {
+                    LinTerm::Base(PosTerm::Var(y))
+                } else {
+                    LinTerm::VarOffset { reg: y, offset: c }
+                };
+                Ok(RelAtom {
+                    op,
+                    lhs: LinTerm::Base(PosTerm::Var(x)),
+                    rhs: norm_rhs,
+                })
+            }
+            // `c <op> x - y` ==> `y + c <op> x`
+            (
+                RelExprPiece::Lin(LinTerm::Base(PosTerm::Const(c))),
+                RelExprPiece::VarDiff(x, y, _),
+            ) => {
+                let norm_lhs = if c == 0 {
+                    LinTerm::Base(PosTerm::Var(y))
+                } else {
+                    LinTerm::VarOffset { reg: y, offset: c }
+                };
+                Ok(RelAtom {
+                    op,
+                    lhs: norm_lhs,
+                    rhs: LinTerm::Base(PosTerm::Var(x)),
+                })
+            }
+            (RelExprPiece::VarDiff(_, _, sp), _) | (_, RelExprPiece::VarDiff(_, _, sp)) => {
+                Err(Box::new(Diagnostic::new(
+                    E_PARSE_UNEXPECTED_TOKEN,
+                    sp,
+                    "Difference `x - y` in `Oct_≠` contracts can only be compared against an integer constant `c` (`x - y == c`).".to_string(),
+                )
+                .with_repair("Compare two-variable differences against an integer constant (e.g., `x - y == 0` or `x <= y + c`)")
+                .with_blind_spot(UNEXPECTED_TOKEN_BLIND_SPOT)))
+            }
+        }
+    }
+
+    fn parse_rel_lin_or_diff(&mut self) -> ParseResult<RelExprPiece> {
+        let (pos, start_span) = self.parse_pos_term()?;
+        match self.peek() {
+            TokenKind::Plus => {
+                let _ = self.advance();
+                let (off, _) = self.expect_int_i64("integer offset")?;
+                Ok(RelExprPiece::Lin(Self::apply_offset(pos, off)))
+            }
+            TokenKind::Minus => {
+                let _ = self.advance();
+                if matches!(self.peek(), TokenKind::IntLit(_)) {
+                    let (off, _) = self.expect_int_i64("integer offset")?;
+                    Ok(RelExprPiece::Lin(Self::apply_offset(pos, -off)))
+                } else if let PosTerm::Var(lhs_var) = pos {
+                    let (rhs_var, end_span) = self.parse_qual_var()?;
+                    Ok(RelExprPiece::VarDiff(
+                        lhs_var,
+                        rhs_var,
+                        start_span.merge(&end_span),
+                    ))
+                } else {
+                    Err(self.unexpected(
+                        "integer constant offset after `-`",
+                        ["Use an integer constant offset `term - c` or variable difference `x - y == c`".to_string()],
+                    ))
+                }
+            }
+            _ => Ok(RelExprPiece::Lin(LinTerm::Base(pos))),
+        }
+    }
+
+    fn parse_var_expr(&mut self) -> ParseResult<VarExpr> {
+        let (lhs, _) = self.parse_pos_term()?;
+        match self.peek() {
+            TokenKind::Plus => {
+                let _ = self.advance();
+                let (off, _) = self.expect_int_i64("integer offset")?;
+                Ok(VarExpr::Term(Self::apply_offset(lhs, off)))
+            }
+            TokenKind::Minus => {
+                let _ = self.advance();
+                if matches!(self.peek(), TokenKind::IntLit(_)) {
+                    let (off, _) = self.expect_int_i64("integer offset")?;
+                    Ok(VarExpr::Term(Self::apply_offset(lhs, -off)))
+                } else {
+                    let (rhs, _) = self.parse_pos_term()?;
+                    Ok(VarExpr::Diff(lhs, rhs))
+                }
+            }
+            _ => Ok(VarExpr::Term(LinTerm::Base(lhs))),
+        }
+    }
+
+    fn apply_offset(pos: PosTerm, offset: i64) -> LinTerm {
+        if offset == 0 {
+            return LinTerm::Base(pos);
+        }
+        match pos {
+            PosTerm::Const(c) => LinTerm::Base(PosTerm::Const(c.saturating_add(offset))),
+            PosTerm::Var(reg) => LinTerm::VarOffset { reg, offset },
+            PosTerm::Measure { measure, reg } => LinTerm::MeasureOffset {
+                measure,
+                reg,
+                offset,
+            },
+        }
+    }
+
+    fn parse_pos_term(&mut self) -> ParseResult<(PosTerm, Span)> {
+        if let Some(minus) = self.eat(&TokenKind::Minus) {
+            let (raw, end_sp) = self.expect_int_u64("integer constant after `-`")?;
+            let val = if raw == 9_223_372_036_854_775_808 {
+                i64::MIN
+            } else {
+                let signed = i64::try_from(raw).map_err(|_| {
+                    Diagnostic::new(
+                        E_PARSE_UNEXPECTED_TOKEN,
+                        minus.span.merge(&end_sp),
+                        format!("Negative integer literal `-{raw}` overflows 64-bit `Int`."),
+                    )
+                    .with_repair("Keep `Int` constants within signed 64-bit bounds")
+                    .with_blind_spot(UNEXPECTED_TOKEN_BLIND_SPOT)
+                })?;
+                -signed
+            };
+            return Ok((PosTerm::Const(val), minus.span.merge(&end_sp)));
+        }
+
+        if matches!(self.peek(), TokenKind::IntLit(_)) {
+            let (c, sp) = self.expect_int_i64("integer constant")?;
+            return Ok((PosTerm::Const(c), sp));
+        }
+
+        if let Some(res_tok) = self.eat_kw(Keyword::Result) {
+            return Ok((PosTerm::Var("result".to_string()), res_tok.span));
+        }
+
+        if let Some(post_tok) = self.eat_kw(Keyword::Post) {
+            let _ = self.expect(&TokenKind::LParen, "`(` after `post`")?;
+            let (p_name, _) = self.expect_ident("parameter name inside `post(...)`")?;
+            let rp = self.expect(&TokenKind::RParen, "`)`")?;
+            return Ok((
+                PosTerm::Var(format!("{p_name}_out")),
+                post_tok.span.merge(&rp.span),
+            ));
+        }
+
+        if self.peek_is_ident_or_proj() {
+            if self.peek_next() == &TokenKind::LParen {
+                let (measure, m_sp) = self.expect_ident("measure name")?;
+                let _ = self.expect(&TokenKind::LParen, "`(`")?;
+                let target = self.parse_contract_target()?;
+                let rp = self.expect(&TokenKind::RParen, "`)`")?;
+                return Ok((
+                    PosTerm::Measure {
+                        measure,
+                        reg: target,
+                    },
+                    m_sp.merge(&rp.span),
+                ));
+            }
+            let (qv, sp) = self.parse_qual_var()?;
+            return Ok((PosTerm::Var(qv), sp));
+        }
+
+        Err(self.unexpected(
+            "contract term (`c`, `x`, `result`, `post(x)`, or `len(x)`)",
+            ["Write a linear octagonal contract term such as `0`, `i`, `len(b)`, `result`, or `post(b)`".to_string()],
+        ))
+    }
+
+    fn parse_contract_target(&mut self) -> ParseResult<String> {
+        if self.eat_kw(Keyword::Result).is_some() {
+            return Ok("result".to_string());
+        }
+        if self.eat_kw(Keyword::Post).is_some() {
+            let _ = self.expect(&TokenKind::LParen, "`(` after `post`")?;
+            let (p_name, _) = self.expect_ident("parameter name inside `post(...)`")?;
+            let _ = self.expect(&TokenKind::RParen, "`)`")?;
+            return Ok(format!("{p_name}_out"));
+        }
+        let (qv, _) = self.parse_qual_var()?;
+        Ok(qv)
+    }
+
+    fn parse_qual_var(&mut self) -> ParseResult<(String, Span)> {
+        let (first, mut span) = self.expect_ident("variable name")?;
+        let mut parts = vec![first];
+        while self.eat(&TokenKind::Dot).is_some() {
+            let (seg, seg_sp) = self.expect_ident("qualified member name")?;
+            span = span.merge(&seg_sp);
+            parts.push(seg);
+        }
+        Ok((parts.join("."), span))
+    }
+
+    fn peek_cmp_op(&self) -> Option<CmpOp> {
+        match self.peek() {
+            TokenKind::EqEq => Some(CmpOp::Eq),
+            TokenKind::BangEq => Some(CmpOp::Ne),
+            TokenKind::Lt => Some(CmpOp::Lt),
+            TokenKind::LtEq => Some(CmpOp::Le),
+            TokenKind::Gt => Some(CmpOp::Gt),
+            TokenKind::GtEq => Some(CmpOp::Ge),
+            _ => None,
+        }
+    }
+
+    fn expect_cmp_op(&mut self) -> ParseResult<CmpOp> {
+        if let Some(op) = self.peek_cmp_op() {
+            let _ = self.advance();
+            Ok(op)
+        } else {
+            Err(self.unexpected(
+                "comparison operator (`==`, `!=`, `<`, `<=`, `>`, `>=`)",
+                ["Use one of `==`, `!=`, `<`, `<=`, `>`, or `>=`".to_string()],
+            ))
+        }
+    }
+
+    // =========================================================================
+    // §3.4 Value Expressions, Statement Blocks, and Flow Lenses
+    // =========================================================================
+
+    fn parse_block(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<(Expr, Span)> {
+        let lbrace = self.expect(&TokenKind::LBrace, "`{`")?;
+        let mut scoped_vars = local_vars.clone();
+        let body = self.parse_block_items(&mut scoped_vars)?;
+        let rbrace = self.expect(&TokenKind::RBrace, "`}`")?;
+        let full_span = lbrace.span.merge(&rbrace.span);
+        Ok((body, full_span))
+    }
+
+    fn parse_block_items(&mut self, local_vars: &mut BTreeSet<String>) -> ParseResult<Expr> {
+        if self.peek() == &TokenKind::RBrace {
+            return Ok(Expr::unit(self.cur().span.clone()));
+        }
+
+        if self.peek() == &TokenKind::Kw(Keyword::Let) {
+            let let_tok = self.advance();
+            if self.eat(&TokenKind::LParen).is_some() {
+                let (left, _) = self.expect_bind_ident("left pair binding")?;
+                let _ = self.expect(&TokenKind::Comma, "`,`")?;
+                let (right, _) = self.expect_bind_ident("right pair binding")?;
+                let _ = self.expect(&TokenKind::RParen, "`)`")?;
+                let _ = self.expect(&TokenKind::Eq, "`=`")?;
+
+                if self.peek() == &TokenKind::Tilde {
+                    let scrut = self.parse_lens_ref(local_vars)?;
+                    self.expect_stmt_sep()?;
+                    if left != "_" {
+                        local_vars.insert(left.clone());
+                    }
+                    if right != "_" {
+                        local_vars.insert(right.clone());
+                    }
+                    let rest = self.parse_block_items(local_vars)?;
+                    let sp = let_tok.span.merge(&rest.span);
+                    return Ok(Expr::let_pair_lens(left, right, scrut, rest, sp));
+                }
+
+                let val = self.parse_expr(local_vars)?;
+                self.expect_stmt_sep()?;
+                if left != "_" {
+                    local_vars.insert(left.clone());
+                }
+                if right != "_" {
+                    local_vars.insert(right.clone());
+                }
+                let rest = self.parse_block_items(local_vars)?;
+                let sp = let_tok.span.merge(&rest.span);
+                return Ok(Expr::let_pair(left, right, val, rest, sp));
+            }
+
+            let (name, _) = self.expect_bind_ident("variable binding")?;
+            let _ = self.expect(&TokenKind::Eq, "`=`")?;
+            let val = self.parse_expr(local_vars)?;
+            self.expect_stmt_sep()?;
+            if name != "_" {
+                local_vars.insert(name.clone());
+            }
+            let rest = self.parse_block_items(local_vars)?;
+            let sp = let_tok.span.merge(&rest.span);
+            return Ok(Expr::let_in(name, val, rest, sp));
+        }
+
+        if self.peek() == &TokenKind::Kw(Keyword::Assert) {
+            let kw = self.advance();
+            let lhs = self.parse_add_expr(local_vars)?;
+            let op = self.expect_cmp_op()?;
+            let rhs = self.parse_add_expr(local_vars)?;
+            let semi = self.expect(&TokenKind::Semi, "`;` after `assert`")?;
+            let call_span = kw.span.merge(&semi.span);
+            let assert_call = self.make_assert_call(op, lhs, rhs, call_span.clone());
+            let rest = self.parse_block_items(local_vars)?;
+            let sp = call_span.merge(&rest.span);
+            return Ok(Expr::let_in("_", assert_call, rest, sp));
+        }
+
+        if self.peek() == &TokenKind::Kw(Keyword::AssertCmp) {
+            let kw = self.advance();
+            let op = self.expect_cmp_op()?;
+            let _ = self.expect(&TokenKind::LParen, "`(` after `assert_cmp` operator")?;
+            let lhs = self.parse_expr(local_vars)?;
+            let _ = self.expect(&TokenKind::Comma, "`,`")?;
+            let rhs = self.parse_expr(local_vars)?;
+            let _ = self.expect(&TokenKind::RParen, "`)`")?;
+            let semi = self.expect(&TokenKind::Semi, "`;` after `assert_cmp(...)`")?;
+            let call_span = kw.span.merge(&semi.span);
+            let assert_call = self.make_assert_call(op, lhs, rhs, call_span.clone());
+            let rest = self.parse_block_items(local_vars)?;
+            let sp = call_span.merge(&rest.span);
+            return Ok(Expr::let_in("_", assert_call, rest, sp));
+        }
+
+        let expr = self.parse_expr(local_vars)?;
+        if let Some(semi) = self.eat(&TokenKind::Semi) {
+            let rest = self.parse_block_items(local_vars)?;
+            let sp = expr.span.merge(&semi.span).merge(&rest.span);
+            return Ok(Expr::let_in("_", expr, rest, sp));
+        }
+
+        // Braced `if` / `case` items followed by further block items without a trailing `;`:
+        if self.peek() != &TokenKind::RBrace
+            && matches!(
+                expr.kind,
+                ExprKind::If { .. } | ExprKind::CaseSum { .. } | ExprKind::CaseSumLens { .. }
+            )
+        {
+            let rest = self.parse_block_items(local_vars)?;
+            let sp = expr.span.merge(&rest.span);
+            return Ok(Expr::let_in("_", expr, rest, sp));
+        }
+
+        Ok(expr)
+    }
+
+    fn expect_stmt_sep(&mut self) -> ParseResult<()> {
+        if self.eat(&TokenKind::Semi).is_some() || self.eat_kw(Keyword::In).is_some() {
+            Ok(())
+        } else {
+            Err(self.unexpected(
+                "`;` after statement",
+                [format!("Insert `;` before {}", self.cur().kind)],
+            ))
+        }
+    }
+
+    fn make_assert_call(&mut self, op: CmpOp, lhs: Expr, rhs: Expr, span: Span) -> Expr {
+        let callee = match op {
+            CmpOp::Eq => "assert_eq",
+            CmpOp::Ne => "assert_ne",
+            CmpOp::Lt => "assert_lt",
+            CmpOp::Le => "assert_le",
+            CmpOp::Gt => "assert_gt",
+            CmpOp::Ge => "assert_ge",
+        };
+        self.needed_assert_ops
+            .entry(callee.to_string())
+            .or_insert_with(|| span.clone());
+        Expr::call(callee, vec![CallArg::Val(lhs), CallArg::Val(rhs)], span)
+    }
+
+    fn parse_expr(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<Expr> {
+        if self.peek() == &TokenKind::Tilde {
+            let target = self.parse_lens_ref(local_vars)?;
+            let _ = self.expect(
+                &TokenKind::ColonEq,
+                "`:=` after `~` lens in value expression position",
+            )?;
+            let value = self.parse_expr(local_vars)?;
+            let sp = target.span.merge(&value.span);
+            return Ok(Expr::assign(target, value, sp));
+        }
+
+        let lhs_byte_start = self.cur().byte_start;
+        let lhs = self.parse_or_expr(local_vars)?;
+        let lhs_byte_end = self.tokens[self.pos.saturating_sub(1)].byte_end;
+
+        if self.peek() == &TokenKind::ColonEq {
+            let _ = self.advance();
+            let rhs_start = self.cur().byte_start;
+            let rhs_res = self.parse_expr(local_vars);
+            let rhs_end = self.tokens[self.pos.saturating_sub(1)].byte_end;
+            let lhs_src = self.slice(lhs_byte_start, lhs_byte_end);
+            let rhs_src = if rhs_res.is_ok() && rhs_end >= rhs_start {
+                self.slice(rhs_start, rhs_end)
+            } else {
+                "<expr>"
+            };
+            let semi_suffix = if self.peek() == &TokenKind::Semi {
+                ";"
+            } else {
+                ""
+            };
+            return Err(Box::new(Diagnostic::new(
+                E_PARSE_MISSING_TILDE,
+                lhs.span,
+                format!(
+                    "Lens assignment `:=` requires an explicit `~` flow-lens target, found value expression `{lhs_src}`."
+                ),
+            )
+            .with_repairs([
+                format!(
+                    "Prefix the assignment target with `~`: `~{lhs_src} := {rhs_src}{semi_suffix}`"
+                ),
+                format!(
+                    "use `let {lhs_src} = {rhs_src};` if binding a new local shadow variable instead of updating a lens"
+                ),
+            ])
+            .with_blind_spot(MISSING_TILDE_BLIND_SPOT)));
+        }
+
+        Ok(lhs)
+    }
+
+    fn parse_or_expr(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<Expr> {
+        let mut lhs = self.parse_and_expr(local_vars)?;
+        while self.eat(&TokenKind::PipePipe).is_some() {
+            let rhs = self.parse_and_expr(local_vars)?;
+            let sp = lhs.span.merge(&rhs.span);
+            lhs = Expr::bin_op(BinOp::Or, lhs, rhs, sp);
+        }
+        Ok(lhs)
+    }
+
+    fn parse_and_expr(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<Expr> {
+        let mut lhs = self.parse_cmp_expr(local_vars)?;
+        while self.eat(&TokenKind::AmpAmp).is_some() {
+            let rhs = self.parse_cmp_expr(local_vars)?;
+            let sp = lhs.span.merge(&rhs.span);
+            lhs = Expr::bin_op(BinOp::And, lhs, rhs, sp);
+        }
+        Ok(lhs)
+    }
+
+    fn parse_cmp_expr(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<Expr> {
+        let lhs = self.parse_add_expr(local_vars)?;
+        let bin = match self.peek() {
+            TokenKind::EqEq => Some(BinOp::Eq),
+            TokenKind::BangEq => Some(BinOp::Ne),
+            TokenKind::Lt => Some(BinOp::Lt),
+            TokenKind::LtEq => Some(BinOp::Le),
+            TokenKind::Gt => Some(BinOp::Gt),
+            TokenKind::GtEq => Some(BinOp::Ge),
+            _ => None,
+        };
+        if let Some(op) = bin {
+            let _ = self.advance();
+            let rhs = self.parse_add_expr(local_vars)?;
+            let sp = lhs.span.merge(&rhs.span);
+            Ok(Expr::bin_op(op, lhs, rhs, sp))
+        } else {
+            Ok(lhs)
+        }
+    }
+
+    fn parse_add_expr(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<Expr> {
+        let mut lhs = self.parse_mul_expr(local_vars)?;
+        loop {
+            let op = match self.peek() {
+                TokenKind::Plus => Some(BinOp::Add),
+                TokenKind::Minus => Some(BinOp::Sub),
+                _ => None,
+            };
+            let Some(bin) = op else { break };
+            let _ = self.advance();
+            let rhs = self.parse_mul_expr(local_vars)?;
+            let sp = lhs.span.merge(&rhs.span);
+            lhs = Expr::bin_op(bin, lhs, rhs, sp);
+        }
+        Ok(lhs)
+    }
+
+    fn parse_mul_expr(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<Expr> {
+        let mut lhs = self.parse_prefix_expr(local_vars)?;
+        while self.eat(&TokenKind::Star).is_some() {
+            let rhs = self.parse_prefix_expr(local_vars)?;
+            let sp = lhs.span.merge(&rhs.span);
+            lhs = Expr::bin_op(BinOp::Mul, lhs, rhs, sp);
+        }
+        Ok(lhs)
+    }
+
+    fn parse_prefix_expr(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<Expr> {
+        if let Some(bang) = self.eat(&TokenKind::Bang) {
+            let inner = self.parse_prefix_expr(local_vars)?;
+            let sp = bang.span.merge(&inner.span);
+            return Ok(Expr::promote_shared(inner, sp));
+        }
+
+        if let Some(minus) = self.eat(&TokenKind::Minus) {
+            if let TokenKind::IntLit(raw) = self.peek().clone() {
+                let lit_tok = self.advance();
+                let sp = minus.span.merge(&lit_tok.span);
+                let signed = if raw == 9_223_372_036_854_775_808 {
+                    i64::MIN
+                } else {
+                    let v = i64::try_from(raw).map_err(|_| {
+                        Diagnostic::new(
+                            E_PARSE_UNEXPECTED_TOKEN,
+                            sp.clone(),
+                            format!("Negative integer literal `-{raw}` overflows 64-bit `Int`."),
+                        )
+                        .with_repair("Keep `Int` constants within signed 64-bit bounds")
+                        .with_blind_spot(UNEXPECTED_TOKEN_BLIND_SPOT)
+                    })?;
+                    -v
+                };
+                return Ok(Expr::int(signed, sp));
+            }
+            let inner = self.parse_prefix_expr(local_vars)?;
+            let sp = minus.span.merge(&inner.span);
+            return Ok(Expr::bin_op(
+                BinOp::Sub,
+                Expr::int(0, minus.span),
+                inner,
+                sp,
+            ));
+        }
+
+        self.parse_primary_expr(local_vars)
+    }
+
+    fn parse_primary_expr(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<Expr> {
+        match self.peek().clone() {
+            // Missing `~` traps on lens-only keywords in value position:
+            TokenKind::Kw(kw @ (Keyword::Fst | Keyword::Snd))
+                if self.peek_next() == &TokenKind::LParen =>
+            {
+                let tok = self.advance();
+                let kw_str = kw.as_str();
+                Err(Box::new(Diagnostic::new(
+                    E_PARSE_MISSING_TILDE,
+                    tok.span,
+                    format!(
+                        "Lens construct `{kw_str}` cannot appear as a bare value expression without a leading `~` sigil."
+                    ),
+                )
+                .with_repairs([
+                    format!("Prefix `{kw_str}` with `~` (e.g., `~{kw_str}(...)`) when passing a borrow lens or assigning via `:=`"),
+                    "use `let (a, b) = pair;` to destructure an owned pair value".to_string(),
+                ])
+                .with_blind_spot(MISSING_TILDE_BLIND_SPOT)))
+            }
+            TokenKind::Kw(kw @ (Keyword::Fst | Keyword::Snd)) => {
+                let tok = self.advance();
+                Ok(Expr::var(kw.as_str(), tok.span))
+            }
+            TokenKind::Kw(Keyword::Lens) => {
+                let tok = self.advance();
+                Err(Box::new(Diagnostic::new(
+                    E_PARSE_MISSING_TILDE,
+                    tok.span,
+                    "Lens construct `lens` cannot appear as a bare value expression without a leading `~` sigil.".to_string(),
+                )
+                .with_repairs([
+                    "Wrap the split lens literal with `~`: `~(lens (v: T) <- get { put })`".to_string(),
+                ])
+                .with_blind_spot(MISSING_TILDE_BLIND_SPOT)))
+            }
+
+            TokenKind::LParen => {
+                let lp = self.advance();
+                if let Some(rp) = self.eat(&TokenKind::RParen) {
+                    return Ok(Expr::unit(lp.span.merge(&rp.span)));
+                }
+                let first = self.parse_expr(local_vars)?;
+                if self.eat(&TokenKind::Comma).is_some() {
+                    let mut elems = vec![first];
+                    while self.peek() != &TokenKind::RParen && self.peek() != &TokenKind::Eof {
+                        elems.push(self.parse_expr(local_vars)?);
+                        if self.eat(&TokenKind::Comma).is_none() {
+                            break;
+                        }
+                    }
+                    let rp = self.expect(&TokenKind::RParen, "`)`")?;
+                    let full_sp = lp.span.merge(&rp.span);
+                    let mut it = elems.into_iter().rev();
+                    let mut acc = it.next().expect("at least 1");
+                    for e in it {
+                        let sp = e.span.merge(&acc.span);
+                        acc = Expr::pair(e, acc, sp);
+                    }
+                    acc.span = full_sp;
+                    Ok(acc)
+                } else {
+                    let rp = self.expect(&TokenKind::RParen, "`)`")?;
+                    let mut grouped = first;
+                    grouped.span = lp.span.merge(&rp.span);
+                    Ok(grouped)
+                }
+            }
+
+            TokenKind::IntLit(_) => {
+                let (v, sp) = self.expect_int_i64("integer literal")?;
+                Ok(Expr::int(v, sp))
+            }
+
+            TokenKind::BoolLit(b) => {
+                let tok = self.advance();
+                Ok(Expr::bool_lit(b, tok.span))
+            }
+
+            TokenKind::Kw(Keyword::If) => self.parse_if_expr(local_vars),
+            TokenKind::Kw(Keyword::Case) => self.parse_case_expr(local_vars),
+            TokenKind::Kw(Keyword::Fn) => self.parse_closure_expr(local_vars),
+
+            // Also support inline `let x = v in body` in expression position (`specs/001` compatibility):
+            TokenKind::Kw(Keyword::Let) => {
+                let let_tok = self.advance();
+                let mut scoped = local_vars.clone();
+                if self.eat(&TokenKind::LParen).is_some() {
+                    let (left, _) = self.expect_bind_ident("left pair binding")?;
+                    let _ = self.expect(&TokenKind::Comma, "`,`")?;
+                    let (right, _) = self.expect_bind_ident("right pair binding")?;
+                    let _ = self.expect(&TokenKind::RParen, "`)`")?;
+                    let _ = self.expect(&TokenKind::Eq, "`=`")?;
+                    if self.peek() == &TokenKind::Tilde {
+                        let scrut = self.parse_lens_ref(&scoped)?;
+                        let _ = self.expect_kw(Keyword::In)?;
+                        if left != "_" {
+                            scoped.insert(left.clone());
+                        }
+                        if right != "_" {
+                            scoped.insert(right.clone());
+                        }
+                        let body = self.parse_expr(&scoped)?;
+                        let sp = let_tok.span.merge(&body.span);
+                        return Ok(Expr::let_pair_lens(left, right, scrut, body, sp));
+                    }
+                    let val = self.parse_expr(&scoped)?;
+                    let _ = self.expect_kw(Keyword::In)?;
+                    if left != "_" {
+                        scoped.insert(left.clone());
+                    }
+                    if right != "_" {
+                        scoped.insert(right.clone());
+                    }
+                    let body = self.parse_expr(&scoped)?;
+                    let sp = let_tok.span.merge(&body.span);
+                    return Ok(Expr::let_pair(left, right, val, body, sp));
+                }
+                let (name, _) = self.expect_bind_ident("variable binding")?;
+                let _ = self.expect(&TokenKind::Eq, "`=`")?;
+                let val = self.parse_expr(&scoped)?;
+                let _ = self.expect_kw(Keyword::In)?;
+                if name != "_" {
+                    scoped.insert(name.clone());
+                }
+                let body = self.parse_expr(&scoped)?;
+                let sp = let_tok.span.merge(&body.span);
+                Ok(Expr::let_in(name, val, body, sp))
+            }
+
+            TokenKind::Kw(Keyword::Inl) => {
+                let kw = self.advance();
+                let _ = self.expect(&TokenKind::LBracket, "`[` after `inl` (`inl[RightType](val)`)")?;
+                let (right_ty, _) = self.parse_plain_type()?;
+                let _ = self.expect(&TokenKind::RBracket, "`]`")?;
+                let _ = self.expect(&TokenKind::LParen, "`(`")?;
+                let val = if self.peek() == &TokenKind::RParen {
+                    Expr::unit(self.cur().span.clone())
+                } else {
+                    self.parse_expr(local_vars)?
+                };
+                let rp = self.expect(&TokenKind::RParen, "`)`")?;
+                Ok(Expr::inl(val, right_ty, kw.span.merge(&rp.span)))
+            }
+
+            TokenKind::Kw(Keyword::Inr) => {
+                let kw = self.advance();
+                let _ = self.expect(&TokenKind::LBracket, "`[` after `inr` (`inr[LeftType](val)`)")?;
+                let (left_ty, _) = self.parse_plain_type()?;
+                let _ = self.expect(&TokenKind::RBracket, "`]`")?;
+                let _ = self.expect(&TokenKind::LParen, "`(`")?;
+                let val = if self.peek() == &TokenKind::RParen {
+                    Expr::unit(self.cur().span.clone())
+                } else {
+                    self.parse_expr(local_vars)?
+                };
+                let rp = self.expect(&TokenKind::RParen, "`)`")?;
+                Ok(Expr::inr(left_ty, val, kw.span.merge(&rp.span)))
+            }
+
+            TokenKind::Kw(Keyword::None) => {
+                let kw = self.advance();
+                let _ = self.expect(&TokenKind::LBracket, "`[` after `none` (`none[PayloadType]`)")?;
+                let (right_ty, _) = self.parse_plain_type()?;
+                let rb = self.expect(&TokenKind::RBracket, "`]`")?;
+                let sp = kw.span.merge(&rb.span);
+                Ok(Expr::inl(Expr::unit(sp.clone()), right_ty, sp))
+            }
+
+            TokenKind::Kw(Keyword::Some) => {
+                let kw = self.advance();
+                let _ = self.expect(&TokenKind::LParen, "`(` after `some`")?;
+                let val = self.parse_expr(local_vars)?;
+                let rp = self.expect(&TokenKind::RParen, "`)`")?;
+                Ok(Expr::inr(PlainType::unit(), val, kw.span.merge(&rp.span)))
+            }
+
+            TokenKind::Kw(Keyword::Apply) => {
+                let kw = self.advance();
+                let _ = self.expect(&TokenKind::LParen, "`(` after `apply`")?;
+                let func = self.parse_expr(local_vars)?;
+                let _ = self.expect(&TokenKind::Comma, "`,`")?;
+                let arg = self.parse_call_arg(local_vars)?;
+                let rp = self.expect(&TokenKind::RParen, "`)`")?;
+                Ok(Expr::apply_closure(func, arg, kw.span.merge(&rp.span)))
+            }
+
+            TokenKind::Ident(name) => {
+                let id_tok = self.advance();
+                if self.eat(&TokenKind::LParen).is_some() {
+                    let mut args = self.parse_call_arg_list(local_vars)?;
+                    let rp = self.expect(&TokenKind::RParen, "`)`")?;
+                    let sp = id_tok.span.merge(&rp.span);
+                    if local_vars.contains(&name) && args.len() == 1 {
+                        let arg = args.remove(0);
+                        Ok(Expr::apply_closure(Expr::var(name, id_tok.span), arg, sp))
+                    } else {
+                        Ok(Expr::call(name, args, sp))
+                    }
+                } else {
+                    Ok(Expr::var(name, id_tok.span))
+                }
+            }
+
+            TokenKind::LBrace => Ok(self.parse_block(local_vars)?.0),
+
+            TokenKind::Tilde => Err(Box::new(Diagnostic::new(
+                E_PARSE_UNEXPECTED_TOKEN,
+                self.cur().span.clone(),
+                "Flow lens `~...` cannot be used directly as a plain value expression unless assigned via `:=` or passed as a call argument.".to_string(),
+            )
+            .with_repairs([
+                "Remove `~` if moving/copying the value directly".to_string(),
+                "use `~target := value` to assign through the lens or pass `~x` to a procedure expecting a flow borrow parameter".to_string(),
+            ])
+            .with_blind_spot(UNEXPECTED_TOKEN_BLIND_SPOT))),
+
+            _ => Err(self.unexpected(
+                "expression",
+                ["Write a value expression (`x`, `42`, `f(x)`, `if ... { ... } else { ... }`, or `{ ... }`)".to_string()],
+            )),
+        }
+    }
+
+    fn parse_if_expr(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<Expr> {
+        let if_tok = self.expect_kw(Keyword::If)?;
+        let cond = self.parse_expr(local_vars)?;
+        let _ = self.eat_kw(Keyword::Then);
+        let (then_br, _) = self.parse_block(local_vars)?;
+        let _ = self.expect_kw(Keyword::Else)?;
+        let else_br = if self.peek() == &TokenKind::Kw(Keyword::If) {
+            self.parse_if_expr(local_vars)?
+        } else {
+            self.parse_block(local_vars)?.0
+        };
+        let sp = if_tok.span.merge(&else_br.span);
+        Ok(Expr::if_expr(cond, then_br, else_br, sp))
+    }
+
+    fn parse_case_expr(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<Expr> {
+        let case_tok = self.expect_kw(Keyword::Case)?;
+        let scrutinee_is_lens = self.peek() == &TokenKind::Tilde;
+        let lens_scrut = if scrutinee_is_lens {
+            Some(self.parse_lens_ref(local_vars)?)
+        } else {
+            None
+        };
+        let val_scrut = if !scrutinee_is_lens {
+            Some(self.parse_expr(local_vars)?)
+        } else {
+            None
+        };
+
+        let _ = self.eat_kw(Keyword::Of);
+        let _ = self.expect(&TokenKind::LBrace, "`{` opening `case` arms")?;
+
+        let (left_var, left_br, right_var, right_br) = if self.eat_kw(Keyword::None).is_some() {
+            let _ = self.expect(&TokenKind::FatArrow, "`=>` after `none`")?;
+            let l_expr = self.parse_expr(local_vars)?;
+            let _ = self.expect(&TokenKind::Comma, "`,` separating `none` and `some` arms")?;
+            let _ = self.expect_kw(Keyword::Some)?;
+            let _ = self.expect(&TokenKind::LParen, "`(` after `some`")?;
+            let (r_var, _) = self.expect_bind_ident("`some` pattern variable")?;
+            let _ = self.expect(&TokenKind::RParen, "`)`")?;
+            let _ = self.expect(&TokenKind::FatArrow, "`=>`")?;
+            let mut r_scope = local_vars.clone();
+            if r_var != "_" {
+                r_scope.insert(r_var.clone());
+            }
+            let r_expr = self.parse_expr(&r_scope)?;
+            let _ = self.eat(&TokenKind::Comma);
+            ("_".to_string(), l_expr, r_var, r_expr)
+        } else {
+            let _ = self.expect_kw(Keyword::Inl)?;
+            let _ = self.expect(&TokenKind::LParen, "`(` after `inl`")?;
+            let l_var = if self.peek() == &TokenKind::RParen {
+                "_".to_string()
+            } else {
+                self.expect_bind_ident("`inl` pattern variable")?.0
+            };
+            let _ = self.expect(&TokenKind::RParen, "`)`")?;
+            let _ = self.expect(&TokenKind::FatArrow, "`=>`")?;
+            let mut l_scope = local_vars.clone();
+            if l_var != "_" {
+                l_scope.insert(l_var.clone());
+            }
+            let l_expr = self.parse_expr(&l_scope)?;
+            let sep_ok =
+                self.eat(&TokenKind::Comma).is_some() || self.eat(&TokenKind::Pipe).is_some();
+            if !sep_ok {
+                return Err(self.unexpected(
+                    "`,` separating `inl(...)` and `inr(...)` arms",
+                    ["Insert `,` before `inr(...) => ...`".to_string()],
+                ));
+            }
+            let _ = self.expect_kw(Keyword::Inr)?;
+            let _ = self.expect(&TokenKind::LParen, "`(` after `inr`")?;
+            let r_var = if self.peek() == &TokenKind::RParen {
+                "_".to_string()
+            } else {
+                self.expect_bind_ident("`inr` pattern variable")?.0
+            };
+            let _ = self.expect(&TokenKind::RParen, "`)`")?;
+            let _ = self.expect(&TokenKind::FatArrow, "`=>`")?;
+            let mut r_scope = local_vars.clone();
+            if r_var != "_" {
+                r_scope.insert(r_var.clone());
+            }
+            let r_expr = self.parse_expr(&r_scope)?;
+            let _ = self.eat(&TokenKind::Comma);
+            (l_var, l_expr, r_var, r_expr)
+        };
+
+        let rb = self.expect(&TokenKind::RBrace, "`}` closing `case`")?;
+        let sp = case_tok.span.merge(&rb.span);
+        if let Some(ls) = lens_scrut {
+            Ok(Expr::case_sum_lens(
+                ls, left_var, left_br, right_var, right_br, sp,
+            ))
+        } else {
+            Ok(Expr::case_sum(
+                val_scrut.expect("value scrutinee"),
+                left_var,
+                left_br,
+                right_var,
+                right_br,
+                sp,
+            ))
+        }
+    }
+
+    fn parse_closure_expr(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<Expr> {
+        let fn_tok = self.expect_kw(Keyword::Fn)?;
+        let _ = self.expect(&TokenKind::LParen, "`(` after `fn`")?;
+        let (param_name, _) = self.expect_ident("closure parameter name")?;
+        let _ = self.expect(&TokenKind::Colon, "`:`")?;
+        let (param_ty, _) = self.parse_param_type("closure parameter type")?;
+        let _ = self.expect(&TokenKind::RParen, "`)`")?;
+        let _ = self.expect(&TokenKind::Arrow, "`->`")?;
+        let (ret_ty, _) = self.parse_plain_type()?;
+        self.reject_curried_arrow("closure return type", &ret_ty.to_string())?;
+
+        let mut scoped = local_vars.clone();
+        scoped.insert(param_name.clone());
+        let (body, blk_span) = self.parse_block(&scoped)?;
+        Ok(Expr::closure(
+            param_name,
+            param_ty,
+            ret_ty,
+            body,
+            fn_tok.span.merge(&blk_span),
+        ))
+    }
+
+    fn parse_call_arg_list(
+        &mut self,
+        local_vars: &BTreeSet<String>,
+    ) -> ParseResult<Vec<CallArg>> {
+        let mut args = Vec::new();
+        while self.peek() != &TokenKind::RParen && self.peek() != &TokenKind::Eof {
+            args.push(self.parse_call_arg(local_vars)?);
+            if self.eat(&TokenKind::Comma).is_none() {
+                break;
+            }
+        }
+        Ok(args)
+    }
+
+    fn parse_call_arg(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<CallArg> {
+        if self.peek() == &TokenKind::Tilde {
+            Ok(CallArg::Lens(self.parse_lens_ref(local_vars)?))
+        } else {
+            Ok(CallArg::Val(self.parse_expr(local_vars)?))
+        }
+    }
+
+    fn parse_lens_ref(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<LensExpr> {
+        let tilde = self.expect(&TokenKind::Tilde, "`~` lens sigil")?;
+        let mut atom = self.parse_lens_atom(local_vars)?;
+        atom.span = tilde.span.merge(&atom.span);
+        Ok(atom)
+    }
+
+    fn parse_lens_atom(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<LensExpr> {
+        match self.peek().clone() {
+            TokenKind::Kw(kw @ (Keyword::Fst | Keyword::Snd))
+                if self.peek_next() == &TokenKind::LParen =>
+            {
+                let start = self.advance().span;
+                let _ = self.expect(&TokenKind::LParen, "`(`")?;
+                if self.peek() != &TokenKind::Tilde {
+                    return Err(Box::new(Diagnostic::new(
+                        E_PARSE_MISSING_TILDE,
+                        self.cur().span.clone(),
+                        format!(
+                            "`{}` requires a `~` flow-lens argument, found {}.",
+                            kw.as_str(),
+                            self.cur().kind
+                        ),
+                    )
+                    .with_repair(format!(
+                        "Prefix the inner lens argument with `~`: `~{}(~pair)`",
+                        kw.as_str()
+                    ))
+                    .with_blind_spot(MISSING_TILDE_BLIND_SPOT)));
+                }
+                let inner = self.parse_lens_ref(local_vars)?;
+                let rp = self.expect(&TokenKind::RParen, "`)`")?;
+                let sp = start.merge(&rp.span);
+                if kw == Keyword::Fst {
+                    Ok(LensExpr::fst(inner, sp))
+                } else {
+                    Ok(LensExpr::snd(inner, sp))
+                }
+            }
+            TokenKind::Kw(kw @ (Keyword::Fst | Keyword::Snd)) => {
+                let id_tok = self.advance();
+                let name = kw.as_str();
+                if self.eat(&TokenKind::Dot).is_some() {
+                    let (port, p_sp) = self.expect_ident("child port name")?;
+                    Ok(LensExpr::var(
+                        format!("{name}.{port}"),
+                        id_tok.span.merge(&p_sp),
+                    ))
+                } else {
+                    Ok(LensExpr::var(name, id_tok.span))
+                }
+            }
+            TokenKind::Ident(name) => {
+                let id_tok = self.advance();
+                if self.eat(&TokenKind::Dot).is_some() {
+                    let (port, p_sp) = self.expect_ident("child port name")?;
+                    Ok(LensExpr::var(
+                        format!("{name}.{port}"),
+                        id_tok.span.merge(&p_sp),
+                    ))
+                } else if self.eat(&TokenKind::LParen).is_some() {
+                    let args = self.parse_call_arg_list(local_vars)?;
+                    let rp = self.expect(&TokenKind::RParen, "`)`")?;
+                    Ok(LensExpr::call_lens(name, args, id_tok.span.merge(&rp.span)))
+                } else {
+                    Ok(LensExpr::var(name, id_tok.span))
+                }
+            }
+            TokenKind::LParen => {
+                let lp = self.advance();
+                let inner = self.parse_lens_expr(local_vars)?;
+                let rp = self.expect(&TokenKind::RParen, "`)`")?;
+                Ok(LensExpr {
+                    kind: inner.kind,
+                    span: lp.span.merge(&rp.span),
+                })
+            }
+            _ => Err(self.unexpected(
+                "lens target after `~` (`x`, `fst(~p)`, `snd(~p)`, `f(...)`, or `(lens ...)`)",
+                ["Write a variable or lens expression after `~` (e.g., `~b`, `~fst(~p)`, or `~nth_buf(~xs, i)`)".to_string()],
+            )),
+        }
+    }
+
+    fn parse_lens_expr(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<LensExpr> {
+        match self.peek().clone() {
+            TokenKind::Tilde => self.parse_lens_ref(local_vars),
+            TokenKind::Kw(kw @ (Keyword::Fst | Keyword::Snd)) => {
+                let start = self.advance().span;
+                let _ = self.expect(&TokenKind::LParen, "`(`")?;
+                if self.peek() != &TokenKind::Tilde {
+                    return Err(Box::new(Diagnostic::new(
+                        E_PARSE_MISSING_TILDE,
+                        self.cur().span.clone(),
+                        format!(
+                            "`{}` requires a `~` flow-lens argument, found {}.",
+                            kw.as_str(),
+                            self.cur().kind
+                        ),
+                    )
+                    .with_repair(format!(
+                        "Prefix the inner lens argument with `~`: `{}(~pair)`",
+                        kw.as_str()
+                    ))
+                    .with_blind_spot(MISSING_TILDE_BLIND_SPOT)));
+                }
+                let inner = self.parse_lens_ref(local_vars)?;
+                let rp = self.expect(&TokenKind::RParen, "`)`")?;
+                let sp = start.merge(&rp.span);
+                if kw == Keyword::Fst {
+                    Ok(LensExpr::fst(inner, sp))
+                } else {
+                    Ok(LensExpr::snd(inner, sp))
+                }
+            }
+            TokenKind::Kw(Keyword::Lens) => {
+                let kw = self.advance();
+                let _ = self.expect(&TokenKind::LParen, "`(` after `lens`")?;
+                let (put_var, _) = self.expect_ident("lens put variable")?;
+                let _ = self.expect(&TokenKind::Colon, "`:`")?;
+                let (put_ty, _) = self.parse_plain_type()?;
+                let _ = self.expect(&TokenKind::RParen, "`)`")?;
+                let _ = self.expect(&TokenKind::LeftArrow, "`<-` in `lens (v: T) <- get_expr`")?;
+                let get_expr = self.parse_expr(local_vars)?;
+                let mut put_scope = local_vars.clone();
+                put_scope.insert(put_var.clone());
+                let put_body = if self.eat_kw(Keyword::In).is_some() {
+                    self.parse_expr(&put_scope)?
+                } else {
+                    self.parse_block(&put_scope)?.0
+                };
+                let sp = kw.span.merge(&put_body.span);
+                Ok(LensExpr::lens_lit(get_expr, put_var, put_ty, put_body, sp))
+            }
+            TokenKind::Kw(Keyword::Let) => {
+                let let_tok = self.advance();
+                let _ = self.expect(&TokenKind::LParen, "`(` after `let` in lens destructuring")?;
+                let (left, _) = self.expect_ident("left lens pair variable")?;
+                let _ = self.expect(&TokenKind::Comma, "`,`")?;
+                let (right, _) = self.expect_ident("right lens pair variable")?;
+                let _ = self.expect(&TokenKind::RParen, "`)`")?;
+                let _ = self.expect(&TokenKind::Eq, "`=`")?;
+                if self.peek() != &TokenKind::Tilde {
+                    return Err(Box::new(Diagnostic::new(
+                        E_PARSE_MISSING_TILDE,
+                        self.cur().span.clone(),
+                        "Pair destructuring inside a lens body requires a `~` lens scrutinee.".to_string(),
+                    )
+                    .with_repair("Prefix the destructured lens scrutinee with `~`: `let (h, t) = ~pair; ...`")
+                    .with_blind_spot(MISSING_TILDE_BLIND_SPOT)));
+                }
+                let scrut = self.parse_lens_ref(local_vars)?;
+                self.expect_stmt_sep()?;
+                let body = self.parse_lens_expr(local_vars)?;
+                let sp = let_tok.span.merge(&body.span);
+                Ok(LensExpr {
+                    kind: LensExprKind::LetPairLens {
+                        left,
+                        right,
+                        scrutinee: Box::new(scrut),
+                        body: Box::new(body),
+                    },
+                    span: sp,
+                })
+            }
+            TokenKind::Kw(Keyword::If) => {
+                let if_tok = self.expect_kw(Keyword::If)?;
+                let cond = self.parse_expr(local_vars)?;
+                let _ = self.eat_kw(Keyword::Then);
+                let then_lens = if self.eat(&TokenKind::LBrace).is_some() {
+                    let l = self.parse_lens_expr(local_vars)?;
+                    let _ = self.expect(&TokenKind::RBrace, "`}`")?;
+                    l
+                } else {
+                    self.parse_lens_expr(local_vars)?
+                };
+                let _ = self.expect_kw(Keyword::Else)?;
+                let else_lens = if self.eat(&TokenKind::LBrace).is_some() {
+                    let l = self.parse_lens_expr(local_vars)?;
+                    let _ = self.expect(&TokenKind::RBrace, "`}`")?;
+                    l
+                } else {
+                    self.parse_lens_expr(local_vars)?
+                };
+                let sp = if_tok.span.merge(&else_lens.span);
+                Ok(LensExpr::if_lens(cond, then_lens, else_lens, sp))
+            }
+            _ => Err(Box::new(Diagnostic::new(
+                E_PARSE_MISSING_TILDE,
+                self.cur().span.clone(),
+                format!(
+                    "Expected flow lens expression (`~x`, `lens (...) <- ...`, `let (a, b) = ~...`, or `if ... {{ ~a }} else {{ ~b }}`), found {}.",
+                    self.cur().kind
+                ),
+            )
+            .with_repair("Prefix returned or borrowed lens targets with `~` (e.g., `~h` or `~nth_buf(~t, i - 1)`)")
+            .with_blind_spot(MISSING_TILDE_BLIND_SPOT))),
+        }
+    }
+
+    // =========================================================================
+    // §3.5 Reactor & Reaction Declarations (`Reactor⁰`)
+    // =========================================================================
+
+    fn parse_reactor_decl(&mut self) -> ParseResult<SurfaceReactorDecl> {
+        let r_tok = self.expect_kw(Keyword::Reactor)?;
+        let (name, _) = self.expect_ident("reactor name")?;
+        let _ = self.expect(&TokenKind::LBrace, "`{`")?;
+
+        let mut state: Option<SurfaceStateDecl> = None;
+        let mut inputs = Vec::new();
+        let mut outputs = Vec::new();
+        let mut actions = Vec::new();
+        let mut children = Vec::new();
+        let mut connections = Vec::new();
+        let mut invariants = Vec::new();
+        let mut reactions = Vec::new();
+
+        while self.peek() != &TokenKind::RBrace && self.peek() != &TokenKind::Eof {
+            match self.peek() {
+                TokenKind::Kw(Keyword::State) => {
+                    let st_tok = self.advance();
+                    if state.is_some() {
+                        return Err(Box::new(Diagnostic::new(
+                            E_PARSE_UNEXPECTED_TOKEN,
+                            st_tok.span,
+                            format!("Reactor `{name}` declares multiple `state` fields (`Reactor⁰` uses a single carrier `state s : T;`)."),
+                        )
+                        .with_repair("Combine multiple state components into a product type `state s : A * B;`")
+                        .with_blind_spot(UNEXPECTED_TOKEN_BLIND_SPOT)));
+                    }
+                    let (s_name, _) = self.expect_ident("state variable name")?;
+                    let _ = self.expect(&TokenKind::Colon, "`:`")?;
+                    let (s_ty, _) = self.parse_plain_type()?;
+                    self.reject_curried_arrow("reactor state type", &s_ty.to_string())?;
+                    let init_expr = if self.eat(&TokenKind::Eq).is_some() {
+                        Some(self.parse_expr(&BTreeSet::new())?)
+                    } else {
+                        None
+                    };
+                    let semi = self.expect(&TokenKind::Semi, "`;`")?;
+                    state = Some(SurfaceStateDecl {
+                        name: s_name,
+                        ty: s_ty,
+                        init_expr,
+                        span: st_tok.span.merge(&semi.span),
+                    });
+                }
+                TokenKind::Kw(Keyword::Input) => {
+                    let kw = self.advance();
+                    let (p_name, _) = self.expect_ident("input port name")?;
+                    let _ = self.expect(&TokenKind::Colon, "`:`")?;
+                    let (p_ty, _) = self.parse_plain_type()?;
+                    self.reject_curried_arrow("input port type", &p_ty.to_string())?;
+                    let semi = self.expect(&TokenKind::Semi, "`;`")?;
+                    inputs.push(PortDecl::new(p_name, p_ty, kw.span.merge(&semi.span)));
+                }
+                TokenKind::Kw(Keyword::Output) => {
+                    let kw = self.advance();
+                    let (p_name, _) = self.expect_ident("output port name")?;
+                    let _ = self.expect(&TokenKind::Colon, "`:`")?;
+                    let (p_ty, _) = self.parse_plain_type()?;
+                    self.reject_curried_arrow("output port type", &p_ty.to_string())?;
+                    let semi = self.expect(&TokenKind::Semi, "`;`")?;
+                    outputs.push(PortDecl::new(p_name, p_ty, kw.span.merge(&semi.span)));
+                }
+                TokenKind::Kw(Keyword::Logical | Keyword::Physical) => {
+                    let is_logical = self.peek() == &TokenKind::Kw(Keyword::Logical);
+                    let orig_tok = self.advance();
+                    let _ = self.expect_kw(Keyword::Action)?;
+                    let (a_name, _) = self.expect_ident("action name")?;
+                    let _ = self.expect(&TokenKind::Colon, "`:`")?;
+                    let (a_ty, _) = self.parse_plain_type()?;
+                    self.reject_curried_arrow("action payload type", &a_ty.to_string())?;
+
+                    let mut min_delay = 0u64;
+                    let mut min_spacing = 0u64;
+                    let mut policy = SpacingPolicy::Defer;
+
+                    if self.eat(&TokenKind::LBracket).is_some() {
+                        while self.peek() != &TokenKind::RBracket && self.peek() != &TokenKind::Eof
+                        {
+                            match self.peek() {
+                                TokenKind::Kw(Keyword::MinDelay) => {
+                                    let _ = self.advance();
+                                    let _ = self.expect(&TokenKind::Colon, "`:`")?;
+                                    min_delay = self.expect_int_u64("`min_delay`")?.0;
+                                }
+                                TokenKind::Kw(Keyword::MinSpacing) => {
+                                    let _ = self.advance();
+                                    let _ = self.expect(&TokenKind::Colon, "`:`")?;
+                                    min_spacing = self.expect_int_u64("`min_spacing`")?.0;
+                                }
+                                TokenKind::Kw(Keyword::Policy) => {
+                                    let _ = self.advance();
+                                    let _ = self.expect(&TokenKind::Colon, "`:`")?;
+                                    policy = match self.peek() {
+                                        TokenKind::Kw(Keyword::Defer) => {
+                                            let _ = self.advance();
+                                            SpacingPolicy::Defer
+                                        }
+                                        TokenKind::Kw(Keyword::Drop) => {
+                                            let _ = self.advance();
+                                            SpacingPolicy::Drop
+                                        }
+                                        TokenKind::Kw(Keyword::Replace) => {
+                                            let _ = self.advance();
+                                            SpacingPolicy::Replace
+                                        }
+                                        _ => {
+                                            return Err(self.unexpected(
+                                                "spacing policy (`Defer`, `Drop`, or `Replace`)",
+                                                ["Specify `policy: Defer`, `policy: Drop`, or `policy: Replace`".to_string()],
+                                            ));
+                                        }
+                                    };
+                                }
+                                _ => {
+                                    return Err(self.unexpected(
+                                        "action attribute (`min_delay`, `min_spacing`, or `policy`)",
+                                        ["Use `[min_delay: 0, min_spacing: 0, policy: Defer]`".to_string()],
+                                    ));
+                                }
+                            }
+                            if self.eat(&TokenKind::Comma).is_none() {
+                                break;
+                            }
+                        }
+                        let _ = self.expect(&TokenKind::RBracket, "`]`")?;
+                    }
+
+                    let semi = self.expect(&TokenKind::Semi, "`;`")?;
+                    let sp = orig_tok.span.merge(&semi.span);
+                    let decl = if is_logical {
+                        ActionDecl::logical(a_name, a_ty, sp)
+                    } else {
+                        ActionDecl::physical(a_name, a_ty, sp)
+                    }
+                    .with_min_delay(min_delay)
+                    .with_min_spacing(min_spacing)
+                    .with_policy(policy);
+                    actions.push(decl);
+                }
+                TokenKind::Kw(Keyword::Child) => {
+                    let kw = self.advance();
+                    let (inst_name, _) = self.expect_ident("child instance name")?;
+                    let _ = self.expect(&TokenKind::Eq, "`=`")?;
+                    let (reactor_ty, _) = self.expect_ident("child reactor type")?;
+                    let semi = self.expect(&TokenKind::Semi, "`;`")?;
+                    children.push(ChildDecl::new(
+                        inst_name,
+                        reactor_ty,
+                        kw.span.merge(&semi.span),
+                    ));
+                }
+                TokenKind::Kw(Keyword::Connect) => {
+                    let kw = self.advance();
+                    let (src, _) = self.parse_port_ref()?;
+                    let _ = self.expect(&TokenKind::Arrow, "`->` in `connect src -> dst;`")?;
+                    let (dst, _) = self.parse_port_ref()?;
+                    let semi = self.expect(&TokenKind::Semi, "`;`")?;
+                    connections.push(Connection::new(src, dst, kw.span.merge(&semi.span)));
+                }
+                TokenKind::Kw(Keyword::Invariant) => {
+                    let kw = self.advance();
+                    let raw_atoms = self.parse_rel_formula()?;
+                    let semi = self.expect(&TokenKind::Semi, "`;`")?;
+                    let mapped: Vec<RelAtom> = raw_atoms
+                        .into_iter()
+                        .map(|a| Self::map_rel_atom(a, ContractTargetCtx::ReactorInvariant))
+                        .collect();
+                    invariants.push(SurfaceInvariant {
+                        atoms: mapped,
+                        span: kw.span.merge(&semi.span),
+                    });
+                }
+                TokenKind::Kw(Keyword::Reaction) => {
+                    reactions.push(self.parse_reaction_decl()?);
+                }
+                _ => {
+                    return Err(self.unexpected(
+                        "reactor member (`state`, `input`, `output`, `logical action`, `physical action`, `child`, `connect`, `invariant`, or `reaction`)",
+                        [format!("Close `reactor {name}` with `}}` or add a valid reactor member declaration")],
+                    ));
+                }
+            }
+        }
+
+        let rb = self.expect(&TokenKind::RBrace, "`}`")?;
+        Ok(SurfaceReactorDecl {
+            name,
+            state,
+            inputs,
+            outputs,
+            actions,
+            children,
+            connections,
+            invariants,
+            reactions,
+            span: r_tok.span.merge(&rb.span),
+        })
+    }
+
+    fn parse_port_ref(&mut self) -> ParseResult<(PortRef, Span)> {
+        let (first, s1) = self.expect_ident("port or child name")?;
+        if self.eat(&TokenKind::Dot).is_some() {
+            let (port, s2) = self.expect_ident("port name")?;
+            Ok((PortRef::child(first, port), s1.merge(&s2)))
+        } else {
+            Ok((PortRef::local(first), s1))
+        }
+    }
+
+    fn parse_reaction_decl(&mut self) -> ParseResult<SurfaceReactionDecl> {
+        let rxn_tok = self.expect_kw(Keyword::Reaction)?;
+        let (name, _) = self.expect_ident("reaction name")?;
+
+        let priority = if self.eat_kw(Keyword::Stateless).is_some() {
+            Priority::Stateless
+        } else if self.eat_kw(Keyword::Priority).is_some() {
+            let (raw_k, sp) = self.expect_int_u64("reaction priority")?;
+            let k = u32::try_from(raw_k).map_err(|_| {
+                Diagnostic::new(
+                    E_PARSE_UNEXPECTED_TOKEN,
+                    sp,
+                    format!("Reaction priority `{raw_k}` exceeds 32-bit range."),
+                )
+                .with_repair("Use a small positive integer priority `1`, `2`, `3`, ...")
+                .with_blind_spot(UNEXPECTED_TOKEN_BLIND_SPOT)
+            })?;
+            Priority::Ordered(k)
+        } else {
+            return Err(self.unexpected(
+                "`priority <k>` or `stateless` after reaction name",
+                [format!(
+                    "Specify `reaction {name} priority 1 (...) -> 1` or `reaction {name} stateless (...) -> 1`"
+                )],
+            ));
+        };
+
+        let _ = self.expect(&TokenKind::LParen, "`(` opening reaction clauses")?;
+
+        let mut state_clause = None;
+        let mut triggers = Vec::new();
+        let mut sources = Vec::new();
+        let mut effects = Vec::new();
+        let mut actions = Vec::new();
+
+        while self.peek() != &TokenKind::RParen && self.peek() != &TokenKind::Eof {
+            match self.peek() {
+                TokenKind::Kw(Keyword::State) => {
+                    let kw = self.advance();
+                    let _ = self.expect(&TokenKind::Colon, "`:` after `state`")?;
+                    let (st_var, _) = self.expect_ident("reaction state variable")?;
+                    let _ = self.expect(&TokenKind::Colon, "`:`")?;
+                    let (ft, ft_sp) = self.parse_flow_type("reaction `state` flow type")?;
+                    state_clause = Some((st_var, ft, kw.span.merge(&ft_sp)));
+                }
+                TokenKind::Kw(Keyword::Triggers) => {
+                    let _ = self.advance();
+                    let _ = self.expect(&TokenKind::Colon, "`:` after `triggers`")?;
+                    let _ = self.expect(&TokenKind::LParen, "`(`")?;
+                    while self.peek() != &TokenKind::RParen && self.peek() != &TokenKind::Eof {
+                        triggers.push(self.parse_trig_binding()?);
+                        if self.eat(&TokenKind::Comma).is_none() {
+                            break;
+                        }
+                    }
+                    let _ = self.expect(&TokenKind::RParen, "`)`")?;
+                }
+                TokenKind::Kw(Keyword::Sources) => {
+                    let _ = self.advance();
+                    let _ = self.expect(&TokenKind::Colon, "`:` after `sources`")?;
+                    let _ = self.expect(&TokenKind::LParen, "`(`")?;
+                    while self.peek() != &TokenKind::RParen && self.peek() != &TokenKind::Eof {
+                        let (v_name, s1) = self.expect_ident("source binding variable")?;
+                        let _ = self.expect(&TokenKind::Colon, "`:`")?;
+                        let (port, mut s2) = self.parse_port_ref()?;
+                        let mut annot_ty = None;
+                        if self.eat(&TokenKind::Colon).is_some() {
+                            let _ = self.expect_kw(Keyword::Maybe)?;
+                            let _ = self.expect(&TokenKind::LParen, "`(`")?;
+                            let (pt, _) = self.parse_plain_type()?;
+                            s2 = self.expect(&TokenKind::RParen, "`)`")?.span;
+                            annot_ty = Some(pt);
+                        }
+                        sources.push((SourceBinding::new(v_name, port, s1.merge(&s2)), annot_ty));
+                        if self.eat(&TokenKind::Comma).is_none() {
+                            break;
+                        }
+                    }
+                    let _ = self.expect(&TokenKind::RParen, "`)`")?;
+                }
+                TokenKind::Kw(Keyword::Effects) => {
+                    let _ = self.advance();
+                    let _ = self.expect(&TokenKind::Colon, "`:` after `effects`")?;
+                    let _ = self.expect(&TokenKind::LParen, "`(`")?;
+                    while self.peek() != &TokenKind::RParen && self.peek() != &TokenKind::Eof {
+                        let (port, s1) = self.parse_port_ref()?;
+                        let _ = self.expect(&TokenKind::Colon, "`:`")?;
+                        let mode = match self.peek() {
+                            TokenKind::Kw(Keyword::OutLin) => {
+                                let _ = self.advance();
+                                EffectMode::OutLin
+                            }
+                            TokenKind::Kw(Keyword::OutShare) => {
+                                let _ = self.advance();
+                                EffectMode::OutShare
+                            }
+                            _ => {
+                                return Err(self.unexpected(
+                                    "`OutLin(T)` or `OutShare(T)` in `effects`",
+                                    [format!("Annotate `{port}` as `{port} : OutLin(T)` or `{port} : OutShare(T)`")],
+                                ));
+                            }
+                        };
+                        let _ = self.expect(&TokenKind::LParen, "`(`")?;
+                        let (payload_ty, _) = self.parse_plain_type()?;
+                        let rp = self.expect(&TokenKind::RParen, "`)`")?;
+                        effects.push(SurfaceEffect {
+                            port,
+                            mode,
+                            payload_ty,
+                            span: s1.merge(&rp.span),
+                        });
+                        if self.eat(&TokenKind::Comma).is_none() {
+                            break;
+                        }
+                    }
+                    let _ = self.expect(&TokenKind::RParen, "`)`")?;
+                }
+                TokenKind::Kw(Keyword::Actions) => {
+                    let _ = self.advance();
+                    let _ = self.expect(&TokenKind::Colon, "`:` after `actions`")?;
+                    let _ = self.expect(&TokenKind::LParen, "`(`")?;
+                    while self.peek() != &TokenKind::RParen && self.peek() != &TokenKind::Eof {
+                        let (act_name, s1) = self.expect_ident("action name")?;
+                        let _ = self.expect(&TokenKind::Colon, "`:`")?;
+                        let _ = self.expect_kw(Keyword::ActCap)?;
+                        let _ = self.expect(&TokenKind::LParen, "`(`")?;
+                        let (payload_ty, _) = self.parse_plain_type()?;
+                        let rp = self.expect(&TokenKind::RParen, "`)`")?;
+                        actions.push(SurfaceActionCap {
+                            action: act_name,
+                            payload_ty,
+                            span: s1.merge(&rp.span),
+                        });
+                        if self.eat(&TokenKind::Comma).is_none() {
+                            break;
+                        }
+                    }
+                    let _ = self.expect(&TokenKind::RParen, "`)`")?;
+                }
+                _ => {
+                    return Err(self.unexpected(
+                        "reaction clause (`state`, `triggers`, `sources`, `effects`, or `actions`)",
+                        ["Specify `triggers: (...)` and optional `state`, `sources`, `effects`, `actions` clauses".to_string()],
+                    ));
+                }
+            }
+            if self.eat(&TokenKind::Comma).is_none() {
+                break;
+            }
+        }
+
+        let _ = self.expect(&TokenKind::RParen, "`)` closing reaction clauses")?;
+        let _ = self.expect(&TokenKind::Arrow, "`->`")?;
+        let (ret_ty, ret_sp) = self.parse_plain_type()?;
+        self.reject_curried_arrow("reaction return type", &ret_ty.to_string())?;
+        if !ret_ty.is_unit_erased() {
+            return Err(Box::new(Diagnostic::new(
+                E_PARSE_UNEXPECTED_TOKEN,
+                ret_sp,
+                format!("Reaction `{name}` must return unit `1`, found `{ret_ty}`."),
+            )
+            .with_repair(format!("Change reaction `{name}` return type to `-> 1`"))
+            .with_blind_spot(UNEXPECTED_TOKEN_BLIND_SPOT)));
+        }
+
+        let mut rxn_locals = BTreeSet::new();
+        if let Some((ref st_var, _, _)) = state_clause {
+            rxn_locals.insert(st_var.clone());
+        }
+        for tb in &triggers {
+            if let SurfaceTrigger::Bound {
+                var: Some(ref v), ..
+            } = tb
+            {
+                if v != "_" {
+                    rxn_locals.insert(v.clone());
+                }
+            }
+        }
+        for (sb, _) in &sources {
+            rxn_locals.insert(sb.param_reg.clone());
+        }
+
+        let (body, blk_span) = self.parse_block(&rxn_locals)?;
+        Ok(SurfaceReactionDecl {
+            name,
+            priority,
+            state_clause,
+            triggers,
+            sources,
+            effects,
+            actions,
+            body,
+            span: rxn_tok.span.merge(&blk_span),
+        })
+    }
+
+    fn parse_trig_binding(&mut self) -> ParseResult<SurfaceTrigger> {
+        if let Some(tok) = self.eat_kw(Keyword::Startup) {
+            return Ok(SurfaceTrigger::Startup(tok.span));
+        }
+        if let Some(tok) = self.eat_kw(Keyword::Shutdown) {
+            return Ok(SurfaceTrigger::Shutdown(tok.span));
+        }
+
+        // Lookahead for `BindIdent ":" PortRef`:
+        if matches!(self.peek(), TokenKind::Ident(_) | TokenKind::Underscore)
+            && self.peek_next() == &TokenKind::Colon
+        {
+            let (bind_var, s1) = self.expect_bind_ident("trigger payload variable")?;
+            let _ = self.expect(&TokenKind::Colon, "`:`")?;
+            let (target, s2) = self.parse_port_ref()?;
+            let var_opt = if bind_var == "_" {
+                None
+            } else {
+                Some(bind_var)
+            };
+            return Ok(SurfaceTrigger::Bound {
+                var: var_opt,
+                target,
+                span: s1.merge(&s2),
+            });
+        }
+
+        let (target, sp) = self.parse_port_ref()?;
+        Ok(SurfaceTrigger::Bound {
+            var: None,
+            target,
+            span: sp,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+enum RawContractClause {
+    Requires(Vec<RelAtom>, Span),
+    Ensures(Vec<RelAtom>, Span),
+    Decreases(VarExpr, Span),
+}
+
+impl RawContractClause {
+    fn span(&self) -> &Span {
+        match self {
+            Self::Requires(_, s) | Self::Ensures(_, s) | Self::Decreases(_, s) => s,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum RelExprPiece {
+    Lin(LinTerm),
+    VarDiff(String, String, Span),
+}

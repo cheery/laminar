@@ -363,7 +363,12 @@ impl<'a> TagLowerer<'a> {
                     r.decl.triggers.len() == 1 && r.decl.triggers[0].trigger == TriggerRef::Startup;
                 let pure_shutdown = r.decl.triggers.len() == 1
                     && r.decl.triggers[0].trigger == TriggerRef::Shutdown;
-                !pure_startup && !pure_shutdown
+                let carrier_changing = r
+                    .decl
+                    .state_flow
+                    .as_ref()
+                    .is_some_and(|f| f.before != f.after);
+                !((pure_startup || pure_shutdown) && carrier_changing)
             })
             .collect();
 

@@ -22,3 +22,27 @@ Required template for each fault under `## Faults`:
 - **repro**: `cargo test --offline -p laminar-pipeline`
 - **root_cause**: `LpvmGoal::Call` applied `DCE-CarrierId` (`[out_c ↦ in_c]`) unconditionally into `head_map` even when `out_c` was a branch-divergent head output in `pinned_heads`, because `plan.stripped_id` had already stripped `out_c` globally; fixed by renaming local in-block definitions in-place (`0` goals) or emitting a 1-to-1 `_dce_id_<T>` move when `in_c` entered from outside the branch.
 - **regression_test**: `crates/laminar-verify/src/lib.rs`
+
+### BUG-002: Carrier-preserving `startup`/`shutdown` reactions omitted from `step_tag_<root>`
+
+- **status**: fixed
+- **symptom**: Carrier-preserving single-trigger `startup` reactions (`state_flow: None` or `S_r / S_r`, such as `RetryWorker.boot` in `specs/004-surface-and-pipeline.md` `POS-04`) are silently dropped from `step_tag_<root>` and never fire at `Tag::ORIGIN` `(0, 0)`.
+- **repro**: `cargo test --offline -p laminar-pipeline`
+- **root_cause**: `TagLowerer::new` (`crates/laminar-reactor/src/lower.rs`) and `StepTagAbi::from_verified` (`crates/laminar-pipeline/src/runtime.rs`) filtered out all single-trigger `Startup` and `Shutdown` reactions unconditionally instead of only carrier-changing constructive/destructive transitions (`flow.before != flow.after`).
+- **regression_test**: `crates/laminar-pipeline/src/lib.rs`
+
+### BUG-003: `ProgramUnit::proc_contracts` rejects `extern proc` contracts (`E-PIPELINE-UNKNOWN-CONTRACT-TARGET`)
+
+- **status**: fixed
+- **symptom**: Attaching `requires` / `ensures` contracts declared on an `extern proc` (e.g., `uncons_buf` in `specs/004-surface-and-pipeline.md` `POS-02` or custom foreign procedures) into `ProgramUnit::proc_contracts` fails in `attach_proc_contracts` with `E-PIPELINE-UNKNOWN-CONTRACT-TARGET`, and custom `extern proc` contracts are ignored by `build_pipeline_prim_registry`.
+- **repro**: `cargo test --offline -p laminar-pipeline`
+- **root_cause**: `attach_proc_contracts` checked `contracts_map` only against `LpvmModule::procs` (omitting `ExternProcDecl` names) and `build_pipeline_prim_registry` registered custom externs with empty `requires`/`ensures`; fixed by recognizing `ExternProcDecl` names in `attach_proc_contracts` and resolving external contracts onto `PrimSpec` in `build_pipeline_prim_registry`.
+- **regression_test**: `crates/laminar-pipeline/src/lib.rs`
+
+### BUG-004: `canonicalize_flow_lpvm` leaves `pack_clos_*`, `promote_shared`, and `unshare_clos` unlowered
+
+- **status**: fixed
+- **symptom**: Compiling `λ_F⁰` programs containing closures (`fn(...)`) or `!expr` (`PromoteShared`) through `laminar_pipeline::compile_and_verify` fails Stage-4/5 translation validation with `E-LPVM-UNKNOWN-PRIM` on `pack_clos_*`, `unpack_clos_*`, `inspect_clos_tag`, `promote_shared`, and `unshare_clos`.
+- **repro**: `cargo test --offline -p laminar-pipeline`
+- **root_cause**: `canonicalize_flow_lpvm` (`crates/laminar-pipeline/src/bridge.rs`) defunctionalized recursive list zippers (`Zip_*`) and scalar boolean helpers, but omitted defunctionalization of `Fn(...)` capture environments and unrestricted `!T` promotion; fixed by adding `canonicalize_closures_and_shared` lowering closure groups onto ground `PackPair`/`UnpackPair`/`PackInl`/`PackInr`/`InspectTag` representations.
+- **regression_test**: `crates/laminar-pipeline/src/lib.rs`

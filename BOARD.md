@@ -12,23 +12,34 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Ready
 
-### C-011: Implement `.lam` lexer and `LL(1)` recursive-descent parser (`laminar-syntax`)
+### C-013: Specify multi-file `.lam` module imports and acyclic package graphs (`OQ-004-1`)
 
-- **depends_on**: C-009
-- **owns**: crates/laminar-syntax/
-- **because**: Translates `.lam` source files with exact 1-based UTF-8 `Span` coordinates into `laminar-flow` and `laminar-reactor` ASTs per `specs/004-surface-and-pipeline.md`, emitting structured parse-repair diagnostics (`E-PARSE-MISSING-TILDE`, `E-PARSE-CURRIED-FN`, `E-PARSE-UNEXPECTED-TOKEN`) on syntax errors.
-- **postcondition**: Standalone `laminar-syntax` crate parses all positive `.lam` surface programs (`POS-01`–`POS-04`) from `specs/004-surface-and-pipeline.md` and emits structured repair diagnostics on negative syntax fixtures (`NEG-01`).
-- **verify**: `./gate && cargo test --offline -p laminar-syntax`
+- **depends_on**: C-011, C-012
+- **owns**: specs/005-module-imports.md
+- **because**: Extends self-contained `.lam` v0 files to explicit DAG module imports (`import "path.lam" exposing (...);`) while preserving `O(|decl|)` modular header lookup without ambient namespaces (`OQ-004-1`).
+- **postcondition**: Complete `005` specification with cycle-detection rules, span resolution across files, and worked positive/negative repair diagnostics.
+- **verify**: `./gate`
 
-### C-012: Implement `laminar` CLI binary (`check`, `verify`, `emit-lpvm`, `run`)
+### C-014: Specify immutable byte-slice literals (`b"..." : !Bytes`) with static `Oct_≠` `len` axioms (`OQ-004-2`)
 
-- **depends_on**: C-009, C-010, C-011
-- **owns**: crates/laminar-cli/
-- **because**: Connects `laminar-syntax` and `crates/laminar-pipeline/` into a single sub-second command-line executable supporting `--diagnostics=text|json` for closed-loop AI agent coding and human auditing (`specs/004-surface-and-pipeline.md`).
-- **postcondition**: `laminar-cli` binary runs end-to-end `.lam` fixture suites (`POS-01`–`POS-04` and `NEG-01`–`NEG-04`) in `< 1s` with deterministic exit codes (`0`, `1`, `2`) and RFC 8259 JSON-Lines repair output.
-- **verify**: `./gate && cargo test --offline`
+- **depends_on**: C-011, C-012
+- **owns**: specs/006-byte-literals.md
+- **because**: Enables zero-copy protocol framing and header parsing with compile-time `len(lit) == k` measure axioms in `Oct_≠` (`OQ-004-2`).
+- **postcondition**: Complete `006` specification covering lexical escaping, `!Bytes` typing, `Oct_≠` length seeding, and worked positive/negative repair diagnostics.
+- **verify**: `./gate`
+
+### C-015: Specify capability-safe host FFI bindings and bounded `physical action` ingress (`OQ-004-3`)
+
+- **depends_on**: C-010, C-012
+- **owns**: specs/007-host-ffi.md
+- **because**: Connects `extern proc` declarations and linear `physical action` queues (`try_push_physical`) to host Rust callbacks without violating `Buf / Buf` single-consumer linearity (`OQ-004-3`).
+- **postcondition**: Complete `007` specification defining the safe Rust host registration contract, backpressure return semantics, and worked positive/negative repair diagnostics.
+- **verify**: `./gate`
 
 ## Done
+
+- `C-012`: Implement `crates/laminar-cli/` `laminar` executable (`check`, `verify`, `emit-lpvm`, `run`) with `--diagnostics=text|json` and deterministic exit codes `0`/`1`/`2` (`4/4` unit + binary e2e tests, `2026-12-05`).
+- `C-011`: Implement `crates/laminar-syntax/` UTF-8 `.lam` lexer, `LL(1)` recursive-descent parser, and Flow/Reactor/Invariant elaborator (`8/8` tests, `2026-12-05`).
 
 - `C-010`: Implement `crates/laminar-pipeline/` cross-crate Flow + Reactor -> `Oct_≠` verify & DCE -> `LPVM_L` translation validation -> multi-tag execution engine (`7/7` end-to-end tests, `2026-12-05`).
 - `C-009`: Specify `.lam` `LL(1)` surface grammar, 6-stage translation-validated pipeline, and CLI protocol in `specs/004-surface-and-pipeline.md` (`2026-12-05`).

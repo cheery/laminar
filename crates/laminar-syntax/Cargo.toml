@@ -1,0 +1,11 @@
+[package]
+name = "laminar-syntax"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+laminar-core = { path = "../laminar-core" }
+laminar-flow = { path = "../laminar-flow" }
+laminar-lpvm = { path = "../laminar-lpvm" }
+laminar-pipeline = { path = "../laminar-pipeline" }
+laminar-reactor = { path = "../laminar-reactor" }

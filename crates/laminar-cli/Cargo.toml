@@ -1,0 +1,19 @@
+[package]
+name = "laminar-cli"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "laminar_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "laminar"
+path = "src/main.rs"
+
+[dependencies]
+laminar-core = { path = "../laminar-core" }
+laminar-lpvm = { path = "../laminar-lpvm" }
+laminar-pipeline = { path = "../laminar-pipeline" }
+laminar-reactor = { path = "../laminar-reactor" }
+laminar-syntax = { path = "../laminar-syntax" }

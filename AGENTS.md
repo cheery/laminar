@@ -7,7 +7,7 @@ AI-written, machine-proven, human-audited language uniting Flow Typing, LPVM, an
 - `CHARTER.md` — Project purpose, 3 pillars, core IR seam, and non-negotiable invariants.
 - `docs/foundations.md` — Distilled formalisms, citations, and cross-pillar synthesis.
 - `DECISIONS.md` — Active architectural and process decisions (`DEC-NNN`).
-- `BOARD.md` — Single-piece-flow Kanban (`WIP <= 1`: `Escalations`, `Active`, `Ready`).
+- `BOARD.md` — DAG Kanban (`WIP <= 1` per worktree; `depends_on` tracks parallel frontier).
 - `BUGS.md` — Fault address registry (`BUG-NNN` assigned *before* fixing; proof required).
 - `JOURNAL.md` — Newest-first session handoff + 3-question artifact-backed Kaizen (`<= 10`).
 - `specs/` — Formal specs + positive/negative diagnostic examples (`specs/000-spec-standard.md`).
@@ -15,7 +15,7 @@ AI-written, machine-proven, human-audited language uniting Flow Typing, LPVM, an
 
 ## Commands
 
-- `./gate` — Run all sub-second structural gates (also runs automatically on `git commit`).
+- `./gate` — Run all sub-second structural gates (`./gate --ready` lists parallelizable cards).
 - `./gate --list` — Inspect every gate's rule and explicit `does_not_see` blind spot.
 - `./gate --self-test` — Run positive and negative unit tests for the gate suite itself.
 
@@ -32,3 +32,4 @@ AI-written, machine-proven, human-audited language uniting Flow Typing, LPVM, an
 - **T02**: In-place linear mutation in LPVM is sound **only** because factored guard trees enforce mutually exclusive, exhaustive complementary guards (zero backtracking); never emit overlapping stateful clauses.
 - **T03**: Logical actions add `>= (0, 1)` microstep delay (breaking instantaneous `γ_N` cycles), **except** stuttering Zeno microstep loops `(t, 0), (t, 1), ...`, which remain undecidable without explicit bounds.
 - **T04**: Never weaken a gate or write `mistakes_and_mechanism: none` to rush a commit; every real mistake must produce a `gate:`, `trap:`, `bug:`, `card:`, `spec:`, `dec:`, or `test:` artifact.
+- **T05**: Never inspect a linear sum tag via `tag_of(v ; tag)` followed by `unpack(v ; x)` (double-consuming `v`); always thread capability via `inspect_tag(v_0 ; tag, v_1)` so syntactic linear single-use holds uniformly.

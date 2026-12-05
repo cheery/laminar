@@ -36,3 +36,10 @@ Durable state-of-truth log of *why* Laminar's process and architecture are struc
 - **context**: Autonomous sessions easily fragment attention across half-finished tasks or patch bugs inline without recording root causes or regression tests.
 - **decision**: Enforce `WIP <= 1` across `BOARD.md` (`## Active`) and `BUGS.md` (`status: active`) via gate `G04`. Require every card to declare `because`, `postcondition`, and an executable/falsifiable `verify` check, and forbid marking any `BUG-NNN` entry `fixed` unless `root_cause` is explained and `regression_test` points to an existing repository file.
 - **consequences**: Any session resuming work faces at most one active work item with an explicit verification command, and every closed fault permanently strengthens the test suite.
+
+## DEC-006: Model `BOARD.md` as an explicit acyclic dependency DAG for parallel worktrees
+
+- **status**: accepted
+- **context**: Treating `BOARD.md` as a purely sequential FIFO hides genuine parallelism once core IR/type specifications lock down module boundaries, yet removing `WIP <= 1` inside a single working tree invites half-finished multitasking.
+- **decision**: Require every card in `BOARD.md` to declare `- **depends_on**: none | C-NNN[, C-MMM]`. Gate `G04` verifies that `depends_on` references valid card IDs, forms a **DAG** (no dependency cycles), and forbids moving a card to `## Active` before all of its dependencies appear in `## Done`. Expose `./gate --ready` to list all causally unblocked cards that may run concurrently in isolated Git branches/worktrees (each keeping `WIP = 1` locally) and merge sequentially through `./gate`.
+- **consequences**: Specifications act as decoupling contracts enabling wide fan-out across independent subsystems (LPVM kernel, Flow checker, Horn verifier, Reactor causality) without sacrificing single-piece focus inside each checkout.

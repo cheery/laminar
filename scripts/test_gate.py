@@ -14,7 +14,7 @@ REPO_ROOT = SCRIPTS_DIR.parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from gate import run_all_gates  # noqa: E402
+from gate import compute_ready_frontier, run_all_gates  # noqa: E402
 
 
 def copy_clean_workspace(dst: Path) -> None:
@@ -98,18 +98,30 @@ class GateSuiteTests(unittest.TestCase):
         g03 = [d for d in diags if d.gate_id == "G03-prose-references"]
         self.assertEqual(len(g03), 2)
 
-    def test_g04_enforces_single_piece_flow_and_fixed_bug_regression_proof(self) -> None:
+    def test_g04_enforces_dag_single_piece_flow_and_fixed_bug_regression_proof(self) -> None:
+        frontier = [cid for cid, _, _ in compute_ready_frontier(self.root)]
+        self.assertEqual(frontier, ["C-002", "C-003", "C-004"])
+
         board = self.root / "BOARD.md"
         board.write_text(
             board.read_text(encoding="utf-8").replace(
-                "## Active\n\n_Empty (WIP 0/1 — pull the top card from `## Ready` at session start)._",
-                "## Active\n\n### C-099: Active task\n- **because**: needed\n- **postcondition**: done\n- **verify**: `./gate`",
+                "## Active\n\n_Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card at session start)._",
+                "## Active\n\n### C-099: Active task\n- **depends_on**: C-001\n- **because**: needed\n- **postcondition**: done\n- **verify**: `./gate`",
             ),
             encoding="utf-8",
         )
         self.assertEqual(self._gate_ids(), set())
 
-        # Adding an active bug simultaneously violates WIP <= 1, and a fixed bug without test fails:
+        # Pulling a blocked card to Active + introducing a cycle + WIP > 1 + premature fixed bug must all fail:
+        board.write_text(
+            board.read_text(encoding="utf-8")
+            .replace("- **depends_on**: C-001\n- **because**: needed", "- **depends_on**: C-098\n- **because**: needed")
+            .replace(
+                "## Ready\n",
+                "## Ready\n\n### C-098: Cyclic task\n- **depends_on**: C-099\n- **because**: x\n- **postcondition**: y\n- **verify**: `./gate`\n",
+            ),
+            encoding="utf-8",
+        )
         bugs = self.root / "BUGS.md"
         bugs.write_text(
             bugs.read_text(encoding="utf-8").replace(
@@ -131,7 +143,7 @@ class GateSuiteTests(unittest.TestCase):
         )
         diags, _ = run_all_gates(self.root)
         g04 = [d for d in diags if d.gate_id == "G04-work-and-faults"]
-        self.assertGreaterEqual(len(g04), 3)
+        self.assertGreaterEqual(len(g04), 5)
 
     def test_g05_rejects_wishful_kaizen_and_dangling_artifact_links(self) -> None:
         journal = self.root / "JOURNAL.md"
@@ -148,8 +160,8 @@ class GateSuiteTests(unittest.TestCase):
         self.assertEqual(len(g05), 2)
 
     def test_g06_enforces_spec_sections_and_unregistered_gate_ast_audit(self) -> None:
-        bad_spec = self.root / "specs" / "001-incomplete.md"
-        bad_spec.write_text("# Spec 001\n\n## Purpose\nMissing negative examples.\n", encoding="utf-8")
+        bad_spec = self.root / "specs" / "999-incomplete.md"
+        bad_spec.write_text("# Spec 999\n\n## Purpose\nMissing negative examples.\n", encoding="utf-8")
 
         gate_py = self.root / "scripts" / "gate.py"
         gate_py.write_text(

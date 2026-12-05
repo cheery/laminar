@@ -430,13 +430,137 @@ def _parse_field_bullets(lines: list[tuple[int, str]]) -> dict[str, tuple[int, s
     return fields
 
 
+def _parse_board_cards(
+    root: Path, board_md: Path
+) -> tuple[
+    list[Violation],
+    list[tuple[str, str, int, str, list[tuple[int, str]]]],
+    set[str],
+    set[str],
+]:
+    errors: list[Violation] = []
+    required_board_secs = ["## Escalations", "## Active", "## Ready"]
+    sec_positions: dict[str, int] = {}
+    current_sec: str | None = None
+    current_card: tuple[str, str, int, str, list[tuple[int, str]]] | None = None
+    cards: list[tuple[str, str, int, str, list[tuple[int, str]]]] = []
+    done_cards: set[str] = set()
+    seen_cards: set[str] = set()
+    done_bullets = 0
+    card_heading_re = re.compile(r"^### (C-\d{3}):\s*(\S.*)$")
+    done_id_re = re.compile(r"^- `(C-\d{3})`:")
+
+    for lineno, line in iter_non_fenced_lines(board_md):
+        stripped = line.strip()
+        if stripped.startswith("## "):
+            if current_card is not None:
+                cards.append(current_card)
+                current_card = None
+            current_sec = stripped
+            if stripped in required_board_secs and stripped not in sec_positions:
+                sec_positions[stripped] = lineno
+            continue
+
+        if current_sec in ("## Active", "## Ready") and stripped.startswith("### "):
+            if current_card is not None:
+                cards.append(current_card)
+            m = card_heading_re.match(stripped)
+            if not m:
+                errors.append((
+                    rel(root, board_md, lineno),
+                    f"Malformed card heading `{stripped}`.",
+                    "Format every card heading as `### C-NNN: <concise title>`.",
+                ))
+                current_card = None
+            else:
+                current_card = (m.group(1), m.group(2).strip(), lineno, current_sec, [])
+            continue
+
+        if current_card is not None:
+            current_card[4].append((lineno, line))
+        elif current_sec in ("## Done", "## Done (Recent)") and stripped.startswith("- "):
+            done_bullets += 1
+            m_done = done_id_re.match(stripped)
+            if not m_done:
+                errors.append((
+                    rel(root, board_md, lineno),
+                    f"Malformed `{current_sec}` entry `{stripped}`.",
+                    "Format completed summary bullets as ``- `C-NNN`: <one-line outcome>``.",
+                ))
+            else:
+                cid = m_done.group(1)
+                if cid in seen_cards:
+                    errors.append((
+                        rel(root, board_md, lineno),
+                        f"Duplicate card ID `{cid}` in `BOARD.md`.",
+                        "Assign every card a unique `C-NNN` identifier.",
+                    ))
+                seen_cards.add(cid)
+                done_cards.add(cid)
+
+    if current_card is not None:
+        cards.append(current_card)
+
+    missing_secs = [s for s in required_board_secs if s not in sec_positions]
+    if missing_secs:
+        errors.append((
+            "BOARD.md",
+            f"`BOARD.md` is missing required section(s): {', '.join(missing_secs)}.",
+            f"Include sections in order: {', '.join(required_board_secs)}.",
+        ))
+    elif [sec_positions[s] for s in required_board_secs] != sorted(
+        sec_positions[s] for s in required_board_secs
+    ):
+        errors.append((
+            "BOARD.md",
+            "`BOARD.md` sections are out of order.",
+            f"Order sections as: {', '.join(required_board_secs)}.",
+        ))
+
+    if done_bullets > 50:
+        errors.append((
+            "BOARD.md",
+            f"`## Done` has {done_bullets} entries (max 50).",
+            "Archive ancient `Done` entries once no active or ready card depends on them.",
+        ))
+
+    return errors, cards, done_cards, seen_cards
+
+
+def _parse_depends_on(raw: str) -> list[str] | None:
+    cleaned = raw.strip().strip("`")
+    if cleaned == "none":
+        return []
+    parts = [p.strip().strip("`") for p in raw.split(",")]
+    if not parts or any(not re.match(r"^C-\d{3}$", p) for p in parts):
+        return None
+    return parts
+
+
+def compute_ready_frontier(root: Path) -> list[tuple[str, str, list[str]]]:
+    board_md = root / "BOARD.md"
+    if not board_md.is_file():
+        return []
+    _, cards, done_cards, _ = _parse_board_cards(root, board_md)
+    frontier: list[tuple[str, str, list[str]]] = []
+    for cid, title, _, sec, body in cards:
+        if sec != "## Ready":
+            continue
+        fields = _parse_field_bullets(body)
+        if "depends_on" not in fields:
+            continue
+        deps = _parse_depends_on(fields["depends_on"][1])
+        if deps is not None and all(d in done_cards for d in deps):
+            frontier.append((cid, title, deps))
+    return frontier
+
+
 def gate_work_and_faults(root: Path) -> list[Violation]:
     errors: list[Violation] = []
     board_md = root / "BOARD.md"
     bugs_md = root / "BUGS.md"
 
     active_cards = 0
-    seen_cards: set[str] = set()
 
     if not board_md.is_file():
         errors.append((
@@ -445,89 +569,13 @@ def gate_work_and_faults(root: Path) -> list[Violation]:
             "Create `BOARD.md` with `## Escalations`, `## Active`, and `## Ready` sections.",
         ))
     else:
-        required_board_secs = ["## Escalations", "## Active", "## Ready"]
-        sec_positions: dict[str, int] = {}
-        current_sec: str | None = None
-        current_card: tuple[str, int, str, list[tuple[int, str]]] | None = None
-        cards: list[tuple[str, int, str, list[tuple[int, str]]]] = []
-        done_bullets = 0
-        card_heading_re = re.compile(r"^### (C-\d{3}):\s*(\S.*)$")
-        done_id_re = re.compile(r"^- `(C-\d{3})`:")
+        b_errs, cards, done_cards, seen_cards = _parse_board_cards(root, board_md)
+        errors.extend(b_errs)
+        dep_graph: dict[str, list[str]] = {}
+        card_lines: dict[str, int] = {}
+        active_card_ids: list[str] = []
 
-        for lineno, line in iter_non_fenced_lines(board_md):
-            stripped = line.strip()
-            if stripped.startswith("## "):
-                if current_card is not None:
-                    cards.append(current_card)
-                    current_card = None
-                current_sec = stripped
-                if stripped in required_board_secs and stripped not in sec_positions:
-                    sec_positions[stripped] = lineno
-                continue
-
-            if current_sec in ("## Active", "## Ready") and stripped.startswith("### "):
-                if current_card is not None:
-                    cards.append(current_card)
-                m = card_heading_re.match(stripped)
-                if not m:
-                    errors.append((
-                        rel(root, board_md, lineno),
-                        f"Malformed card heading `{stripped}`.",
-                        "Format every card heading as `### C-NNN: <concise title>`.",
-                    ))
-                    current_card = None
-                else:
-                    current_card = (m.group(1), lineno, current_sec, [])
-                continue
-
-            if current_card is not None:
-                current_card[3].append((lineno, line))
-            elif current_sec == "## Done (Recent)" and stripped.startswith("- "):
-                done_bullets += 1
-                m_done = done_id_re.match(stripped)
-                if not m_done:
-                    errors.append((
-                        rel(root, board_md, lineno),
-                        f"Malformed `Done (Recent)` entry `{stripped}`.",
-                        "Format completed summary bullets as ``- `C-NNN`: <one-line outcome>``.",
-                    ))
-                else:
-                    cid = m_done.group(1)
-                    if cid in seen_cards:
-                        errors.append((
-                            rel(root, board_md, lineno),
-                            f"Duplicate card ID `{cid}` in `BOARD.md`.",
-                            "Assign every card a unique `C-NNN` identifier.",
-                        ))
-                    seen_cards.add(cid)
-
-        if current_card is not None:
-            cards.append(current_card)
-
-        missing_secs = [s for s in required_board_secs if s not in sec_positions]
-        if missing_secs:
-            errors.append((
-                "BOARD.md",
-                f"`BOARD.md` is missing required section(s): {', '.join(missing_secs)}.",
-                f"Include sections in order: {', '.join(required_board_secs)}.",
-            ))
-        elif [sec_positions[s] for s in required_board_secs] != sorted(
-            sec_positions[s] for s in required_board_secs
-        ):
-            errors.append((
-                "BOARD.md",
-                "`BOARD.md` sections are out of order.",
-                f"Order sections as: {', '.join(required_board_secs)}.",
-            ))
-
-        if done_bullets > 10:
-            errors.append((
-                "BOARD.md",
-                f"`## Done (Recent)` has {done_bullets} entries (max 10).",
-                "Trim older `Done (Recent)` lines so `BOARD.md` stays forward-looking.",
-            ))
-
-        for cid, clineno, sec, body in cards:
+        for cid, _, clineno, sec, body in cards:
             if cid in seen_cards:
                 errors.append((
                     rel(root, board_md, clineno),
@@ -535,16 +583,69 @@ def gate_work_and_faults(root: Path) -> list[Violation]:
                     "Give each card a unique `C-NNN` identifier.",
                 ))
             seen_cards.add(cid)
+            card_lines[cid] = clineno
             if sec == "## Active":
                 active_cards += 1
+                active_card_ids.append(cid)
             fields = _parse_field_bullets(body)
-            for req_field in ("because", "postcondition", "verify"):
+            for req_field in ("depends_on", "because", "postcondition", "verify"):
                 if req_field not in fields or not fields[req_field][1]:
                     errors.append((
                         rel(root, board_md, clineno),
                         f"Card `{cid}` is missing non-empty `- **{req_field}**:` field.",
                         f"Add `- **{req_field}**: <value>` under `### {cid}`.",
                     ))
+            if "depends_on" in fields and fields["depends_on"][1]:
+                dep_line, dep_raw = fields["depends_on"]
+                deps = _parse_depends_on(dep_raw)
+                if deps is None:
+                    errors.append((
+                        rel(root, board_md, dep_line),
+                        f"Card `{cid}` has malformed `depends_on` value `{dep_raw}`.",
+                        "Set `- **depends_on**:` to `none` or comma-separated `C-NNN` IDs.",
+                    ))
+                else:
+                    dep_graph[cid] = deps
+
+        for cid, deps in dep_graph.items():
+            unknown = [d for d in deps if d not in seen_cards]
+            if unknown:
+                errors.append((
+                    rel(root, board_md, card_lines[cid]),
+                    f"Card `{cid}` depends on unknown card(s): {', '.join(unknown)}.",
+                    "Reference only existing `C-NNN` cards in `BOARD.md`.",
+                ))
+            if cid in active_card_ids:
+                unmet = [d for d in deps if d not in done_cards]
+                if unmet:
+                    errors.append((
+                        rel(root, board_md, card_lines[cid]),
+                        f"Active card `{cid}` has unmet dependency(ies): {', '.join(unmet)}.",
+                        "Move only causally unblocked cards (`./gate --ready`) into `## Active`.",
+                    ))
+
+        state: dict[str, int] = {}
+        reported_cycle = False
+
+        def visit(node: str) -> None:
+            nonlocal reported_cycle
+            state[node] = 1
+            for nxt in dep_graph.get(node, []):
+                st = state.get(nxt, 0)
+                if st == 1 and not reported_cycle:
+                    reported_cycle = True
+                    errors.append((
+                        rel(root, board_md, card_lines.get(node, 1)),
+                        f"Dependency cycle detected in `BOARD.md` involving `{node}` -> `{nxt}`.",
+                        "Break the `depends_on` cycle so `BOARD.md` forms a strict DAG.",
+                    ))
+                elif st == 0 and nxt in dep_graph:
+                    visit(nxt)
+            state[node] = 2
+
+        for cid in dep_graph:
+            if state.get(cid, 0) == 0:
+                visit(cid)
 
     active_bugs = 0
     seen_bugs: set[str] = set()
@@ -1004,9 +1105,9 @@ GATES: tuple[GateSpec, ...] = (
     ),
     GateSpec(
         gate_id="G04-work-and-faults",
-        summary="Enforce Kanban card schema, fault address schema, `WIP <= 1` across cards and faults, and existing regression tests on `fixed` faults.",
+        summary="Enforce Kanban DAG (`depends_on` acyclicity & readiness), `WIP <= 1` per worktree, fault schema, and `fixed` regression tests.",
         fn=gate_work_and_faults,
-        does_not_see="Cannot tell if a card's `verify` command is trivially weak or if a defect was silently patched during feature work without opening a `BUG-NNN` entry.",
+        does_not_see="Cannot detect undeclared file-level merge conflicts between parallel ready cards, weak `verify` commands, or unlogged bugfixes.",
     ),
     GateSpec(
         gate_id="G05-memory-and-kaizen",
@@ -1055,6 +1156,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run Laminar sub-second mechanical repository gates.")
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent, help="Repository root.")
     parser.add_argument("--list", action="store_true", help="List all gates and what each gate does NOT see.")
+    parser.add_argument("--ready", action="store_true", help="List causally unblocked cards in `BOARD.md` ready for parallel work.")
     parser.add_argument("--self-test", action="store_true", help="Run positive and negative unit tests for the gate suite.")
     args = parser.parse_args(argv)
 
@@ -1063,6 +1165,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[{g.gate_id}]")
             print(f"  checks:       {g.summary}")
             print(f"  does_not_see: {g.does_not_see}\n")
+        return 0
+
+    if args.ready:
+        frontier = compute_ready_frontier(args.root.resolve())
+        if not frontier:
+            print("No unblocked cards in `## Ready`.")
+            return 0
+        print(f"Parallel-ready frontier ({len(frontier)} unblocked card(s)):")
+        for cid, title, deps in frontier:
+            dep_str = ", ".join(deps) if deps else "none"
+            print(f"  {cid}: {title} [depends_on: {dep_str}]")
         return 0
 
     if args.self_test:

@@ -2,6 +2,12 @@
 
 Newest-first rolling log (`<= 10` entries; archive older entries when full). Every session ends by answering the 3-question Kaizen (`learned`, `mistakes_and_mechanism`, `next`). Gate `G05-memory-and-kaizen` requires `mistakes_and_mechanism` to either justify `none — ...` or cite concrete repository mechanisms (`gate:GNN`, `trap:TNN`, `bug:BUG-NNN`, `card:C-NNN`, `spec:specs/...`, `dec:DEC-NNN`, `test:...`).
 
+## 2026-12-05 — Session 002: Specify `λ_F` to `LPVM_L` lowering (`C-001`) and DAG parallelization
+
+- **learned**: Every plain value parameter `A` in `λ_F` is canonically `A / 1`, so multi-parameter mixed flow/value procedures uncurry cleanly to `(A₁ ⊗ ...)/(A₁' ⊗ ...) ⊸ T` and erase `1` registers directly into flat `LPVM_L` `(In* ; Out*)` heads; static lenses lower with zero instructions/closures via Split Lens Descriptors, while recursive lenses and closures defunctionalize into first-order linear algebraic zippers (`spec:specs/001-flow-to-lpvm.md`). Locking `C-001` opens an immediate 3-way parallel frontier (`card:C-002`, `card:C-003`, `card:C-004`) followed by a 4-way implementation fan-out (`dec:DEC-006`).
+- **mistakes_and_mechanism**: Naive LPVM sum branching `tag_of(v ; tag)` + `unpack_inl(v ; x)` would mention linear `v` twice and break uniform syntactic single-use checking; replaced it with capability-threading `inspect_tag(v_0 ; tag, v_1)` in `spec:specs/001-flow-to-lpvm.md` and recorded `trap:T05`. Also found a flat `BOARD.md` hid parallel tracks; mechanized acyclic `depends_on` DAG checks and `./gate --ready` in `gate:G04` + `test:scripts/test_gate.py`.
+- **next**: Execute any subset of the unblocked parallel frontier (`card:C-002`, `card:C-003`, `card:C-004`) via `./gate --ready`.
+
 ## 2026-12-05 — Session 001: Bootstrap governance, foundations synthesis, and mechanical gates
 
 - **learned**: Flow Typing (`λ_F`), LPVM, and Reactors align cleanly at the IR seam: `λ_F` erases dead context variables (`x†`) and maps live contexts onto LPVM's unboxed multi-output `(Var* ; Var*)` clauses, LPVM's complementary guard trees guarantee zero backtracking (making in-place linear mutation sound without trailing), Riley's existential `Lens` rule defunctionalizes residuals without closures, and Reactor DAGs (`γ_N`) compose disjoint stateful reactions per tag `(t, m)` into a single verifiable Horn clause (`docs/foundations.md`).

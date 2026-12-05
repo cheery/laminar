@@ -100,7 +100,7 @@ class GateSuiteTests(unittest.TestCase):
 
     def test_g04_enforces_dag_single_piece_flow_and_fixed_bug_regression_proof(self) -> None:
         frontier = [cid for cid, _, _, _ in compute_ready_frontier(self.root)]
-        self.assertEqual(frontier, ["C-005", "C-006", "C-007", "C-008"])
+        self.assertEqual(frontier, ["C-009", "C-010"])
 
         board = self.root / "BOARD.md"
         board.write_text(
@@ -118,7 +118,7 @@ class GateSuiteTests(unittest.TestCase):
             .replace("- **depends_on**: C-001\n- **owns**: crates/laminar-extra/", "- **depends_on**: C-098\n- **owns**: crates/laminar-extra/")
             .replace(
                 "## Ready\n",
-                "## Ready\n\n### C-097: Conflicting parallel card\n- **depends_on**: C-003\n- **owns**: crates/laminar-lpvm/src/\n- **because**: x\n- **postcondition**: y\n- **verify**: `./gate`\n\n"
+                "## Ready\n\n### C-097: Conflicting parallel card\n- **depends_on**: C-008\n- **owns**: crates/laminar-pipeline/src/\n- **because**: x\n- **postcondition**: y\n- **verify**: `./gate`\n\n"
                 "### C-098: Cyclic task\n- **depends_on**: C-099\n- **owns**: crates/laminar-cyc/\n- **because**: x\n- **postcondition**: y\n- **verify**: `./gate`\n",
             ),
             encoding="utf-8",

@@ -5,3 +5,31 @@ version = 4
 [[package]]
 name = "laminar-core"
 version = "0.1.0"
+
+[[package]]
+name = "laminar-flow"
+version = "0.1.0"
+dependencies = [
+ "laminar-core",
+]
+
+[[package]]
+name = "laminar-lpvm"
+version = "0.1.0"
+dependencies = [
+ "laminar-core",
+]
+
+[[package]]
+name = "laminar-reactor"
+version = "0.1.0"
+dependencies = [
+ "laminar-core",
+]
+
+[[package]]
+name = "laminar-verify"
+version = "0.1.0"
+dependencies = [
+ "laminar-core",
+]

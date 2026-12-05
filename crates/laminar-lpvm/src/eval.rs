@@ -1,0 +1,1320 @@
+//! Deterministic zero-backtracking `LPVM_L` evaluator with dynamic linear-resource
+//! lifecycle tracking (`specs/001-flow-to-lpvm.md` §2, `T02`, and `T05`).
+
+use std::collections::{BTreeSet, HashMap};
+use std::fmt;
+
+use laminar_core::{
+    CmpOp, LpvmBody, LpvmEnd, LpvmGoal, LpvmModule, LpvmProc, LpvmVal, PlainType, ScalarType,
+    TypedReg,
+};
+
+use crate::prim::{is_handle_resource, list_elem_type, zipper_elem_type};
+
+/// First-order algebraic list zipper runtime node (`ZipNth = ZHere(List(A)) | ZNext(A, ZipNth)`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ZipVal {
+    /// Focus at head of current suffix (`ZHere(tail)`, tag `0`).
+    Here { tail: Vec<RtVal> },
+    /// Focus deeper inside tail (`ZNext(head, rest)`, tag `1`).
+    Next {
+        head: Box<RtVal>,
+        rest: Box<ZipVal>,
+    },
+}
+
+/// First-order runtime value in the deterministic `LPVM_L` interpreter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RtVal {
+    /// Unrestricted integer scalar (`Int`).
+    Int(i64),
+    /// Unrestricted boolean scalar (`Bool`).
+    Bool(bool),
+    /// Multiplicative pair (`A ⊗ B`).
+    Pair(Box<RtVal>, Box<RtVal>),
+    /// Left sum variant (`inl` of `A ⊕ B`; `None` when `A == 1`).
+    Inl(Option<Box<RtVal>>),
+    /// Right sum variant (`inr` of `A ⊕ B`; `None` when `B == 1`).
+    Inr(Option<Box<RtVal>>),
+    /// Unrestricted shared modality (`!A`).
+    Shared(Box<RtVal>),
+    /// Immutable payload backing `!Bytes` after `freeze_buf`.
+    Bytes(Vec<i64>),
+    /// Linear mutable word buffer (`Buf`) tracked by unique runtime `id`.
+    Buf { id: u64, data: Vec<i64> },
+    /// Linear open resource handle (`Handle` / `OpenHandle`) tracked by unique runtime `id`.
+    Handle { id: u64, label: String },
+    /// Linear closed-handle receipt (`ClosedReceipt`) proving `handle_id` was finalized.
+    Receipt {
+        id: u64,
+        handle_id: u64,
+        label: String,
+    },
+    /// Homogeneous list (`List(A)`).
+    List(Vec<RtVal>),
+    /// Defunctionalized linear list zipper (`ZipNth` / `Zip(A)`).
+    Zipper(ZipVal),
+}
+
+impl RtVal {
+    /// Constructs a tracked linear buffer `Buf { id, data }`.
+    pub fn buf(id: u64, data: impl Into<Vec<i64>>) -> Self {
+        Self::Buf {
+            id,
+            data: data.into(),
+        }
+    }
+
+    /// Constructs a tracked linear handle `Handle { id, label }`.
+    pub fn handle(id: u64, label: impl Into<String>) -> Self {
+        Self::Handle {
+            id,
+            label: label.into(),
+        }
+    }
+
+    /// Constructs `!Bytes` (`Shared(Bytes(data))`).
+    pub fn shared_bytes(data: impl Into<Vec<i64>>) -> Self {
+        Self::Shared(Box::new(Self::Bytes(data.into())))
+    }
+
+    /// Extracts the frozen slice from a `!Bytes` value (`Shared(Bytes(..))`).
+    pub fn as_frozen_bytes(&self) -> Option<&[i64]> {
+        match self {
+            Self::Shared(inner) => match inner.as_ref() {
+                Self::Bytes(data) => Some(data.as_slice()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Extracts the data slice from a live `Buf`.
+    pub fn as_buf_data(&self) -> Option<&[i64]> {
+        match self {
+            Self::Buf { data, .. } => Some(data.as_slice()),
+            _ => None,
+        }
+    }
+}
+
+/// Single committed `switch_cmp` branch decision recorded in [`ExecTrace`] (`T02`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchRecord {
+    pub proc_name: String,
+    pub op: CmpOp,
+    pub lhs: i64,
+    pub rhs: i64,
+    pub taken: bool,
+}
+
+/// Deterministic execution trace and dynamic linear-resource lifecycle ledger.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExecTrace {
+    /// Total goal evaluations and `switch_cmp` decisions executed.
+    pub steps: usize,
+    /// Ordered sequence of zero-backtracking guard commitments.
+    pub branches: Vec<BranchRecord>,
+    /// Buffer IDs remaining live in returned outputs at procedure completion.
+    pub live_bufs: Vec<u64>,
+    /// Buffer IDs frozen via `freeze_buf` into `!Bytes`.
+    pub frozen_bufs: Vec<u64>,
+    /// Buffer IDs freed via destructive consumers (`checksum_and_free`).
+    pub freed_bufs: Vec<u64>,
+    /// Handle IDs remaining live in returned outputs at procedure completion.
+    pub live_handles: Vec<u64>,
+    /// Handle IDs closed via `close_handle`.
+    pub closed_handles: Vec<u64>,
+}
+
+/// Dynamic runtime state and linear resource sanity oracle across an `LPVM_L` invocation.
+#[derive(Clone, Debug)]
+pub struct ExecState {
+    steps: usize,
+    step_budget: usize,
+    next_resource_id: u64,
+    live_bufs: BTreeSet<u64>,
+    frozen_bufs: BTreeSet<u64>,
+    freed_bufs: BTreeSet<u64>,
+    live_handles: BTreeSet<u64>,
+    closed_handles: BTreeSet<u64>,
+    live_receipts: BTreeSet<u64>,
+    branches: Vec<BranchRecord>,
+}
+
+impl ExecState {
+    /// Creates a fresh execution state bounded by `step_budget`.
+    pub fn new(step_budget: usize) -> Self {
+        Self {
+            steps: 0,
+            step_budget,
+            next_resource_id: 1,
+            live_bufs: BTreeSet::new(),
+            frozen_bufs: BTreeSet::new(),
+            freed_bufs: BTreeSet::new(),
+            live_handles: BTreeSet::new(),
+            closed_handles: BTreeSet::new(),
+            live_receipts: BTreeSet::new(),
+            branches: Vec::new(),
+        }
+    }
+
+    fn charge_step(&mut self) -> Result<(), EvalError> {
+        self.steps += 1;
+        if self.steps > self.step_budget {
+            Err(EvalError::StepBudgetExceeded {
+                budget: self.step_budget,
+            })
+        } else {
+            Ok(())
+        }
+    }
+
+    fn fresh_id(&mut self) -> u64 {
+        let id = self.next_resource_id;
+        self.next_resource_id += 1;
+        id
+    }
+
+    fn observe_id(&mut self, id: u64) {
+        if id >= self.next_resource_id {
+            self.next_resource_id = id + 1;
+        }
+    }
+
+    fn register_entry_val(&mut self, val: &RtVal) -> Result<(), EvalError> {
+        match val {
+            RtVal::Int(_) | RtVal::Bool(_) | RtVal::Bytes(_) => Ok(()),
+            RtVal::Shared(inner) => {
+                self.observe_nested_ids(inner);
+                Ok(())
+            }
+            RtVal::Buf { id, .. } => {
+                self.observe_id(*id);
+                if self.frozen_bufs.contains(id)
+                    || self.freed_bufs.contains(id)
+                    || !self.live_bufs.insert(*id)
+                {
+                    return Err(EvalError::AliasedResourceId {
+                        kind: "Buf",
+                        id: *id,
+                    });
+                }
+                Ok(())
+            }
+            RtVal::Handle { id, .. } => {
+                self.observe_id(*id);
+                if self.closed_handles.contains(id) || !self.live_handles.insert(*id) {
+                    return Err(EvalError::AliasedResourceId {
+                        kind: "Handle",
+                        id: *id,
+                    });
+                }
+                Ok(())
+            }
+            RtVal::Receipt { id, handle_id, .. } => {
+                self.observe_id(*id);
+                self.observe_id(*handle_id);
+                if !self.live_receipts.insert(*id) {
+                    return Err(EvalError::AliasedResourceId {
+                        kind: "ClosedReceipt",
+                        id: *id,
+                    });
+                }
+                Ok(())
+            }
+            RtVal::Pair(lhs, rhs) => {
+                self.register_entry_val(lhs)?;
+                self.register_entry_val(rhs)
+            }
+            RtVal::Inl(Some(inner)) | RtVal::Inr(Some(inner)) => self.register_entry_val(inner),
+            RtVal::Inl(None) | RtVal::Inr(None) => Ok(()),
+            RtVal::List(items) => {
+                for item in items {
+                    self.register_entry_val(item)?;
+                }
+                Ok(())
+            }
+            RtVal::Zipper(zip) => self.register_entry_zip(zip),
+        }
+    }
+
+    fn register_entry_zip(&mut self, zip: &ZipVal) -> Result<(), EvalError> {
+        match zip {
+            ZipVal::Here { tail } => {
+                for item in tail {
+                    self.register_entry_val(item)?;
+                }
+                Ok(())
+            }
+            ZipVal::Next { head, rest } => {
+                self.register_entry_val(head)?;
+                self.register_entry_zip(rest)
+            }
+        }
+    }
+
+    fn observe_nested_ids(&mut self, val: &RtVal) {
+        match val {
+            RtVal::Buf { id, .. } | RtVal::Handle { id, .. } => self.observe_id(*id),
+            RtVal::Receipt { id, handle_id, .. } => {
+                self.observe_id(*id);
+                self.observe_id(*handle_id);
+            }
+            RtVal::Pair(l, r) => {
+                self.observe_nested_ids(l);
+                self.observe_nested_ids(r);
+            }
+            RtVal::Inl(Some(v)) | RtVal::Inr(Some(v)) | RtVal::Shared(v) => {
+                self.observe_nested_ids(v);
+            }
+            RtVal::List(items) => {
+                for item in items {
+                    self.observe_nested_ids(item);
+                }
+            }
+            RtVal::Zipper(z) => self.observe_zip_ids(z),
+            RtVal::Int(_) | RtVal::Bool(_) | RtVal::Bytes(_) | RtVal::Inl(None) | RtVal::Inr(None) => {}
+        }
+    }
+
+    fn observe_zip_ids(&mut self, zip: &ZipVal) {
+        match zip {
+            ZipVal::Here { tail } => {
+                for item in tail {
+                    self.observe_nested_ids(item);
+                }
+            }
+            ZipVal::Next { head, rest } => {
+                self.observe_nested_ids(head);
+                self.observe_zip_ids(rest);
+            }
+        }
+    }
+
+    fn assert_buf_live(&self, id: u64, op: &str) -> Result<(), EvalError> {
+        if self.frozen_bufs.contains(&id) {
+            return Err(EvalError::InvalidResourceState {
+                detail: format!("buffer #{id} was already frozen before `{op}`"),
+            });
+        }
+        if self.freed_bufs.contains(&id) {
+            return Err(EvalError::InvalidResourceState {
+                detail: format!("buffer #{id} was already freed before `{op}`"),
+            });
+        }
+        if !self.live_bufs.contains(&id) {
+            return Err(EvalError::InvalidResourceState {
+                detail: format!("buffer #{id} is not tracked as live at `{op}`"),
+            });
+        }
+        Ok(())
+    }
+
+    fn freeze_buf_id(&mut self, id: u64) -> Result<(), EvalError> {
+        self.assert_buf_live(id, "freeze_buf")?;
+        self.live_bufs.remove(&id);
+        self.frozen_bufs.insert(id);
+        Ok(())
+    }
+
+    fn free_buf_id(&mut self, id: u64, op: &str) -> Result<(), EvalError> {
+        self.assert_buf_live(id, op)?;
+        self.live_bufs.remove(&id);
+        self.freed_bufs.insert(id);
+        Ok(())
+    }
+
+    fn close_handle_id(&mut self, id: u64) -> Result<(), EvalError> {
+        if self.closed_handles.contains(&id) {
+            return Err(EvalError::InvalidResourceState {
+                detail: format!("handle #{id} was already closed before `close_handle`"),
+            });
+        }
+        if !self.live_handles.remove(&id) {
+            return Err(EvalError::InvalidResourceState {
+                detail: format!("handle #{id} is not tracked as live at `close_handle`"),
+            });
+        }
+        self.closed_handles.insert(id);
+        Ok(())
+    }
+
+    fn into_trace(self) -> ExecTrace {
+        ExecTrace {
+            steps: self.steps,
+            branches: self.branches,
+            live_bufs: self.live_bufs.into_iter().collect(),
+            frozen_bufs: self.frozen_bufs.into_iter().collect(),
+            freed_bufs: self.freed_bufs.into_iter().collect(),
+            live_handles: self.live_handles.into_iter().collect(),
+            closed_handles: self.closed_handles.into_iter().collect(),
+        }
+    }
+}
+
+/// Runtime error returned by [`eval_proc`] when execution faults or violates dynamic sanity invariants.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EvalError {
+    UnknownProc {
+        name: String,
+    },
+    UnknownPrim {
+        op: String,
+    },
+    ArityMismatch {
+        target: String,
+        expected_in: usize,
+        actual_in: usize,
+        expected_out: usize,
+        actual_out: usize,
+    },
+    TypeMismatch {
+        proc_name: String,
+        detail: String,
+    },
+    UnitRegister {
+        proc_name: String,
+        reg: String,
+    },
+    RegisterRedefinition {
+        proc_name: String,
+        reg: String,
+    },
+    UnboundRegister {
+        proc_name: String,
+        reg: String,
+    },
+    LinearDoubleUse {
+        proc_name: String,
+        reg: String,
+    },
+    LinearLeak {
+        proc_name: String,
+        reg: String,
+    },
+    AliasedResourceId {
+        kind: &'static str,
+        id: u64,
+    },
+    InvalidResourceState {
+        detail: String,
+    },
+    VariantMismatch {
+        proc_name: String,
+        op: &'static str,
+        expected: &'static str,
+        found: &'static str,
+    },
+    EmptyListUnpack {
+        proc_name: String,
+    },
+    IndexOutOfBounds {
+        proc_name: String,
+        op: String,
+        index: i64,
+        len: usize,
+    },
+    DivisionByZero {
+        proc_name: String,
+    },
+    ArithmeticOverflow {
+        proc_name: String,
+        op: String,
+    },
+    AssertionFailed {
+        proc_name: String,
+        op: CmpOp,
+        lhs: i64,
+        rhs: i64,
+    },
+    StepBudgetExceeded {
+        budget: usize,
+    },
+}
+
+impl fmt::Display for EvalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownProc { name } => write!(f, "unknown procedure `{name}`"),
+            Self::UnknownPrim { op } => write!(f, "unknown primitive operation `{op}`"),
+            Self::ArityMismatch {
+                target,
+                expected_in,
+                actual_in,
+                expected_out,
+                actual_out,
+            } => write!(
+                f,
+                "arity mismatch on `{target}`: expected ({expected_in} ; {expected_out}), got ({actual_in} ; {actual_out})"
+            ),
+            Self::TypeMismatch { proc_name, detail } => {
+                write!(f, "runtime type mismatch in `{proc_name}`: {detail}")
+            }
+            Self::UnitRegister { proc_name, reg } => {
+                write!(f, "unit-erased register `{reg} : 1` encountered in `{proc_name}`")
+            }
+            Self::RegisterRedefinition { proc_name, reg } => {
+                write!(f, "register `{reg}` redefined on execution path in `{proc_name}`")
+            }
+            Self::UnboundRegister { proc_name, reg } => {
+                write!(f, "unbound register `{reg}` read in `{proc_name}`")
+            }
+            Self::LinearDoubleUse { proc_name, reg } => {
+                write!(f, "linear register `{reg}` consumed more than once in `{proc_name}`")
+            }
+            Self::LinearLeak { proc_name, reg } => {
+                write!(f, "linear register `{reg}` left unconsumed at exit of `{proc_name}`")
+            }
+            Self::AliasedResourceId { kind, id } => {
+                write!(f, "aliased linear resource `{kind}` #{id} passed to evaluator")
+            }
+            Self::InvalidResourceState { detail } => {
+                write!(f, "invalid linear resource lifecycle state: {detail}")
+            }
+            Self::VariantMismatch {
+                proc_name,
+                op,
+                expected,
+                found,
+            } => write!(
+                f,
+                "`{op}` in `{proc_name}` expected variant `{expected}`, found `{found}`"
+            ),
+            Self::EmptyListUnpack { proc_name } => {
+                write!(f, "`unpack_cons` on empty list in `{proc_name}`")
+            }
+            Self::IndexOutOfBounds {
+                proc_name,
+                op,
+                index,
+                len,
+            } => write!(
+                f,
+                "`{op}` index {index} out of bounds for buffer of length {len} in `{proc_name}`"
+            ),
+            Self::DivisionByZero { proc_name } => {
+                write!(f, "division by zero in `{proc_name}`")
+            }
+            Self::ArithmeticOverflow { proc_name, op } => {
+                write!(f, "integer overflow in `{op}` inside `{proc_name}`")
+            }
+            Self::AssertionFailed {
+                proc_name,
+                op,
+                lhs,
+                rhs,
+            } => write!(
+                f,
+                "`assert_cmp {op}({lhs}, {rhs})` failed in `{proc_name}`"
+            ),
+            Self::StepBudgetExceeded { budget } => {
+                write!(f, "execution exceeded step budget of {budget} steps")
+            }
+        }
+    }
+}
+
+impl std::error::Error for EvalError {}
+
+#[derive(Debug)]
+enum FrameSlot {
+    Unrestricted(RtVal),
+    Linear(Option<RtVal>),
+}
+
+#[derive(Debug)]
+struct Frame {
+    proc_name: String,
+    slots: HashMap<String, FrameSlot>,
+}
+
+impl Frame {
+    fn new(proc_name: &str, cap: usize) -> Self {
+        Self {
+            proc_name: proc_name.to_string(),
+            slots: HashMap::with_capacity(cap),
+        }
+    }
+
+    fn bind(&mut self, reg: &TypedReg, val: RtVal) -> Result<(), EvalError> {
+        if reg.ty.is_unit_erased() {
+            return Err(EvalError::UnitRegister {
+                proc_name: self.proc_name.clone(),
+                reg: reg.name.clone(),
+            });
+        }
+        if self.slots.contains_key(&reg.name) {
+            return Err(EvalError::RegisterRedefinition {
+                proc_name: self.proc_name.clone(),
+                reg: reg.name.clone(),
+            });
+        }
+        if !val_matches_type(&val, &reg.ty) {
+            return Err(EvalError::TypeMismatch {
+                proc_name: self.proc_name.clone(),
+                detail: format!(
+                    "register `{}` expects `{}`, got value `{:?}`",
+                    reg.name, reg.ty, val
+                ),
+            });
+        }
+        let slot = if reg.ty.is_linear() {
+            FrameSlot::Linear(Some(val))
+        } else {
+            FrameSlot::Unrestricted(val)
+        };
+        self.slots.insert(reg.name.clone(), slot);
+        Ok(())
+    }
+
+    fn consume_reg(&mut self, name: &str) -> Result<RtVal, EvalError> {
+        match self.slots.get_mut(name) {
+            None => Err(EvalError::UnboundRegister {
+                proc_name: self.proc_name.clone(),
+                reg: name.to_string(),
+            }),
+            Some(FrameSlot::Unrestricted(v)) => Ok(v.clone()),
+            Some(FrameSlot::Linear(opt)) => opt.take().ok_or_else(|| EvalError::LinearDoubleUse {
+                proc_name: self.proc_name.clone(),
+                reg: name.to_string(),
+            }),
+        }
+    }
+
+    fn eval_val(&mut self, val: &LpvmVal) -> Result<RtVal, EvalError> {
+        match val {
+            LpvmVal::IntLit(n) => Ok(RtVal::Int(*n)),
+            LpvmVal::BoolLit(b) => Ok(RtVal::Bool(*b)),
+            LpvmVal::Reg(name) => self.consume_reg(name),
+        }
+    }
+
+    fn peek_scalar_val(&self, val: &LpvmVal) -> Result<RtVal, EvalError> {
+        match val {
+            LpvmVal::IntLit(n) => Ok(RtVal::Int(*n)),
+            LpvmVal::BoolLit(b) => Ok(RtVal::Bool(*b)),
+            LpvmVal::Reg(name) => match self.slots.get(name) {
+                None => Err(EvalError::UnboundRegister {
+                    proc_name: self.proc_name.clone(),
+                    reg: name.clone(),
+                }),
+                Some(FrameSlot::Unrestricted(v)) => Ok(v.clone()),
+                Some(FrameSlot::Linear(_)) => Err(EvalError::TypeMismatch {
+                    proc_name: self.proc_name.clone(),
+                    detail: format!(
+                        "scalar guard/assertion operand `{name}` cannot read a linear resource register"
+                    ),
+                }),
+            },
+        }
+    }
+
+    fn verify_no_linear_leaks(&self) -> Result<(), EvalError> {
+        let mut leaked: Option<&str> = None;
+        for (name, slot) in &self.slots {
+            if matches!(slot, FrameSlot::Linear(Some(_))) {
+                match leaked {
+                    None => leaked = Some(name.as_str()),
+                    Some(prev) if name.as_str() < prev => leaked = Some(name.as_str()),
+                    Some(_) => {}
+                }
+            }
+        }
+        if let Some(reg) = leaked {
+            Err(EvalError::LinearLeak {
+                proc_name: self.proc_name.clone(),
+                reg: reg.to_string(),
+            })
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Evaluates `entry_name(args)` in `module` deterministically with zero backtracking,
+/// bounded by `step_budget` goal/guard steps.
+pub fn eval_proc(
+    module: &LpvmModule,
+    entry_name: &str,
+    args: Vec<RtVal>,
+    step_budget: usize,
+) -> Result<(Vec<RtVal>, ExecTrace), EvalError> {
+    let mut proc_table = HashMap::with_capacity(module.procs.len());
+    for proc_ir in &module.procs {
+        proc_table.insert(proc_ir.name.as_str(), proc_ir);
+    }
+
+    let entry_proc = proc_table
+        .get(entry_name)
+        .copied()
+        .ok_or_else(|| EvalError::UnknownProc {
+            name: entry_name.to_string(),
+        })?;
+
+    if args.len() != entry_proc.inputs.len() {
+        return Err(EvalError::ArityMismatch {
+            target: entry_name.to_string(),
+            expected_in: entry_proc.inputs.len(),
+            actual_in: args.len(),
+            expected_out: entry_proc.outputs.len(),
+            actual_out: entry_proc.outputs.len(),
+        });
+    }
+
+    let mut state = ExecState::new(step_budget);
+    for arg in &args {
+        state.register_entry_val(arg)?;
+    }
+
+    let outputs = exec_call(entry_proc, args, &proc_table, &mut state)?;
+    Ok((outputs, state.into_trace()))
+}
+
+fn exec_call(
+    proc_ir: &LpvmProc,
+    args: Vec<RtVal>,
+    proc_table: &HashMap<&str, &LpvmProc>,
+    state: &mut ExecState,
+) -> Result<Vec<RtVal>, EvalError> {
+    if args.len() != proc_ir.inputs.len() {
+        return Err(EvalError::ArityMismatch {
+            target: proc_ir.name.clone(),
+            expected_in: proc_ir.inputs.len(),
+            actual_in: args.len(),
+            expected_out: proc_ir.outputs.len(),
+            actual_out: proc_ir.outputs.len(),
+        });
+    }
+
+    let mut frame = Frame::new(&proc_ir.name, proc_ir.inputs.len() + 8);
+    for (inp_reg, arg_val) in proc_ir.inputs.iter().zip(args) {
+        frame.bind(inp_reg, arg_val)?;
+    }
+
+    // Walk down the factored guard tree without backtracking (`T02`).
+    let mut curr_body: &LpvmBody = &proc_ir.body;
+    loop {
+        for goal in &curr_body.goals {
+            state.charge_step()?;
+            exec_goal(goal, &mut frame, proc_table, state)?;
+        }
+
+        match &curr_body.end {
+            LpvmEnd::Done => break,
+            LpvmEnd::SwitchCmp {
+                op,
+                lhs,
+                rhs,
+                on_true,
+                on_false,
+            } => {
+                state.charge_step()?;
+                let (l_num, r_num) = eval_matching_scalars(&frame, lhs, rhs)?;
+                let taken = op.eval_i64(l_num, r_num);
+                state.branches.push(BranchRecord {
+                    proc_name: proc_ir.name.clone(),
+                    op: *op,
+                    lhs: l_num,
+                    rhs: r_num,
+                    taken,
+                });
+                curr_body = if taken { on_true } else { on_false };
+            }
+        }
+    }
+
+    let mut results = Vec::with_capacity(proc_ir.outputs.len());
+    for out_reg in &proc_ir.outputs {
+        let val = frame.consume_reg(&out_reg.name)?;
+        if !val_matches_type(&val, &out_reg.ty) {
+            return Err(EvalError::TypeMismatch {
+                proc_name: proc_ir.name.clone(),
+                detail: format!(
+                    "head output `{}` expects `{}`, got `{:?}`",
+                    out_reg.name, out_reg.ty, val
+                ),
+            });
+        }
+        results.push(val);
+    }
+
+    frame.verify_no_linear_leaks()?;
+    Ok(results)
+}
+
+fn exec_goal(
+    goal: &LpvmGoal,
+    frame: &mut Frame,
+    proc_table: &HashMap<&str, &LpvmProc>,
+    state: &mut ExecState,
+) -> Result<(), EvalError> {
+    match goal {
+        LpvmGoal::PrimOp {
+            op,
+            inputs,
+            outputs,
+        } => exec_prim(op, inputs, outputs, frame, state),
+        LpvmGoal::Call {
+            callee,
+            inputs,
+            outputs,
+        } => {
+            if let Some(&callee_proc) = proc_table.get(callee.as_str()) {
+                if inputs.len() != callee_proc.inputs.len()
+                    || outputs.len() != callee_proc.outputs.len()
+                {
+                    return Err(EvalError::ArityMismatch {
+                        target: callee.clone(),
+                        expected_in: callee_proc.inputs.len(),
+                        actual_in: inputs.len(),
+                        expected_out: callee_proc.outputs.len(),
+                        actual_out: outputs.len(),
+                    });
+                }
+                let mut call_args = Vec::with_capacity(inputs.len());
+                for inp in inputs {
+                    call_args.push(frame.eval_val(inp)?);
+                }
+                let ret_vals = exec_call(callee_proc, call_args, proc_table, state)?;
+                for (out_reg, val) in outputs.iter().zip(ret_vals) {
+                    frame.bind(out_reg, val)?;
+                }
+                Ok(())
+            } else {
+                exec_prim(callee, inputs, outputs, frame, state).map_err(|err| match err {
+                    EvalError::UnknownPrim { op } => EvalError::UnknownProc { name: op },
+                    other => other,
+                })
+            }
+        }
+        LpvmGoal::AssertCmp { op, lhs, rhs } => {
+            let (l_num, r_num) = eval_matching_scalars(frame, lhs, rhs)?;
+            if op.eval_i64(l_num, r_num) {
+                Ok(())
+            } else {
+                Err(EvalError::AssertionFailed {
+                    proc_name: frame.proc_name.clone(),
+                    op: *op,
+                    lhs: l_num,
+                    rhs: r_num,
+                })
+            }
+        }
+        LpvmGoal::InspectTag {
+            sum_in,
+            tag_out,
+            sum_out,
+        } => {
+            let sum_val = frame.consume_reg(sum_in)?;
+            let tag = match &sum_val {
+                RtVal::Inl(_) => 0,
+                RtVal::Inr(_) => 1,
+                other => {
+                    return Err(EvalError::TypeMismatch {
+                        proc_name: frame.proc_name.clone(),
+                        detail: format!(
+                            "`inspect_tag` expected sum value (`Inl`/`Inr`), got `{other:?}`"
+                        ),
+                    });
+                }
+            };
+            frame.bind(tag_out, RtVal::Int(tag))?;
+            frame.bind(sum_out, sum_val)
+        }
+        LpvmGoal::UnpackInl { sum_in, out } => {
+            let sum_val = frame.consume_reg(sum_in)?;
+            match sum_val {
+                RtVal::Inl(payload) => match (payload, out) {
+                    (None, None) => Ok(()),
+                    (Some(inner), Some(out_reg)) => frame.bind(out_reg, *inner),
+                    (None, Some(out_reg)) => Err(EvalError::TypeMismatch {
+                        proc_name: frame.proc_name.clone(),
+                        detail: format!(
+                            "`unpack_inl` found unit-erased `Inl(None)` but expected payload for `{}`",
+                            out_reg.name
+                        ),
+                    }),
+                    (Some(_), None) => Err(EvalError::TypeMismatch {
+                        proc_name: frame.proc_name.clone(),
+                        detail: "`unpack_inl` found non-unit payload `Inl(Some(..))` with `out: None`"
+                            .into(),
+                    }),
+                },
+                RtVal::Inr(_) => Err(EvalError::VariantMismatch {
+                    proc_name: frame.proc_name.clone(),
+                    op: "unpack_inl",
+                    expected: "Inl",
+                    found: "Inr",
+                }),
+                other => Err(EvalError::TypeMismatch {
+                    proc_name: frame.proc_name.clone(),
+                    detail: format!("`unpack_inl` expected sum value, got `{other:?}`"),
+                }),
+            }
+        }
+        LpvmGoal::UnpackInr { sum_in, out } => {
+            let sum_val = frame.consume_reg(sum_in)?;
+            match sum_val {
+                RtVal::Inr(payload) => match (payload, out) {
+                    (None, None) => Ok(()),
+                    (Some(inner), Some(out_reg)) => frame.bind(out_reg, *inner),
+                    (None, Some(out_reg)) => Err(EvalError::TypeMismatch {
+                        proc_name: frame.proc_name.clone(),
+                        detail: format!(
+                            "`unpack_inr` found unit-erased `Inr(None)` but expected payload for `{}`",
+                            out_reg.name
+                        ),
+                    }),
+                    (Some(_), None) => Err(EvalError::TypeMismatch {
+                        proc_name: frame.proc_name.clone(),
+                        detail: "`unpack_inr` found non-unit payload `Inr(Some(..))` with `out: None`"
+                            .into(),
+                    }),
+                },
+                RtVal::Inl(_) => Err(EvalError::VariantMismatch {
+                    proc_name: frame.proc_name.clone(),
+                    op: "unpack_inr",
+                    expected: "Inr",
+                    found: "Inl",
+                }),
+                other => Err(EvalError::TypeMismatch {
+                    proc_name: frame.proc_name.clone(),
+                    detail: format!("`unpack_inr` expected sum value, got `{other:?}`"),
+                }),
+            }
+        }
+        LpvmGoal::PackInl { in_val, sum_out } => {
+            let payload = match in_val {
+                None => None,
+                Some(v) => Some(Box::new(frame.eval_val(v)?)),
+            };
+            frame.bind(sum_out, RtVal::Inl(payload))
+        }
+        LpvmGoal::PackInr { in_val, sum_out } => {
+            let payload = match in_val {
+                None => None,
+                Some(v) => Some(Box::new(frame.eval_val(v)?)),
+            };
+            frame.bind(sum_out, RtVal::Inr(payload))
+        }
+        LpvmGoal::PackPair {
+            left,
+            right,
+            pair_out,
+        } => {
+            let l_val = frame.eval_val(left)?;
+            let r_val = frame.eval_val(right)?;
+            frame.bind(pair_out, RtVal::Pair(Box::new(l_val), Box::new(r_val)))
+        }
+        LpvmGoal::UnpackPair {
+            pair_in,
+            left_out,
+            right_out,
+        } => {
+            let pair_val = frame.consume_reg(pair_in)?;
+            match pair_val {
+                RtVal::Pair(l, r) => {
+                    frame.bind(left_out, *l)?;
+                    frame.bind(right_out, *r)
+                }
+                other => Err(EvalError::TypeMismatch {
+                    proc_name: frame.proc_name.clone(),
+                    detail: format!("`unpack_pair` expected `Pair`, got `{other:?}`"),
+                }),
+            }
+        }
+    }
+}
+
+fn exec_prim(
+    op: &str,
+    inputs: &[LpvmVal],
+    outputs: &[TypedReg],
+    frame: &mut Frame,
+    state: &mut ExecState,
+) -> Result<(), EvalError> {
+    let require_arity = |exp_in: usize, exp_out: usize| -> Result<(), EvalError> {
+        if inputs.len() != exp_in || outputs.len() != exp_out {
+            Err(EvalError::ArityMismatch {
+                target: op.to_string(),
+                expected_in: exp_in,
+                actual_in: inputs.len(),
+                expected_out: exp_out,
+                actual_out: outputs.len(),
+            })
+        } else {
+            Ok(())
+        }
+    };
+
+    match op {
+        "const_int" | "copy_int" => {
+            require_arity(1, 1)?;
+            let n = eval_int(frame, &inputs[0], op)?;
+            frame.bind(&outputs[0], RtVal::Int(n))
+        }
+        "const_bool" | "copy_bool" => {
+            require_arity(1, 1)?;
+            let b = eval_bool(frame, &inputs[0], op)?;
+            frame.bind(&outputs[0], RtVal::Bool(b))
+        }
+        "add_int" | "sub_int" | "mul_int" | "div_int" => {
+            require_arity(2, 1)?;
+            let lhs = eval_int(frame, &inputs[0], op)?;
+            let rhs = eval_int(frame, &inputs[1], op)?;
+            let res = match op {
+                "add_int" => lhs.checked_add(rhs).ok_or_else(|| EvalError::ArithmeticOverflow {
+                    proc_name: frame.proc_name.clone(),
+                    op: op.to_string(),
+                })?,
+                "sub_int" => lhs.checked_sub(rhs).ok_or_else(|| EvalError::ArithmeticOverflow {
+                    proc_name: frame.proc_name.clone(),
+                    op: op.to_string(),
+                })?,
+                "mul_int" => lhs.checked_mul(rhs).ok_or_else(|| EvalError::ArithmeticOverflow {
+                    proc_name: frame.proc_name.clone(),
+                    op: op.to_string(),
+                })?,
+                "div_int" => {
+                    if rhs == 0 {
+                        return Err(EvalError::DivisionByZero {
+                            proc_name: frame.proc_name.clone(),
+                        });
+                    }
+                    lhs.checked_div(rhs).ok_or_else(|| EvalError::ArithmeticOverflow {
+                        proc_name: frame.proc_name.clone(),
+                        op: op.to_string(),
+                    })?
+                }
+                _ => unreachable!(),
+            };
+            frame.bind(&outputs[0], RtVal::Int(res))
+        }
+        "alloc_buf" => {
+            if inputs.len() > 1 || outputs.len() != 1 {
+                return Err(EvalError::ArityMismatch {
+                    target: op.to_string(),
+                    expected_in: 1,
+                    actual_in: inputs.len(),
+                    expected_out: 1,
+                    actual_out: outputs.len(),
+                });
+            }
+            let data = if let Some(seed_val) = inputs.first() {
+                vec![eval_int(frame, seed_val, op)?]
+            } else {
+                Vec::new()
+            };
+            let id = state.fresh_id();
+            state.live_bufs.insert(id);
+            frame.bind(&outputs[0], RtVal::Buf { id, data })
+        }
+        "len_buf" => {
+            require_arity(1, 2)?;
+            let (id, data) = eval_buf(frame, &inputs[0], op)?;
+            state.assert_buf_live(id, op)?;
+            let len = data.len() as i64;
+            frame.bind(&outputs[0], RtVal::Int(len))?;
+            frame.bind(&outputs[1], RtVal::Buf { id, data })
+        }
+        "get_buf" => {
+            require_arity(2, 2)?;
+            let (id, data) = eval_buf(frame, &inputs[0], op)?;
+            state.assert_buf_live(id, op)?;
+            let idx = eval_int(frame, &inputs[1], op)?;
+            if idx < 0 || (idx as usize) >= data.len() {
+                return Err(EvalError::IndexOutOfBounds {
+                    proc_name: frame.proc_name.clone(),
+                    op: op.to_string(),
+                    index: idx,
+                    len: data.len(),
+                });
+            }
+            let val = data[idx as usize];
+            frame.bind(&outputs[0], RtVal::Int(val))?;
+            frame.bind(&outputs[1], RtVal::Buf { id, data })
+        }
+        "set_buf" => {
+            require_arity(3, 1)?;
+            let (id, mut data) = eval_buf(frame, &inputs[0], op)?;
+            state.assert_buf_live(id, op)?;
+            let idx = eval_int(frame, &inputs[1], op)?;
+            let val = eval_int(frame, &inputs[2], op)?;
+            if idx < 0 || (idx as usize) >= data.len() {
+                return Err(EvalError::IndexOutOfBounds {
+                    proc_name: frame.proc_name.clone(),
+                    op: op.to_string(),
+                    index: idx,
+                    len: data.len(),
+                });
+            }
+            data[idx as usize] = val;
+            frame.bind(&outputs[0], RtVal::Buf { id, data })
+        }
+        "append_int" => {
+            require_arity(2, 1)?;
+            let (id, mut data) = eval_buf(frame, &inputs[0], op)?;
+            state.assert_buf_live(id, op)?;
+            let x = eval_int(frame, &inputs[1], op)?;
+            data.push(x);
+            frame.bind(&outputs[0], RtVal::Buf { id, data })
+        }
+        "freeze_buf" => {
+            require_arity(1, 1)?;
+            let (id, data) = eval_buf(frame, &inputs[0], op)?;
+            state.freeze_buf_id(id)?;
+            frame.bind(&outputs[0], RtVal::Shared(Box::new(RtVal::Bytes(data))))
+        }
+        "checksum_and_free" => {
+            require_arity(1, 1)?;
+            let (id, data) = eval_buf(frame, &inputs[0], op)?;
+            state.free_buf_id(id, op)?;
+            let mut acc = 0i64;
+            for item in data {
+                acc = acc
+                    .checked_add(item)
+                    .ok_or_else(|| EvalError::ArithmeticOverflow {
+                        proc_name: frame.proc_name.clone(),
+                        op: op.to_string(),
+                    })?;
+            }
+            frame.bind(&outputs[0], RtVal::Int(acc))
+        }
+        "close_handle" => {
+            if inputs.len() != 1 || outputs.len() > 1 {
+                return Err(EvalError::ArityMismatch {
+                    target: op.to_string(),
+                    expected_in: 1,
+                    actual_in: inputs.len(),
+                    expected_out: 0,
+                    actual_out: outputs.len(),
+                });
+            }
+            let (handle_id, label) = eval_handle(frame, &inputs[0], op)?;
+            state.close_handle_id(handle_id)?;
+            if let Some(out_reg) = outputs.first() {
+                let receipt_id = state.fresh_id();
+                state.live_receipts.insert(receipt_id);
+                frame.bind(
+                    out_reg,
+                    RtVal::Receipt {
+                        id: receipt_id,
+                        handle_id,
+                        label,
+                    },
+                )?;
+            }
+            Ok(())
+        }
+        "pack_nil" => {
+            require_arity(0, 1)?;
+            frame.bind(&outputs[0], RtVal::List(Vec::new()))
+        }
+        "len_list" => {
+            require_arity(1, 2)?;
+            let items = eval_list(frame, &inputs[0], op)?;
+            let len = items.len() as i64;
+            frame.bind(&outputs[0], RtVal::Int(len))?;
+            frame.bind(&outputs[1], RtVal::List(items))
+        }
+        "unpack_cons" => {
+            require_arity(1, 2)?;
+            let mut items = eval_list(frame, &inputs[0], op)?;
+            if items.is_empty() {
+                return Err(EvalError::EmptyListUnpack {
+                    proc_name: frame.proc_name.clone(),
+                });
+            }
+            let head = items.remove(0);
+            frame.bind(&outputs[0], head)?;
+            frame.bind(&outputs[1], RtVal::List(items))
+        }
+        "pack_cons" => {
+            require_arity(2, 1)?;
+            let head = frame.eval_val(&inputs[0])?;
+            let mut tail = eval_list(frame, &inputs[1], op)?;
+            let mut out = Vec::with_capacity(tail.len() + 1);
+            out.push(head);
+            out.append(&mut tail);
+            frame.bind(&outputs[0], RtVal::List(out))
+        }
+        "pack_zhere" => {
+            require_arity(1, 1)?;
+            let tail = eval_list(frame, &inputs[0], op)?;
+            frame.bind(&outputs[0], RtVal::Zipper(ZipVal::Here { tail }))
+        }
+        "pack_znext" => {
+            require_arity(2, 1)?;
+            let head = frame.eval_val(&inputs[0])?;
+            let rest = eval_zipper(frame, &inputs[1], op)?;
+            frame.bind(
+                &outputs[0],
+                RtVal::Zipper(ZipVal::Next {
+                    head: Box::new(head),
+                    rest: Box::new(rest),
+                }),
+            )
+        }
+        "unpack_zhere" => {
+            require_arity(1, 1)?;
+            let zip = eval_zipper(frame, &inputs[0], op)?;
+            match zip {
+                ZipVal::Here { tail } => frame.bind(&outputs[0], RtVal::List(tail)),
+                ZipVal::Next { .. } => Err(EvalError::VariantMismatch {
+                    proc_name: frame.proc_name.clone(),
+                    op: "unpack_zhere",
+                    expected: "ZHere",
+                    found: "ZNext",
+                }),
+            }
+        }
+        "unpack_znext" => {
+            require_arity(1, 2)?;
+            let zip = eval_zipper(frame, &inputs[0], op)?;
+            match zip {
+                ZipVal::Next { head, rest } => {
+                    frame.bind(&outputs[0], *head)?;
+                    frame.bind(&outputs[1], RtVal::Zipper(*rest))
+                }
+                ZipVal::Here { .. } => Err(EvalError::VariantMismatch {
+                    proc_name: frame.proc_name.clone(),
+                    op: "unpack_znext",
+                    expected: "ZNext",
+                    found: "ZHere",
+                }),
+            }
+        }
+        "inspect_ztag" => {
+            require_arity(1, 2)?;
+            let zip = eval_zipper(frame, &inputs[0], op)?;
+            let tag = match &zip {
+                ZipVal::Here { .. } => 0,
+                ZipVal::Next { .. } => 1,
+            };
+            frame.bind(&outputs[0], RtVal::Int(tag))?;
+            frame.bind(&outputs[1], RtVal::Zipper(zip))
+        }
+        _ => Err(EvalError::UnknownPrim { op: op.to_string() }),
+    }
+}
+
+fn eval_matching_scalars(
+    frame: &Frame,
+    lhs: &LpvmVal,
+    rhs: &LpvmVal,
+) -> Result<(i64, i64), EvalError> {
+    let l_val = frame.peek_scalar_val(lhs)?;
+    let r_val = frame.peek_scalar_val(rhs)?;
+    match (&l_val, &r_val) {
+        (RtVal::Int(a), RtVal::Int(b)) => Ok((*a, *b)),
+        (RtVal::Bool(a), RtVal::Bool(b)) => Ok((i64::from(*a), i64::from(*b))),
+        _ => Err(EvalError::TypeMismatch {
+            proc_name: frame.proc_name.clone(),
+            detail: format!(
+                "comparison requires matching `Int` or `Bool` scalars, got `{l_val:?}` and `{r_val:?}`"
+            ),
+        }),
+    }
+}
+
+fn eval_int(frame: &mut Frame, val: &LpvmVal, op: &str) -> Result<i64, EvalError> {
+    match frame.eval_val(val)? {
+        RtVal::Int(n) => Ok(n),
+        other => Err(EvalError::TypeMismatch {
+            proc_name: frame.proc_name.clone(),
+            detail: format!("`{op}` expected `Int`, got `{other:?}`"),
+        }),
+    }
+}
+
+fn eval_bool(frame: &mut Frame, val: &LpvmVal, op: &str) -> Result<bool, EvalError> {
+    match frame.eval_val(val)? {
+        RtVal::Bool(b) => Ok(b),
+        other => Err(EvalError::TypeMismatch {
+            proc_name: frame.proc_name.clone(),
+            detail: format!("`{op}` expected `Bool`, got `{other:?}`"),
+        }),
+    }
+}
+
+fn eval_buf(frame: &mut Frame, val: &LpvmVal, op: &str) -> Result<(u64, Vec<i64>), EvalError> {
+    match frame.eval_val(val)? {
+        RtVal::Buf { id, data } => Ok((id, data)),
+        other => Err(EvalError::TypeMismatch {
+            proc_name: frame.proc_name.clone(),
+            detail: format!("`{op}` expected `Buf`, got `{other:?}`"),
+        }),
+    }
+}
+
+fn eval_handle(frame: &mut Frame, val: &LpvmVal, op: &str) -> Result<(u64, String), EvalError> {
+    match frame.eval_val(val)? {
+        RtVal::Handle { id, label } => Ok((id, label)),
+        other => Err(EvalError::TypeMismatch {
+            proc_name: frame.proc_name.clone(),
+            detail: format!("`{op}` expected `Handle`, got `{other:?}`"),
+        }),
+    }
+}
+
+fn eval_list(frame: &mut Frame, val: &LpvmVal, op: &str) -> Result<Vec<RtVal>, EvalError> {
+    match frame.eval_val(val)? {
+        RtVal::List(items) => Ok(items),
+        other => Err(EvalError::TypeMismatch {
+            proc_name: frame.proc_name.clone(),
+            detail: format!("`{op}` expected `List`, got `{other:?}`"),
+        }),
+    }
+}
+
+fn eval_zipper(frame: &mut Frame, val: &LpvmVal, op: &str) -> Result<ZipVal, EvalError> {
+    match frame.eval_val(val)? {
+        RtVal::Zipper(z) => Ok(z),
+        other => Err(EvalError::TypeMismatch {
+            proc_name: frame.proc_name.clone(),
+            detail: format!("`{op}` expected `Zipper`, got `{other:?}`"),
+        }),
+    }
+}
+
+fn val_matches_type(val: &RtVal, ty: &PlainType) -> bool {
+    match (val, ty) {
+        (RtVal::Int(_), PlainType::Scalar(ScalarType::Int)) => true,
+        (RtVal::Bool(_), PlainType::Scalar(ScalarType::Bool)) => true,
+        (RtVal::Pair(l, r), PlainType::Tensor(lt, rt)) => {
+            val_matches_type(l, lt) && val_matches_type(r, rt)
+        }
+        (RtVal::Inl(None), PlainType::Sum(lt, _)) => lt.is_unit_erased(),
+        (RtVal::Inl(Some(v)), PlainType::Sum(lt, _)) => {
+            !lt.is_unit_erased() && val_matches_type(v, lt)
+        }
+        (RtVal::Inr(None), PlainType::Sum(_, rt)) => rt.is_unit_erased(),
+        (RtVal::Inr(Some(v)), PlainType::Sum(_, rt)) => {
+            !rt.is_unit_erased() && val_matches_type(v, rt)
+        }
+        (RtVal::Shared(inner), PlainType::Shared(inner_ty)) => val_matches_type(inner, inner_ty),
+        (RtVal::Bytes(_), PlainType::Resource(name)) => name == "Bytes",
+        (RtVal::Buf { .. }, PlainType::Resource(name)) => name == "Buf",
+        (RtVal::Handle { .. }, res_ty) if is_handle_resource(res_ty) => true,
+        (RtVal::Receipt { .. }, PlainType::Resource(name)) => name == "ClosedReceipt",
+        (RtVal::List(items), list_ty) => match list_elem_type(list_ty) {
+            Some(elem_ty) => items.iter().all(|item| val_matches_type(item, &elem_ty)),
+            None => false,
+        },
+        (RtVal::Zipper(zip), zip_ty) => match zipper_elem_type(zip_ty) {
+            Some(elem_ty) => zip_matches_elem(zip, &elem_ty),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+fn zip_matches_elem(zip: &ZipVal, elem_ty: &PlainType) -> bool {
+    match zip {
+        ZipVal::Here { tail } => tail.iter().all(|item| val_matches_type(item, elem_ty)),
+        ZipVal::Next { head, rest } => {
+            val_matches_type(head, elem_ty) && zip_matches_elem(rest, elem_ty)
+        }
+    }
+}

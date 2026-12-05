@@ -1,8 +1,10 @@
 //! Typed Deterministic LPVM (`LPVM_L`) IR over factored complementary guard trees
-//! (`specs/001-flow-to-lpvm.md` §2.1).
+//! (`specs/001-flow-to-lpvm.md` §2.1, `specs/002-reactor-ownership.md` §4, and
+//! `specs/003-horn-verification.md` §1.1).
 
 use std::fmt;
 
+use crate::span::Span;
 use crate::types::{ParamType, PlainType};
 
 /// Typed LPVM register (`v : A`), where `A` is always a plain non-`1` ground/closure type.
@@ -20,7 +22,8 @@ pub enum LpvmVal {
     BoolLit(bool),
 }
 
-/// Binary scalar comparison operators for factored complementary guard trees (`T02`).
+/// Binary scalar comparison operators for factored complementary guard trees (`T02`)
+/// and relational contracts (`specs/003-horn-verification.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CmpOp {
     Eq,
@@ -29,6 +32,52 @@ pub enum CmpOp {
     Le,
     Gt,
     Ge,
+}
+
+/// Atomic positive term in relational contracts (`c`, `v`, or pure measure `μ(v)`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PosTerm {
+    Const(i64),
+    Var(String),
+    Measure { measure: String, reg: String },
+}
+
+/// Linear offset term (`PosTerm`, `v + c`, or `μ(v) + c`) in `Oct_≠` contracts.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum LinTerm {
+    Base(PosTerm),
+    VarOffset { reg: String, offset: i64 },
+    MeasureOffset {
+        measure: String,
+        reg: String,
+        offset: i64,
+    },
+}
+
+/// Atomic relational comparison `op(lhs, rhs)` in `requires` / `ensures` formulas.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RelAtom {
+    pub op: CmpOp,
+    pub lhs: LinTerm,
+    pub rhs: LinTerm,
+}
+
+/// Non-negative integer termination variant (`decreases VarExpr`, supporting both
+/// countdown `i_0` and count-up `len(b_0) - i_0`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum VarExpr {
+    Term(LinTerm),
+    Diff(PosTerm, PosTerm),
+}
+
+/// Declarative relational contracts on an `LPVM_L` procedure (`specs/003-horn-verification.md` §1.1).
+///
+/// Empty `requires` / `ensures` slices denote `true`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ProcContracts {
+    pub requires: Vec<RelAtom>,
+    pub ensures: Vec<RelAtom>,
+    pub decreases: Option<VarExpr>,
 }
 
 /// Single-moded deterministic Horn goal in `LPVM_L`.
@@ -46,30 +95,41 @@ pub enum LpvmGoal {
         inputs: Vec<LpvmVal>,
         outputs: Vec<TypedReg>,
     },
+    /// Compile-time relational proof obligation `assert_cmp op(lhs, rhs)` (`specs/003` §1.1).
+    /// Erased in Stage 2 after Stage 1 `Oct_≠` verification; never backtracks at runtime.
+    AssertCmp {
+        op: CmpOp,
+        lhs: LpvmVal,
+        rhs: LpvmVal,
+    },
     /// Linear-safe sum tag inspection `inspect_tag(sum_in ; tag_out, sum_out)` (`T05`).
     InspectTag {
         sum_in: String,
         tag_out: TypedReg,
         sum_out: TypedReg,
     },
-    /// Left sum destructor `unpack_inl(sum_in ; out)` under guard `tag == 0`.
+    /// Left sum destructor `unpack_inl(sum_in ; [out])` under guard `tag == 0`
+    /// (`out` is `None` when the left summand is unit-erased `1`, as in `1 ⊕ A`).
     UnpackInl {
         sum_in: String,
-        out: TypedReg,
+        out: Option<TypedReg>,
     },
-    /// Right sum destructor `unpack_inr(sum_in ; out)` under guard `tag != 0`.
+    /// Right sum destructor `unpack_inr(sum_in ; [out])` under guard `tag != 0`
+    /// (`out` is `None` when the right summand is unit-erased `1`, as in `A ⊕ 1`).
     UnpackInr {
         sum_in: String,
-        out: TypedReg,
+        out: Option<TypedReg>,
     },
-    /// Left sum constructor `pack_inl(in_val ; sum_out)`.
+    /// Left sum constructor `pack_inl([in_val] ; sum_out)`
+    /// (`in_val` is `None` when constructing the `1` arm of `1 ⊕ A`, e.g., `OutLin` `omit`).
     PackInl {
-        in_val: LpvmVal,
+        in_val: Option<LpvmVal>,
         sum_out: TypedReg,
     },
-    /// Right sum constructor `pack_inr(in_val ; sum_out)`.
+    /// Right sum constructor `pack_inr([in_val] ; sum_out)`
+    /// (`in_val` is `None` when constructing the `1` arm of `A ⊕ 1`).
     PackInr {
-        in_val: LpvmVal,
+        in_val: Option<LpvmVal>,
         sum_out: TypedReg,
     },
     /// Multiplicative pair constructor `pack_pair(left, right ; pair_out)`.
@@ -106,13 +166,21 @@ pub enum LpvmEnd {
     },
 }
 
-/// Top-level `LPVM_L` procedure `name(inputs ; outputs) <- body`.
+/// Top-level `LPVM_L` procedure `[contracts] name(inputs ; outputs) <- body`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct LpvmProc {
     pub name: String,
+    pub span: Span,
+    pub contracts: ProcContracts,
     pub inputs: Vec<TypedReg>,
     pub outputs: Vec<TypedReg>,
     pub body: LpvmBody,
+}
+
+/// Complete `LPVM_L` module/program (`Prog -> Proc*`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct LpvmModule {
+    pub procs: Vec<LpvmProc>,
 }
 
 impl TypedReg {
@@ -156,6 +224,18 @@ impl CmpOp {
             Self::Gt => Self::Le,
         }
     }
+
+    /// Evaluates the scalar comparison on concrete `i64` values (with `Bool` encoded as `0`/`1`).
+    pub const fn eval_i64(self, lhs: i64, rhs: i64) -> bool {
+        match self {
+            Self::Eq => lhs == rhs,
+            Self::Ne => lhs != rhs,
+            Self::Lt => lhs < rhs,
+            Self::Le => lhs <= rhs,
+            Self::Gt => lhs > rhs,
+            Self::Ge => lhs >= rhs,
+        }
+    }
 }
 
 impl LpvmGoal {
@@ -165,11 +245,14 @@ impl LpvmGoal {
             Self::PrimOp { inputs, .. } | Self::Call { inputs, .. } => {
                 inputs.iter().filter_map(LpvmVal::as_reg).collect()
             }
+            Self::AssertCmp { lhs, rhs, .. } => {
+                [lhs.as_reg(), rhs.as_reg()].into_iter().flatten().collect()
+            }
             Self::InspectTag { sum_in, .. }
             | Self::UnpackInl { sum_in, .. }
             | Self::UnpackInr { sum_in, .. } => vec![sum_in.as_str()],
             Self::PackInl { in_val, .. } | Self::PackInr { in_val, .. } => {
-                in_val.as_reg().into_iter().collect()
+                in_val.as_ref().and_then(LpvmVal::as_reg).into_iter().collect()
             }
             Self::PackPair { left, right, .. } => {
                 [left.as_reg(), right.as_reg()].into_iter().flatten().collect()
@@ -182,10 +265,11 @@ impl LpvmGoal {
     pub fn defined_regs(&self) -> Vec<&TypedReg> {
         match self {
             Self::PrimOp { outputs, .. } | Self::Call { outputs, .. } => outputs.iter().collect(),
+            Self::AssertCmp { .. } => Vec::new(),
             Self::InspectTag {
                 tag_out, sum_out, ..
             } => vec![tag_out, sum_out],
-            Self::UnpackInl { out, .. } | Self::UnpackInr { out, .. } => vec![out],
+            Self::UnpackInl { out, .. } | Self::UnpackInr { out, .. } => out.iter().collect(),
             Self::PackInl { sum_out, .. } | Self::PackInr { sum_out, .. } => vec![sum_out],
             Self::PackPair { pair_out, .. } => vec![pair_out],
             Self::UnpackPair {
@@ -266,6 +350,39 @@ impl LpvmBody {
     }
 }
 
+impl LpvmProc {
+    /// Constructs an unannotated `LpvmProc` with a synthetic span and empty contracts.
+    pub fn new(
+        name: impl Into<String>,
+        inputs: Vec<TypedReg>,
+        outputs: Vec<TypedReg>,
+        body: LpvmBody,
+    ) -> Self {
+        let name = name.into();
+        let span = Span::synthetic(name.clone());
+        Self {
+            name,
+            span,
+            contracts: ProcContracts::default(),
+            inputs,
+            outputs,
+            body,
+        }
+    }
+
+    /// Attaches an explicit source span.
+    pub fn with_span(mut self, span: Span) -> Self {
+        self.span = span;
+        self
+    }
+
+    /// Attaches declarative relational contracts (`requires`, `ensures`, `decreases`).
+    pub fn with_contracts(mut self, contracts: ProcContracts) -> Self {
+        self.contracts = contracts;
+        self
+    }
+}
+
 /// Lowers a first-order `λ_F⁰` signature `(params, ret)` into erased `LPVM_L`
 /// `(inputs, outputs)` plain type lists (`specs/001-flow-to-lpvm.md` §1.1 & §2.1):
 ///
@@ -273,8 +390,7 @@ impl LpvmBody {
 ///    (desugaring value parameters `Aᵢ` to `Aᵢ / 1`).
 /// 2. `inputs` collects every non-unit-erased `Aᵢ` (`!Aᵢ.is_unit_erased()`) in parameter order.
 /// 3. `outputs` collects `ret` first if `!ret.is_unit_erased()`, followed by every
-///    non-unit-erased residual `Aᵢ'` (`!Aᵢ'.is_unit_erased()`) in parameter order
-///    (matching `specs/000-spec-standard.md` `POS-02` and `specs/001-flow-to-lpvm.md` `POS-01`/`POS-03`).
+///    non-unit-erased residual `Aᵢ'` (`!Aᵢ'.is_unit_erased()`) in parameter order.
 pub fn lower_proc_signature(
     params: &[ParamType],
     ret: &PlainType,
@@ -355,6 +471,57 @@ impl fmt::Display for CmpOp {
     }
 }
 
+impl fmt::Display for PosTerm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Const(c) => write!(f, "{}", c),
+            Self::Var(v) => f.write_str(v),
+            Self::Measure { measure, reg } => write!(f, "{}({})", measure, reg),
+        }
+    }
+}
+
+impl fmt::Display for LinTerm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Base(p) => write!(f, "{}", p),
+            Self::VarOffset { reg, offset } => {
+                if *offset >= 0 {
+                    write!(f, "{} + {}", reg, offset)
+                } else {
+                    write!(f, "{} - {}", reg, -offset)
+                }
+            }
+            Self::MeasureOffset {
+                measure,
+                reg,
+                offset,
+            } => {
+                if *offset >= 0 {
+                    write!(f, "{}({}) + {}", measure, reg, offset)
+                } else {
+                    write!(f, "{}({}) - {}", measure, reg, -offset)
+                }
+            }
+        }
+    }
+}
+
+impl fmt::Display for RelAtom {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}({}, {})", self.op, self.lhs, self.rhs)
+    }
+}
+
+impl fmt::Display for VarExpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Term(t) => write!(f, "{}", t),
+            Self::Diff(lhs, rhs) => write!(f, "{} - {}", lhs, rhs),
+        }
+    }
+}
+
 impl fmt::Display for LpvmGoal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -374,15 +541,38 @@ impl fmt::Display for LpvmGoal {
                 f.write_str(callee)?;
                 fmt_io_sig(f, inputs, outputs)
             }
+            Self::AssertCmp { op, lhs, rhs } => write!(f, "assert_cmp {}({}, {})", op, lhs, rhs),
             Self::InspectTag {
                 sum_in,
                 tag_out,
                 sum_out,
             } => write!(f, "inspect_tag({} ; {}, {})", sum_in, tag_out, sum_out),
-            Self::UnpackInl { sum_in, out } => write!(f, "unpack_inl({} ; {})", sum_in, out),
-            Self::UnpackInr { sum_in, out } => write!(f, "unpack_inr({} ; {})", sum_in, out),
-            Self::PackInl { in_val, sum_out } => write!(f, "pack_inl({} ; {})", in_val, sum_out),
-            Self::PackInr { in_val, sum_out } => write!(f, "pack_inr({} ; {})", in_val, sum_out),
+            Self::UnpackInl {
+                sum_in,
+                out: Some(out),
+            } => write!(f, "unpack_inl({} ; {})", sum_in, out),
+            Self::UnpackInl { sum_in, out: None } => write!(f, "unpack_inl({} ; )", sum_in),
+            Self::UnpackInr {
+                sum_in,
+                out: Some(out),
+            } => write!(f, "unpack_inr({} ; {})", sum_in, out),
+            Self::UnpackInr { sum_in, out: None } => write!(f, "unpack_inr({} ; )", sum_in),
+            Self::PackInl {
+                in_val: Some(v),
+                sum_out,
+            } => write!(f, "pack_inl({} ; {})", v, sum_out),
+            Self::PackInl {
+                in_val: None,
+                sum_out,
+            } => write!(f, "pack_inl( ; {})", sum_out),
+            Self::PackInr {
+                in_val: Some(v),
+                sum_out,
+            } => write!(f, "pack_inr({} ; {})", v, sum_out),
+            Self::PackInr {
+                in_val: None,
+                sum_out,
+            } => write!(f, "pack_inr( ; {})", sum_out),
             Self::PackPair {
                 left,
                 right,
@@ -401,8 +591,31 @@ impl fmt::Display for LpvmGoal {
     }
 }
 
+fn fmt_conj(f: &mut fmt::Formatter<'_>, atoms: &[RelAtom]) -> fmt::Result {
+    for (idx, a) in atoms.iter().enumerate() {
+        if idx > 0 {
+            f.write_str(" ∧ ")?;
+        }
+        write!(f, "{}", a)?;
+    }
+    Ok(())
+}
+
 impl fmt::Display for LpvmProc {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if !self.contracts.requires.is_empty() {
+            f.write_str("requires ")?;
+            fmt_conj(f, &self.contracts.requires)?;
+            f.write_str("\n")?;
+        }
+        if !self.contracts.ensures.is_empty() {
+            f.write_str("ensures  ")?;
+            fmt_conj(f, &self.contracts.ensures)?;
+            f.write_str("\n")?;
+        }
+        if let Some(dec) = &self.contracts.decreases {
+            writeln!(f, "decreases {}", dec)?;
+        }
         f.write_str(&self.name)?;
         fmt_io_sig(f, &self.inputs, &self.outputs)?;
         if self.body.goals.is_empty() && matches!(self.body.end, LpvmEnd::Done) {
@@ -418,23 +631,22 @@ impl fmt::Display for LpvmProc {
 #[cfg(test)]
 mod tests {
     use super::{
-        lower_proc_signature, CmpOp, LpvmBody, LpvmGoal, LpvmProc, LpvmVal, TypedReg,
+        lower_proc_signature, CmpOp, LinTerm, LpvmBody, LpvmGoal, LpvmProc, LpvmVal, PosTerm,
+        ProcContracts, RelAtom, TypedReg, VarExpr,
     };
     use crate::types::{FlowType, ParamType, PlainType};
 
     #[test]
-    fn cmp_op_complement_is_involutive_and_distinct_for_all_six_ops() {
-        assert_eq!(CmpOp::Eq.complement(), CmpOp::Ne);
-        assert_eq!(CmpOp::Ne.complement(), CmpOp::Eq);
-        assert_eq!(CmpOp::Lt.complement(), CmpOp::Ge);
-        assert_eq!(CmpOp::Ge.complement(), CmpOp::Lt);
-        assert_eq!(CmpOp::Le.complement(), CmpOp::Gt);
-        assert_eq!(CmpOp::Gt.complement(), CmpOp::Le);
-
+    fn cmp_op_complement_is_involutive_and_eval_consistent() {
         for op in CmpOp::ALL {
             let neg = op.complement();
             assert_ne!(op, neg);
             assert_eq!(neg.complement(), op);
+            for a in [-2, 0, 3] {
+                for b in [-2, 0, 3] {
+                    assert_eq!(op.eval_i64(a, b), !neg.eval_i64(a, b));
+                }
+            }
         }
     }
 
@@ -443,7 +655,6 @@ mod tests {
         let buf = PlainType::resource("Buf");
         let bytes = PlainType::shared(PlainType::resource("Bytes"));
 
-        // `append_int(b: Buf/Buf, x: Int) -> 1`  ==>  `(Buf, Int ; Buf)`
         let (in_append, out_append) = lower_proc_signature(
             &[
                 ParamType::Flow(FlowType::invariant(buf.clone())),
@@ -454,7 +665,6 @@ mod tests {
         assert_eq!(in_append, vec![buf.clone(), PlainType::int()]);
         assert_eq!(out_append, vec![buf.clone()]);
 
-        // `build_packet(b: Buf, x: Int) -> !Bytes`  ==>  `(Buf, Int ; !Bytes)`
         let (in_pkt, out_pkt) = lower_proc_signature(
             &[
                 ParamType::value(buf.clone()),
@@ -465,8 +675,6 @@ mod tests {
         assert_eq!(in_pkt, vec![buf.clone(), PlainType::int()]);
         assert_eq!(out_pkt, vec![bytes]);
 
-        // `pad_either(either: (Buf ⊕ Buf)/(Buf ⊕ Buf), log: Buf/Buf) -> 1`
-        //   ==> `(Buf ⊕ Buf, Buf ; Buf ⊕ Buf, Buf)`
         let either_buf = PlainType::sum(buf.clone(), buf.clone());
         let (in_pad, out_pad) = lower_proc_signature(
             &[
@@ -478,7 +686,6 @@ mod tests {
         assert_eq!(in_pad, vec![either_buf.clone(), buf.clone()]);
         assert_eq!(out_pad, vec![either_buf, buf]);
 
-        // `count_lines(h: Handle/Handle) -> Int` (`specs/000` POS-02) ==> `(Handle ; Int, Handle)`
         let handle = PlainType::resource("Handle");
         let (in_cnt, out_cnt) = lower_proc_signature(
             &[ParamType::Flow(FlowType::invariant(handle.clone()))],
@@ -493,14 +700,14 @@ mod tests {
         let buf = PlainType::resource("Buf");
         let shared_bytes = PlainType::shared(PlainType::resource("Bytes"));
 
-        let proc_ir = LpvmProc {
-            name: "build_packet".into(),
-            inputs: vec![
+        let proc_ir = LpvmProc::new(
+            "build_packet",
+            vec![
                 TypedReg::new("b_0", buf.clone()),
                 TypedReg::new("x_0", PlainType::int()),
             ],
-            outputs: vec![TypedReg::new("out_0", shared_bytes.clone())],
-            body: LpvmBody::done(vec![
+            vec![TypedReg::new("out_0", shared_bytes.clone())],
+            LpvmBody::done(vec![
                 LpvmGoal::Call {
                     callee: "append_int".into(),
                     inputs: vec![LpvmVal::reg("b_0"), LpvmVal::reg("x_0")],
@@ -522,7 +729,7 @@ mod tests {
                     outputs: vec![TypedReg::new("out_0", shared_bytes)],
                 },
             ]),
-        };
+        );
 
         assert_eq!(
             proc_ir.to_string(),
@@ -544,7 +751,7 @@ mod tests {
         let on_true = LpvmBody::done(vec![
             LpvmGoal::UnpackInl {
                 sum_in: "e_1".into(),
-                out: TypedReg::new("left_0", buf.clone()),
+                out: Some(TypedReg::new("left_0", buf.clone())),
             },
             LpvmGoal::Call {
                 callee: "append_int".into(),
@@ -552,7 +759,7 @@ mod tests {
                 outputs: vec![TypedReg::new("left_1", buf.clone())],
             },
             LpvmGoal::PackInl {
-                in_val: LpvmVal::reg("left_1"),
+                in_val: Some(LpvmVal::reg("left_1")),
                 sum_out: TypedReg::new("e_out", either_buf.clone()),
             },
         ]);
@@ -560,7 +767,7 @@ mod tests {
         let on_false = LpvmBody::done(vec![
             LpvmGoal::UnpackInr {
                 sum_in: "e_1".into(),
-                out: TypedReg::new("right_0", buf.clone()),
+                out: Some(TypedReg::new("right_0", buf.clone())),
             },
             LpvmGoal::Call {
                 callee: "append_int".into(),
@@ -568,22 +775,22 @@ mod tests {
                 outputs: vec![TypedReg::new("right_1", buf.clone())],
             },
             LpvmGoal::PackInr {
-                in_val: LpvmVal::reg("right_1"),
+                in_val: Some(LpvmVal::reg("right_1")),
                 sum_out: TypedReg::new("e_out", either_buf.clone()),
             },
         ]);
 
-        let proc_ir = LpvmProc {
-            name: "pad_either".into(),
-            inputs: vec![
+        let proc_ir = LpvmProc::new(
+            "pad_either",
+            vec![
                 TypedReg::new("e_0", either_buf.clone()),
                 TypedReg::new("log_0", buf.clone()),
             ],
-            outputs: vec![
+            vec![
                 TypedReg::new("e_out", either_buf.clone()),
                 TypedReg::new("log_1", buf.clone()),
             ],
-            body: LpvmBody::switch_cmp(
+            LpvmBody::switch_cmp(
                 vec![
                     LpvmGoal::Call {
                         callee: "append_int".into(),
@@ -602,7 +809,7 @@ mod tests {
                 on_true,
                 on_false,
             ),
-        };
+        );
 
         assert_eq!(
             proc_ir.to_string(),
@@ -622,6 +829,72 @@ mod tests {
                 "  }."
             )
         );
+    }
+
+    #[test]
+    fn unit_erased_sum_ops_assert_cmp_and_contracts_format_and_query_cleanly() {
+        let buf = PlainType::resource("Buf");
+        let maybe_buf = PlainType::sum(PlainType::unit(), buf.clone());
+
+        let pack_absent = LpvmGoal::PackInl {
+            in_val: None,
+            sum_out: TypedReg::new("pkt_0", maybe_buf),
+        };
+        assert_eq!(pack_absent.to_string(), "pack_inl( ; pkt_0 : 1 ⊕ Buf)");
+        assert!(pack_absent.input_regs().is_empty());
+        assert_eq!(pack_absent.defined_regs().len(), 1);
+
+        let unpack_absent = LpvmGoal::UnpackInl {
+            sum_in: "pkt_1".into(),
+            out: None,
+        };
+        assert_eq!(unpack_absent.to_string(), "unpack_inl(pkt_1 ; )");
+        assert_eq!(unpack_absent.input_regs(), vec!["pkt_1"]);
+        assert!(unpack_absent.defined_regs().is_empty());
+
+        let assert_goal = LpvmGoal::AssertCmp {
+            op: CmpOp::Lt,
+            lhs: LpvmVal::reg("idx_0"),
+            rhs: LpvmVal::reg("n_0"),
+        };
+        assert_eq!(assert_goal.to_string(), "assert_cmp <(idx_0, n_0)");
+        assert_eq!(assert_goal.input_regs(), vec!["idx_0", "n_0"]);
+        assert!(assert_goal.defined_regs().is_empty());
+
+        let proc_with_contracts = LpvmProc::new(
+            "check_slot",
+            vec![
+                TypedReg::new("b_0", buf.clone()),
+                TypedReg::new("idx_0", PlainType::int()),
+            ],
+            vec![TypedReg::new("b_1", buf.clone())],
+            LpvmBody::done(vec![
+                LpvmGoal::PrimOp {
+                    op: "len_buf".into(),
+                    inputs: vec![LpvmVal::reg("b_0")],
+                    outputs: vec![
+                        TypedReg::new("n_0", PlainType::int()),
+                        TypedReg::new("b_1", buf),
+                    ],
+                },
+                assert_goal,
+            ]),
+        )
+        .with_contracts(ProcContracts {
+            requires: vec![RelAtom {
+                op: CmpOp::Le,
+                lhs: LinTerm::Base(PosTerm::Const(1)),
+                rhs: LinTerm::Base(PosTerm::Measure {
+                    measure: "len".into(),
+                    reg: "b_0".into(),
+                }),
+            }],
+            ensures: vec![],
+            decreases: Some(VarExpr::Term(LinTerm::Base(PosTerm::Var("idx_0".into())))),
+        });
+
+        let rendered = proc_with_contracts.to_string();
+        assert!(rendered.starts_with("requires <=(1, len(b_0))\ndecreases idx_0\ncheck_slot("));
     }
 
     #[test]
@@ -648,7 +921,7 @@ mod tests {
         let pack_pair = LpvmGoal::PackPair {
             left: LpvmVal::reg("b_0"),
             right: LpvmVal::IntLit(7),
-            pair_out: TypedReg::new("p_0", pair_ty.clone()),
+            pair_out: TypedReg::new("p_0", pair_ty),
         };
         assert_eq!(pack_pair.input_regs(), vec!["b_0"]);
         assert_eq!(pack_pair.defined_regs().len(), 1);
@@ -686,12 +959,12 @@ mod tests {
         };
         assert_eq!(seed_goal.to_string(), "const_zero(; x_0 : Int)");
 
-        let noop_proc = LpvmProc {
-            name: "noop".into(),
-            inputs: vec![TypedReg::new("h_0", handle.clone())],
-            outputs: vec![TypedReg::new("h_0", handle)],
-            body: LpvmBody::done(vec![]),
-        };
+        let noop_proc = LpvmProc::new(
+            "noop",
+            vec![TypedReg::new("h_0", handle.clone())],
+            vec![TypedReg::new("h_0", handle)],
+            LpvmBody::done(vec![]),
+        );
         assert_eq!(
             noop_proc.to_string(),
             "noop(h_0 : Handle ; h_0 : Handle) <- ε."

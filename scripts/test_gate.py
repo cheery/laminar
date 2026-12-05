@@ -99,26 +99,27 @@ class GateSuiteTests(unittest.TestCase):
         self.assertEqual(len(g03), 2)
 
     def test_g04_enforces_dag_single_piece_flow_and_fixed_bug_regression_proof(self) -> None:
-        frontier = [cid for cid, _, _ in compute_ready_frontier(self.root)]
-        self.assertEqual(frontier, ["C-002", "C-003", "C-004"])
+        frontier = [cid for cid, _, _, _ in compute_ready_frontier(self.root)]
+        self.assertEqual(frontier, ["C-005", "C-006", "C-007", "C-008"])
 
         board = self.root / "BOARD.md"
         board.write_text(
             board.read_text(encoding="utf-8").replace(
-                "## Active\n\n_Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card at session start)._",
-                "## Active\n\n### C-099: Active task\n- **depends_on**: C-001\n- **because**: needed\n- **postcondition**: done\n- **verify**: `./gate`",
+                "## Active\n\n_Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch the disjoint ready frontier in parallel)._",
+                "## Active\n\n### C-099: Active task\n- **depends_on**: C-001\n- **owns**: crates/laminar-extra/\n- **because**: needed\n- **postcondition**: done\n- **verify**: `./gate`",
             ),
             encoding="utf-8",
         )
         self.assertEqual(self._gate_ids(), set())
 
-        # Pulling a blocked card to Active + introducing a cycle + WIP > 1 + premature fixed bug must all fail:
+        # Pulling a blocked card to Active + introducing a cycle + overlapping parallel `owns` + WIP > 1 + premature fixed bug must all fail:
         board.write_text(
             board.read_text(encoding="utf-8")
-            .replace("- **depends_on**: C-001\n- **because**: needed", "- **depends_on**: C-098\n- **because**: needed")
+            .replace("- **depends_on**: C-001\n- **owns**: crates/laminar-extra/", "- **depends_on**: C-098\n- **owns**: crates/laminar-extra/")
             .replace(
                 "## Ready\n",
-                "## Ready\n\n### C-098: Cyclic task\n- **depends_on**: C-099\n- **because**: x\n- **postcondition**: y\n- **verify**: `./gate`\n",
+                "## Ready\n\n### C-097: Conflicting parallel card\n- **depends_on**: C-003\n- **owns**: crates/laminar-lpvm/src/\n- **because**: x\n- **postcondition**: y\n- **verify**: `./gate`\n\n"
+                "### C-098: Cyclic task\n- **depends_on**: C-099\n- **owns**: crates/laminar-cyc/\n- **because**: x\n- **postcondition**: y\n- **verify**: `./gate`\n",
             ),
             encoding="utf-8",
         )
@@ -143,7 +144,7 @@ class GateSuiteTests(unittest.TestCase):
         )
         diags, _ = run_all_gates(self.root)
         g04 = [d for d in diags if d.gate_id == "G04-work-and-faults"]
-        self.assertGreaterEqual(len(g04), 5)
+        self.assertGreaterEqual(len(g04), 6)
 
     def test_g05_rejects_wishful_kaizen_and_dangling_artifact_links(self) -> None:
         journal = self.root / "JOURNAL.md"

@@ -1,0 +1,7 @@
+[package]
+name = "laminar-core"
+version.workspace = true
+edition.workspace = true
+description = "Shared source spans, structured repair diagnostics, flow types, and typed LPVM IR for Laminar."
+
+[dependencies]

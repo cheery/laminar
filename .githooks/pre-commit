@@ -2,4 +2,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"
-exec "$REPO_ROOT/gate" --root "$REPO_ROOT"
+"$REPO_ROOT/gate" --root "$REPO_ROOT"
+if [[ -f "$REPO_ROOT/Cargo.toml" ]]; then
+  cargo test --offline --quiet --manifest-path "$REPO_ROOT/Cargo.toml"
+fi

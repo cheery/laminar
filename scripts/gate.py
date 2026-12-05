@@ -29,7 +29,7 @@ IGNORED_DIRS = {
 }
 IGNORED_SUFFIXES = {".pyc", ".pyo", ".pyd", ".swp"}
 IGNORED_NAMES = {".DS_Store"}
-KNOWN_TOP_DIRS = {".githooks", "scripts", "specs", "docs", "src", "tests"}
+KNOWN_TOP_DIRS = {".githooks", "scripts", "specs", "docs", "crates", "src", "tests"}
 
 PAPERS_DIR_NAME = "papers"
 PDF_EXT = "pdf"
@@ -383,6 +383,8 @@ def gate_prose_references(root: Path) -> list[Violation]:
         if md_path.suffix != ".md":
             continue
         for lineno, line in iter_non_fenced_lines(md_path):
+            if line.strip().startswith("- **owns**:"):
+                continue
             source_loc = rel(root, md_path, lineno)
             for match in MD_LINK_RE.finditer(line):
                 raw_target = match.group(1).strip().split()[0]
@@ -537,12 +539,34 @@ def _parse_depends_on(raw: str) -> list[str] | None:
     return parts
 
 
-def compute_ready_frontier(root: Path) -> list[tuple[str, str, list[str]]]:
+def _parse_owns(raw: str) -> list[str] | None:
+    parts = [p.strip().strip("`") for p in raw.split(",")]
+    if not parts:
+        return None
+    for p in parts:
+        if (
+            not p
+            or p.startswith(("/", "./"))
+            or ".." in p.split("/")
+            or p.split("/")[0] == PAPERS_DIR_NAME
+            or not re.match(r"^[A-Za-z0-9_./-]+$", p)
+        ):
+            return None
+    return parts
+
+
+def _paths_overlap(p1: str, p2: str) -> bool:
+    a = p1.rstrip("/")
+    b = p2.rstrip("/")
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+
+
+def compute_ready_frontier(root: Path) -> list[tuple[str, str, list[str], list[str]]]:
     board_md = root / "BOARD.md"
     if not board_md.is_file():
         return []
     _, cards, done_cards, _ = _parse_board_cards(root, board_md)
-    frontier: list[tuple[str, str, list[str]]] = []
+    frontier: list[tuple[str, str, list[str], list[str]]] = []
     for cid, title, _, sec, body in cards:
         if sec != "## Ready":
             continue
@@ -550,8 +574,9 @@ def compute_ready_frontier(root: Path) -> list[tuple[str, str, list[str]]]:
         if "depends_on" not in fields:
             continue
         deps = _parse_depends_on(fields["depends_on"][1])
+        owns = _parse_owns(fields["owns"][1]) if "owns" in fields else []
         if deps is not None and all(d in done_cards for d in deps):
-            frontier.append((cid, title, deps))
+            frontier.append((cid, title, deps, owns or []))
     return frontier
 
 
@@ -572,7 +597,9 @@ def gate_work_and_faults(root: Path) -> list[Violation]:
         b_errs, cards, done_cards, seen_cards = _parse_board_cards(root, board_md)
         errors.extend(b_errs)
         dep_graph: dict[str, list[str]] = {}
+        owns_map: dict[str, list[str]] = {}
         card_lines: dict[str, int] = {}
+        ready_card_ids: list[str] = []
         active_card_ids: list[str] = []
 
         for cid, _, clineno, sec, body in cards:
@@ -587,8 +614,10 @@ def gate_work_and_faults(root: Path) -> list[Violation]:
             if sec == "## Active":
                 active_cards += 1
                 active_card_ids.append(cid)
+            elif sec == "## Ready":
+                ready_card_ids.append(cid)
             fields = _parse_field_bullets(body)
-            for req_field in ("depends_on", "because", "postcondition", "verify"):
+            for req_field in ("depends_on", "owns", "because", "postcondition", "verify"):
                 if req_field not in fields or not fields[req_field][1]:
                     errors.append((
                         rel(root, board_md, clineno),
@@ -606,6 +635,17 @@ def gate_work_and_faults(root: Path) -> list[Violation]:
                     ))
                 else:
                     dep_graph[cid] = deps
+            if "owns" in fields and fields["owns"][1]:
+                own_line, own_raw = fields["owns"]
+                owns = _parse_owns(own_raw)
+                if owns is None:
+                    errors.append((
+                        rel(root, board_md, own_line),
+                        f"Card `{cid}` has malformed `owns` value `{own_raw}`.",
+                        "Set `- **owns**:` to comma-separated repo-relative file or directory prefixes.",
+                    ))
+                else:
+                    owns_map[cid] = owns
 
         for cid, deps in dep_graph.items():
             unknown = [d for d in deps if d not in seen_cards]
@@ -646,6 +686,27 @@ def gate_work_and_faults(root: Path) -> list[Violation]:
         for cid in dep_graph:
             if state.get(cid, 0) == 0:
                 visit(cid)
+
+        unblocked_ready = [
+            cid
+            for cid in ready_card_ids
+            if cid in dep_graph and cid in owns_map and all(d in done_cards for d in dep_graph[cid])
+        ]
+        for idx, c1 in enumerate(unblocked_ready):
+            for c2 in unblocked_ready[idx + 1:]:
+                conflicts = [
+                    (p1, p2)
+                    for p1 in owns_map[c1]
+                    for p2 in owns_map[c2]
+                    if _paths_overlap(p1, p2)
+                ]
+                if conflicts:
+                    p1, p2 = conflicts[0]
+                    errors.append((
+                        rel(root, board_md, card_lines[c2]),
+                        f"Parallel-ready cards `{c1}` (`{p1}`) and `{c2}` (`{p2}`) have overlapping `owns` write sets.",
+                        f"(1) Partition `- **owns**:` into disjoint crate/file prefixes; OR (2) add a `depends_on` edge between `{c1}` and `{c2}`.",
+                    ))
 
     active_bugs = 0
     seen_bugs: set[str] = set()
@@ -1105,9 +1166,9 @@ GATES: tuple[GateSpec, ...] = (
     ),
     GateSpec(
         gate_id="G04-work-and-faults",
-        summary="Enforce Kanban DAG (`depends_on` acyclicity & readiness), `WIP <= 1` per worktree, fault schema, and `fixed` regression tests.",
+        summary="Enforce Kanban DAG (`depends_on` acyclicity, readiness, and disjoint parallel `owns` prefixes), `WIP <= 1`, and fault proofs.",
         fn=gate_work_and_faults,
-        does_not_see="Cannot detect undeclared file-level merge conflicts between parallel ready cards, weak `verify` commands, or unlogged bugfixes.",
+        does_not_see="Verifies disjoint declared `owns` prefixes on the ready frontier, not rogue edits outside `owns` mid-run or weak `verify` commands.",
     ),
     GateSpec(
         gate_id="G05-memory-and-kaizen",
@@ -1172,10 +1233,11 @@ def main(argv: list[str] | None = None) -> int:
         if not frontier:
             print("No unblocked cards in `## Ready`.")
             return 0
-        print(f"Parallel-ready frontier ({len(frontier)} unblocked card(s)):")
-        for cid, title, deps in frontier:
+        print(f"Parallel-ready frontier ({len(frontier)} unblocked card(s), pairwise-disjoint owns):")
+        for cid, title, deps, owns in frontier:
             dep_str = ", ".join(deps) if deps else "none"
-            print(f"  {cid}: {title} [depends_on: {dep_str}]")
+            own_str = ", ".join(owns)
+            print(f"  {cid}: {title} [depends_on: {dep_str} | owns: {own_str}]")
         return 0
 
     if args.self_test:

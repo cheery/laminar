@@ -16,8 +16,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use laminar_core::{
-    LinTerm, LpvmBody, LpvmEnd, LpvmGoal, LpvmModule, LpvmProc, LpvmVal, PosTerm, ProcContracts,
-    RelAtom, TypedReg,
+    LinTerm, LpvmBody, LpvmEnd, LpvmGoal, LpvmModule, LpvmProc, LpvmVal, PlainType, PosTerm,
+    ProcContracts, RelAtom, TypedReg,
 };
 
 use crate::verifier::{compute_call_sccs, PrimEffectClass, PrimRegistry};
@@ -786,12 +786,32 @@ pub fn optimize_neededness_with_registry(
 
     // Phase 2B: Rewrite every reachable procedure body & signature right-to-left.
     let mut out_procs = Vec::new();
+    let mut id_helpers: BTreeMap<String, PlainType> = BTreeMap::new();
     for (p_idx, proc_ir) in module.procs.iter().enumerate() {
         if !plan.reachable[p_idx] {
             continue;
         }
-        let rewritten = rewrite_proc(proc_ir, p_idx, registry, &name_to_idx, &summaries, &plan);
+        let rewritten = rewrite_proc(
+            proc_ir,
+            p_idx,
+            registry,
+            &name_to_idx,
+            &summaries,
+            &plan,
+            &mut id_helpers,
+        );
         out_procs.push(rewritten);
+    }
+
+    for (helper_name, ty) in id_helpers {
+        if !out_procs.iter().any(|p| p.name == helper_name) {
+            out_procs.push(LpvmProc::new(
+                helper_name,
+                vec![TypedReg::new("v_0", ty.clone())],
+                vec![TypedReg::new("v_0", ty)],
+                LpvmBody::done(Vec::new()),
+            ));
+        }
     }
 
     LpvmModule { procs: out_procs }
@@ -1073,6 +1093,7 @@ fn rewrite_proc(
     name_to_idx: &BTreeMap<&str, usize>,
     summaries: &[ProcNeedSummary],
     plan: &SpecializationPlan,
+    id_helpers: &mut BTreeMap<String, PlainType>,
 ) -> LpvmProc {
     let new_inputs: Vec<TypedReg> = proc_ir
         .inputs
@@ -1104,6 +1125,7 @@ fn rewrite_proc(
         name_to_idx,
         summaries,
         plan,
+        id_helpers,
     );
 
     for out_reg in &mut new_outputs {
@@ -1126,6 +1148,7 @@ fn rewrite_proc(
 
 /// Right-to-left body rewriter implementing `DCE-EffectRoot`, `DCE-PureObserver`,
 /// `DCE-PureGoal`, `DCE-CarrierId`, and `DCE-LinGuard`.
+#[allow(clippy::too_many_arguments)]
 fn rewrite_body_backward(
     body: &LpvmBody,
     head_map_in: &BTreeMap<String, String>,
@@ -1134,6 +1157,7 @@ fn rewrite_body_backward(
     name_to_idx: &BTreeMap<&str, usize>,
     summaries: &[ProcNeedSummary],
     plan: &SpecializationPlan,
+    id_helpers: &mut BTreeMap<String, PlainType>,
 ) -> (LpvmBody, BTreeSet<String>, BTreeMap<String, String>) {
     let (mut cur_end, mut live, mut head_map) = match &body.end {
         LpvmEnd::Done => {
@@ -1147,6 +1171,7 @@ fn rewrite_body_backward(
             on_true,
             on_false,
         } => {
+            let mut sub_helpers = BTreeMap::new();
             let (mut body_t, mut live_t, mut map_t) = rewrite_body_backward(
                 on_true,
                 head_map_in,
@@ -1155,6 +1180,7 @@ fn rewrite_body_backward(
                 name_to_idx,
                 summaries,
                 plan,
+                &mut sub_helpers,
             );
             let (mut body_f, mut live_f, map_f) = rewrite_body_backward(
                 on_false,
@@ -1164,12 +1190,14 @@ fn rewrite_body_backward(
                 name_to_idx,
                 summaries,
                 plan,
+                &mut sub_helpers,
             );
 
             // Ensure both branches agree on any head-output coalescing; if one
             // branch coalesced a head output while the sibling computed it via a
             // mutating goal, pin the divergent head output and re-sweep cleanly.
             if map_t != map_f {
+                sub_helpers.clear();
                 let mut next_pinned = pinned_heads.clone();
                 for k in head_map_in.keys() {
                     if map_t.get(k) != map_f.get(k) {
@@ -1184,6 +1212,7 @@ fn rewrite_body_backward(
                     name_to_idx,
                     summaries,
                     plan,
+                    &mut sub_helpers,
                 );
                 let map_f_re;
                 (body_f, live_f, map_f_re) = rewrite_body_backward(
@@ -1194,9 +1223,11 @@ fn rewrite_body_backward(
                     name_to_idx,
                     summaries,
                     plan,
+                    &mut sub_helpers,
                 );
                 debug_assert_eq!(map_t, map_f_re);
             }
+            id_helpers.extend(sub_helpers);
 
             let both_empty = body_t.goals.is_empty()
                 && matches!(body_t.end, LpvmEnd::Done)
@@ -1226,10 +1257,12 @@ fn rewrite_body_backward(
         }
     };
 
+    let mut goals = body.goals.clone();
     let mut kept_rev: Vec<LpvmGoal> = Vec::new();
 
-    for goal in body.goals.iter().rev() {
-        match goal {
+    for goal_idx in (0..goals.len()).rev() {
+        let goal = goals[goal_idx].clone();
+        match &goal {
             LpvmGoal::AssertCmp { lhs, rhs, .. } => {
                 kept_rev.push(goal.clone());
                 add_val_reg(&mut live, lhs);
@@ -1242,7 +1275,7 @@ fn rewrite_body_backward(
                 outputs,
             } => {
                 rewrite_prim_step(
-                    goal,
+                    &goal,
                     op,
                     inputs,
                     outputs,
@@ -1268,14 +1301,47 @@ fn rewrite_body_backward(
                         if let (Some(LpvmVal::Reg(in_c)), Some(out_c)) =
                             (inputs.get(ii), outputs.get(oj))
                         {
-                            apply_reg_subst_suffix(
-                                &out_c.name,
-                                in_c,
-                                &mut kept_rev,
-                                &mut cur_end,
-                                &mut live,
-                                &mut head_map,
-                            );
+                            if is_pinned_target(&out_c.name, &head_map, pinned_heads) {
+                                // `BUG-001` fix: `out_c` is pinned by an enclosing `SwitchCmp` join.
+                                // First rewrite any downstream uses in `kept_rev`/`cur_end`, while
+                                // preserving `head_map`'s pinned target name `out_c.name`.
+                                if out_c.name != *in_c {
+                                    for g in kept_rev.iter_mut() {
+                                        subst_reg_in_goal_inputs(g, &out_c.name, in_c);
+                                    }
+                                    subst_reg_in_end(&mut cur_end, &out_c.name, in_c);
+                                }
+                                let used_elsewhere = live.contains(in_c)
+                                    || head_map
+                                        .iter()
+                                        .any(|(_, v)| v == in_c && v != &out_c.name);
+                                if !used_elsewhere
+                                    && try_rename_earlier_def(&mut goals[..goal_idx], in_c, &out_c.name)
+                                {
+                                    // Local producer in the same branch block now defines `out_c.name` directly (`0` extra goals).
+                                    live.insert(out_c.name.clone());
+                                } else if out_c.name != *in_c {
+                                    // `in_c` entered from outside this branch block: materialize a 1-to-1 identity move.
+                                    let helper = dce_id_helper_name(&out_c.ty);
+                                    id_helpers.insert(helper.clone(), out_c.ty.clone());
+                                    live.remove(&out_c.name);
+                                    live.insert(in_c.clone());
+                                    kept_rev.push(LpvmGoal::Call {
+                                        callee: helper,
+                                        inputs: vec![LpvmVal::Reg(in_c.clone())],
+                                        outputs: vec![out_c.clone()],
+                                    });
+                                }
+                            } else {
+                                apply_reg_subst_suffix(
+                                    &out_c.name,
+                                    in_c,
+                                    &mut kept_rev,
+                                    &mut cur_end,
+                                    &mut live,
+                                    &mut head_map,
+                                );
+                            }
                         }
                     }
 
@@ -1324,7 +1390,7 @@ fn rewrite_body_backward(
                     }
                 } else {
                     rewrite_prim_step(
-                        goal,
+                        &goal,
                         callee,
                         inputs,
                         outputs,
@@ -1530,6 +1596,80 @@ fn is_pinned_target(
     head_map
         .iter()
         .any(|(head_k, cur_v)| cur_v == reg_name && pinned_heads.contains(head_k))
+}
+
+fn dce_id_helper_name(ty: &PlainType) -> String {
+    let raw = ty.to_string();
+    let mut clean = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            clean.push(ch);
+        } else {
+            clean.push('_');
+        }
+    }
+    format!("_dce_id_{}", clean.trim_matches('_'))
+}
+
+fn try_rename_earlier_def(prefix_goals: &mut [LpvmGoal], old_name: &str, new_name: &str) -> bool {
+    for idx in (0..prefix_goals.len()).rev() {
+        let defines_old = prefix_goals[idx]
+            .defined_regs()
+            .iter()
+            .any(|r| r.name == old_name);
+        if defines_old {
+            // Ensure no intermediate goal between `idx` and the stripped call also read `old_name`.
+            let read_between = prefix_goals[(idx + 1)..]
+                .iter()
+                .any(|g| g.input_regs().contains(&old_name));
+            if read_between {
+                return false;
+            }
+            return rename_goal_output(&mut prefix_goals[idx], old_name, new_name);
+        }
+    }
+    false
+}
+
+fn rename_goal_output(goal: &mut LpvmGoal, old_name: &str, new_name: &str) -> bool {
+    let mut renamed = false;
+    let mut rename_reg = |r: &mut TypedReg| {
+        if r.name == old_name {
+            r.name = new_name.to_string();
+            renamed = true;
+        }
+    };
+    match goal {
+        LpvmGoal::PrimOp { outputs, .. } | LpvmGoal::Call { outputs, .. } => {
+            for r in outputs {
+                rename_reg(r);
+            }
+        }
+        LpvmGoal::AssertCmp { .. } => {}
+        LpvmGoal::InspectTag {
+            tag_out, sum_out, ..
+        } => {
+            rename_reg(tag_out);
+            rename_reg(sum_out);
+        }
+        LpvmGoal::UnpackInl { out: Some(r), .. }
+        | LpvmGoal::UnpackInr { out: Some(r), .. }
+        | LpvmGoal::PackInl { sum_out: r, .. }
+        | LpvmGoal::PackInr { sum_out: r, .. }
+        | LpvmGoal::PackPair { pair_out: r, .. } => {
+            rename_reg(r);
+        }
+        LpvmGoal::UnpackInl { out: None, .. } | LpvmGoal::UnpackInr { out: None, .. } => {}
+        LpvmGoal::UnpackPair {
+            left_out,
+            right_out,
+            ..
+        } => {
+            rename_reg(left_out);
+            rename_reg(right_out);
+        }
+    }
+    renamed
 }
 
 fn apply_reg_subst_suffix(

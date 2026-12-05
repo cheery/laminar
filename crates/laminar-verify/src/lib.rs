@@ -1314,4 +1314,54 @@ mod tests {
             .expect("3-var tight sum bound must verify");
         assert_eq!(opt.procs[0].body.goals.len(), 1);
     }
+
+    #[test]
+    fn bug_001_pinned_head_output_across_stripped_carrier_id_call() {
+        let buf = PlainType::resource("Buf");
+        let id_helper = LpvmProc::new(
+            "_id_Buf",
+            vec![TypedReg::new("v_0", buf.clone())],
+            vec![TypedReg::new("v_0", buf.clone())],
+            LpvmBody::done(vec![]),
+        );
+
+        let entry = LpvmProc::new(
+            "cond_append_via_id",
+            vec![
+                TypedReg::new("flag_0", PlainType::int()),
+                TypedReg::new("b_0", buf.clone()),
+            ],
+            vec![TypedReg::new("b_out", buf.clone())],
+            LpvmBody::switch_cmp(
+                vec![],
+                CmpOp::Eq,
+                LpvmVal::reg("flag_0"),
+                LpvmVal::IntLit(0),
+                LpvmBody::done(vec![LpvmGoal::Call {
+                    callee: "_id_Buf".into(),
+                    inputs: vec![LpvmVal::reg("b_0")],
+                    outputs: vec![TypedReg::new("b_out", buf.clone())],
+                }]),
+                LpvmBody::done(vec![
+                    LpvmGoal::PrimOp {
+                        op: "append_int".into(),
+                        inputs: vec![LpvmVal::reg("b_0"), LpvmVal::IntLit(7)],
+                        outputs: vec![TypedReg::new("b_tmp", buf.clone())],
+                    },
+                    LpvmGoal::Call {
+                        callee: "_id_Buf".into(),
+                        inputs: vec![LpvmVal::reg("b_tmp")],
+                        outputs: vec![TypedReg::new("b_out", buf)],
+                    },
+                ]),
+            ),
+        );
+
+        let module = LpvmModule {
+            procs: vec![id_helper, entry],
+        };
+        let opt = verify_and_optimize(&module, &["cond_append_via_id"])
+            .expect("BUG-001 pinned carrier-id branch join must verify and optimize cleanly");
+        assert_linear_single_use_invariants(&opt);
+    }
 }

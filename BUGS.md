@@ -15,4 +15,10 @@ Required template for each fault under `## Faults`:
 
 ## Faults
 
-_No faults recorded yet._
+### BUG-001: `DCE-CarrierId` ignores `pinned_heads` on asymmetric `SwitchCmp` branch joins
+
+- **status**: fixed
+- **symptom**: `debug_assert_eq!(map_t, map_f_re)` panicked at `crates/laminar-verify/src/dce.rs:1198` during `verify_and_optimize` on lowered recursive zipper (`nth_buf_get`) and stateful action-queue (`step_tag`) procedures.
+- **repro**: `cargo test --offline -p laminar-pipeline`
+- **root_cause**: `LpvmGoal::Call` applied `DCE-CarrierId` (`[out_c ↦ in_c]`) unconditionally into `head_map` even when `out_c` was a branch-divergent head output in `pinned_heads`, because `plan.stripped_id` had already stripped `out_c` globally; fixed by renaming local in-block definitions in-place (`0` goals) or emitting a 1-to-1 `_dce_id_<T>` move when `in_c` entered from outside the branch.
+- **regression_test**: `crates/laminar-verify/src/lib.rs`

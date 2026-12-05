@@ -1,0 +1,2408 @@
+//! Cross-crate `LPVM_L` seam normalizers bridging `laminar-flow` and
+//! `laminar-reactor` lowering forms onto `laminar-verify` (`Oct_≠` + DCE) and
+//! the trusted `laminar-lpvm` linear single-consumer kernel.
+//!
+//! Specifically, this module resolves four representation seams without
+//! weakening any linear or relational invariant:
+//! 1. **Flow intrinsic assertions & list helpers**: Lowers Flow-declared
+//!    `assert_eq`/`assert_ne`/`assert_lt`/`assert_le`/`assert_gt`/`assert_ge`
+//!    calls into static [`LpvmGoal::AssertCmp`] proof obligations, maps
+//!    `uncons_buf`/`cons_buf` onto canonical `unpack_cons`/`pack_cons`, and
+//!    eliminates single-use local `PackPair` -> `UnpackPair` roundtrips.
+//! 2. **Iso-recursive lens zippers (`Zip_<name>` -> `Zip(A)`)**: Rewrites
+//!    `laminar-flow`'s nominal `fold_Zip_<name>`/`unfold_Zip_<name>` pairs into
+//!    `laminar-lpvm`'s canonical `Zip(A)` primitives (`pack_zhere`,
+//!    `pack_znext`, `inspect_ztag`, `unpack_zhere`, `unpack_znext`) and
+//!    attaches structural `decreases depth(z_in)` termination variants to
+//!    synthesized recursive `<name>_put` procedures.
+//! 3. **Value-position scalar comparisons & Reactor primitives**: Synthesizes
+//!    pure `SwitchCmp` + `const_bool` helpers for value-position boolean/scalar
+//!    operators (`lt_int`, `eq_int`, `and_bool`, ...), replaces Reactor
+//!    `move_val` with typed `_id_<T>` procedures, lowers multi-trigger `or_int`
+//!    to `add_int`, and represents `ActQ<A>` / `schedule_<act>` via linear
+//!    `List(...)` event accumulators executable by `laminar_lpvm::eval_proc`.
+//! 4. **Whole-tag causal stage specialization**: Unfolds acyclic `react_*` and
+//!    `join_*` DAG continuations into `step_tag_<root>` and simplifies known
+//!    `PackInl`/`PackInr` -> `InspectTag` -> `SwitchCmp` -> `UnpackInl`/`UnpackInr`
+//!    edges, enabling cross-reactor `Oct_≠` conservation proofs (`POS-04`) and
+//!    zero-boxing linear `Buf` port handoffs (`POS-01`).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use laminar_core::{
+    CmpOp, LinTerm, LpvmBody, LpvmEnd, LpvmGoal, LpvmModule, LpvmProc, LpvmVal, PlainType, PosTerm,
+    ProcContracts, RelAtom, RetType, TypedReg, VarExpr,
+};
+use laminar_flow::{ExternProcDecl, FlowModule, FlowProcDecl};
+use laminar_lpvm::list_elem_type;
+use laminar_verify::{compute_call_sccs, PrimEffectClass, PrimRegistry, PrimSpec};
+
+/// Maps an intrinsic Flow assertion procedure name to its [`CmpOp`].
+pub fn intrinsic_assert_op(name: &str) -> Option<CmpOp> {
+    match name {
+        "assert_eq" => Some(CmpOp::Eq),
+        "assert_ne" => Some(CmpOp::Ne),
+        "assert_lt" => Some(CmpOp::Lt),
+        "assert_le" => Some(CmpOp::Le),
+        "assert_gt" => Some(CmpOp::Gt),
+        "assert_ge" => Some(CmpOp::Ge),
+        _ => None,
+    }
+}
+
+/// Returns `true` if `ext` is a Flow compiler-intrinsic declaration handled
+/// directly during IR canonicalization rather than linked as an `ExternSig`.
+pub fn is_intrinsic_flow_extern(ext: &ExternProcDecl) -> bool {
+    if intrinsic_assert_op(&ext.name).is_some()
+        && ext.params.len() == 2
+        && ext.ret == RetType::Plain(PlainType::unit())
+    {
+        return true;
+    }
+    is_canonical_cons_extern(ext) || is_canonical_uncons_extern(ext)
+}
+
+fn is_canonical_cons_extern(ext: &ExternProcDecl) -> bool {
+    if ext.name != "cons_buf" || ext.params.len() != 2 {
+        return false;
+    }
+    let RetType::Plain(ret_ty) = &ext.ret else {
+        return false;
+    };
+    let Some(elem_ty) = list_elem_type(ret_ty) else {
+        return false;
+    };
+    let f0 = ext.params[0].ty.as_flow();
+    let f1 = ext.params[1].ty.as_flow();
+    f0.before == elem_ty
+        && f0.after.is_unit_erased()
+        && &f1.before == ret_ty
+        && f1.after.is_unit_erased()
+}
+
+fn is_canonical_uncons_extern(ext: &ExternProcDecl) -> bool {
+    if ext.name != "uncons_buf" || ext.params.len() != 1 {
+        return false;
+    }
+    let f0 = ext.params[0].ty.as_flow();
+    if !f0.after.is_unit_erased() {
+        return false;
+    }
+    let Some(elem_ty) = list_elem_type(&f0.before) else {
+        return false;
+    };
+    ext.ret == RetType::Plain(PlainType::tensor(elem_ty, f0.before))
+}
+
+/// Canonicalizes a freshly lowered Flow [`LpvmModule`] so all intrinsic
+/// assertions, list zippers, and value-position comparisons use standard
+/// `LPVM_L` primitives.
+pub fn canonicalize_flow_lpvm(flow: &FlowModule, module: &mut LpvmModule) {
+    let intrinsic_asserts: BTreeSet<String> = flow
+        .externs
+        .iter()
+        .filter(|e| {
+            intrinsic_assert_op(&e.name).is_some()
+                && e.params.len() == 2
+                && e.ret == RetType::Plain(PlainType::unit())
+        })
+        .map(|e| e.name.clone())
+        .collect();
+    let has_cons_buf = flow.externs.iter().any(is_canonical_cons_extern);
+    let has_uncons_buf = flow.externs.iter().any(is_canonical_uncons_extern);
+
+    for proc_ir in &mut module.procs {
+        let mut fresh_idx = max_numeric_suffix_in_proc(proc_ir) + 1;
+        rewrite_flow_intrinsics_in_body(
+            &mut proc_ir.body,
+            &intrinsic_asserts,
+            has_cons_buf,
+            has_uncons_buf,
+            &mut fresh_idx,
+        );
+        simplify_local_pair_roundtrips(proc_ir);
+    }
+
+    canonicalize_zippers(module);
+
+    for proc_ir in &mut module.procs {
+        simplify_local_pair_roundtrips(proc_ir);
+    }
+
+    canonicalize_scalar_binops_and_moves(module);
+}
+
+fn rewrite_flow_intrinsics_in_body(
+    body: &mut LpvmBody,
+    intrinsic_asserts: &BTreeSet<String>,
+    has_cons_buf: bool,
+    has_uncons_buf: bool,
+    fresh_idx: &mut usize,
+) {
+    let mut new_goals = Vec::with_capacity(body.goals.len());
+    for goal in std::mem::take(&mut body.goals) {
+        match goal {
+            LpvmGoal::Call {
+                callee,
+                inputs,
+                outputs,
+            } if intrinsic_asserts.contains(&callee)
+                && inputs.len() == 2
+                && outputs.is_empty() =>
+            {
+                let op = intrinsic_assert_op(&callee).expect("checked intrinsic assert");
+                new_goals.push(LpvmGoal::AssertCmp {
+                    op,
+                    lhs: inputs[0].clone(),
+                    rhs: inputs[1].clone(),
+                });
+            }
+            LpvmGoal::Call {
+                callee,
+                inputs,
+                outputs,
+            } if has_cons_buf && callee == "cons_buf" && inputs.len() == 2 && outputs.len() == 1 => {
+                new_goals.push(LpvmGoal::PrimOp {
+                    op: "pack_cons".to_string(),
+                    inputs,
+                    outputs,
+                });
+            }
+            LpvmGoal::Call {
+                callee,
+                inputs,
+                outputs,
+            } if has_uncons_buf
+                && callee == "uncons_buf"
+                && inputs.len() == 1
+                && outputs.len() == 1 =>
+            {
+                if let PlainType::Tensor(head_ty, tail_ty) = &outputs[0].ty {
+                    let h_reg = TypedReg::new(
+                        format!("_uncons_h_{}", *fresh_idx),
+                        (**head_ty).clone(),
+                    );
+                    let t_reg = TypedReg::new(
+                        format!("_uncons_t_{}", *fresh_idx),
+                        (**tail_ty).clone(),
+                    );
+                    *fresh_idx += 1;
+                    new_goals.push(LpvmGoal::PrimOp {
+                        op: "unpack_cons".to_string(),
+                        inputs,
+                        outputs: vec![h_reg.clone(), t_reg.clone()],
+                    });
+                    new_goals.push(LpvmGoal::PackPair {
+                        left: LpvmVal::Reg(h_reg.name),
+                        right: LpvmVal::Reg(t_reg.name),
+                        pair_out: outputs[0].clone(),
+                    });
+                } else {
+                    new_goals.push(LpvmGoal::Call {
+                        callee,
+                        inputs,
+                        outputs,
+                    });
+                }
+            }
+            other => new_goals.push(other),
+        }
+    }
+    body.goals = new_goals;
+
+    if let LpvmEnd::SwitchCmp {
+        on_true, on_false, ..
+    } = &mut body.end
+    {
+        rewrite_flow_intrinsics_in_body(
+            on_true,
+            intrinsic_asserts,
+            has_cons_buf,
+            has_uncons_buf,
+            fresh_idx,
+        );
+        rewrite_flow_intrinsics_in_body(
+            on_false,
+            intrinsic_asserts,
+            has_cons_buf,
+            has_uncons_buf,
+            fresh_idx,
+        );
+    }
+}
+
+/// Eliminates adjacent/block-local single-consumer `PackPair(a, b ; p)` ->
+/// `UnpackPair(p ; l, r)` roundtrips inside a procedure when `p` is never read
+/// anywhere else (including head outputs).
+fn simplify_local_pair_roundtrips(proc_ir: &mut LpvmProc) {
+    let mut use_counts: BTreeMap<String, usize> = BTreeMap::new();
+    count_uses_in_body(&proc_ir.body, &mut use_counts);
+    for out in &proc_ir.outputs {
+        *use_counts.entry(out.name.clone()).or_default() += 1;
+    }
+
+    let mut reg_subst: BTreeMap<String, LpvmVal> = BTreeMap::new();
+    simplify_pairs_in_body(&mut proc_ir.body, &use_counts, &mut reg_subst);
+
+    // If any head output was directly substituted to another register, update
+    // head output or materialize immediate constants cleanly.
+    if !reg_subst.is_empty() {
+        apply_val_subst_to_proc_outputs(proc_ir, &reg_subst);
+    }
+}
+
+fn count_uses_in_body(body: &LpvmBody, counts: &mut BTreeMap<String, usize>) {
+    for goal in &body.goals {
+        for r in goal.input_regs() {
+            *counts.entry(r.to_string()).or_default() += 1;
+        }
+    }
+    if let LpvmEnd::SwitchCmp {
+        lhs,
+        rhs,
+        on_true,
+        on_false,
+        ..
+    } = &body.end
+    {
+        for v in [lhs, rhs] {
+            if let Some(r) = v.as_reg() {
+                *counts.entry(r.to_string()).or_default() += 1;
+            }
+        }
+        count_uses_in_body(on_true, counts);
+        count_uses_in_body(on_false, counts);
+    }
+}
+
+fn simplify_pairs_in_body(
+    body: &mut LpvmBody,
+    use_counts: &BTreeMap<String, usize>,
+    subst: &mut BTreeMap<String, LpvmVal>,
+) {
+    // Identify local `PackPair` registers in `body.goals` whose sole consumer is
+    // an `UnpackPair` in the same `body.goals`.
+    let unpacked_in_block: BTreeSet<String> = body
+        .goals
+        .iter()
+        .filter_map(|g| match g {
+            LpvmGoal::UnpackPair { pair_in, .. } => {
+                let resolved = resolve_reg_name(pair_in, subst);
+                (use_counts.get(&resolved).copied().unwrap_or(0) == 1).then_some(resolved)
+            }
+            _ => None,
+        })
+        .collect();
+
+    let mut known_pairs: BTreeMap<String, (LpvmVal, LpvmVal)> = BTreeMap::new();
+    let mut new_goals = Vec::with_capacity(body.goals.len());
+
+    for mut goal in std::mem::take(&mut body.goals) {
+        subst_goal_inputs(&mut goal, subst);
+        match goal {
+            LpvmGoal::PackPair {
+                left,
+                right,
+                pair_out,
+            } if unpacked_in_block.contains(&pair_out.name) => {
+                known_pairs.insert(pair_out.name, (left, right));
+            }
+            LpvmGoal::UnpackPair {
+                pair_in,
+                left_out,
+                right_out,
+            } if known_pairs.contains_key(&pair_in) => {
+                let (l_val, r_val) = known_pairs.remove(&pair_in).expect("checked pair");
+                bind_or_subst_val(l_val, left_out, &mut new_goals, subst);
+                bind_or_subst_val(r_val, right_out, &mut new_goals, subst);
+            }
+            other => new_goals.push(other),
+        }
+    }
+    body.goals = new_goals;
+
+    if let LpvmEnd::SwitchCmp {
+        lhs,
+        rhs,
+        on_true,
+        on_false,
+        ..
+    } = &mut body.end
+    {
+        subst_lpvm_val(lhs, subst);
+        subst_lpvm_val(rhs, subst);
+        let mut subst_t = subst.clone();
+        let mut subst_f = subst.clone();
+        simplify_pairs_in_body(on_true, use_counts, &mut subst_t);
+        simplify_pairs_in_body(on_false, use_counts, &mut subst_f);
+    }
+}
+
+fn bind_or_subst_val(
+    val: LpvmVal,
+    out_reg: TypedReg,
+    goals: &mut Vec<LpvmGoal>,
+    subst: &mut BTreeMap<String, LpvmVal>,
+) {
+    match val {
+        LpvmVal::Reg(r) => {
+            subst.insert(out_reg.name, LpvmVal::Reg(r));
+        }
+        LpvmVal::IntLit(n) => {
+            goals.push(LpvmGoal::PrimOp {
+                op: "const_int".to_string(),
+                inputs: vec![LpvmVal::IntLit(n)],
+                outputs: vec![out_reg],
+            });
+        }
+        LpvmVal::BoolLit(b) => {
+            goals.push(LpvmGoal::PrimOp {
+                op: "const_bool".to_string(),
+                inputs: vec![LpvmVal::BoolLit(b)],
+                outputs: vec![out_reg],
+            });
+        }
+    }
+}
+
+fn apply_val_subst_to_proc_outputs(
+    proc_ir: &mut LpvmProc,
+    subst: &BTreeMap<String, LpvmVal>,
+) {
+    let mut seen = BTreeSet::new();
+    for out in &mut proc_ir.outputs {
+        let resolved = resolve_reg_name(&out.name, subst);
+        if resolved != out.name && !seen.contains(&resolved) {
+            out.name = resolved.clone();
+        }
+        seen.insert(out.name.clone());
+    }
+}
+
+/// Canonicalizes `laminar-flow` iso-recursive `Zip_<name>` types and
+/// `fold_Zip_<name>` / `unfold_Zip_<name>` operations into native `LPVM_L`
+/// `Zip(A)` zipper primitives (or unfolded static types when non-recursive).
+fn canonicalize_zippers(module: &mut LpvmModule) {
+    // Discover all `unfold_Zip_<name>` sites to determine `(zip_name, raw_zip_ty)`.
+    let mut zip_defs: BTreeMap<String, Option<PlainType>> = BTreeMap::new();
+    for proc_ir in &module.procs {
+        collect_zip_defs_in_body(&proc_ir.body, &mut zip_defs);
+    }
+    if zip_defs.is_empty() {
+        return;
+    }
+
+    #[derive(Clone, Debug)]
+    enum ZipLowering {
+        /// Canonical inductive list zipper `Zip_<name> ≅ List(elem) ⊕ (elem ⊗ Zip_<name>)`.
+        ListZipper {
+            elem_ty: PlainType,
+            canon_zip_ty: PlainType,
+        },
+        /// Non-recursive static zipper `Zip_<name> ≅ raw_ty` (with `1` mapped to `Int`).
+        Static { repr_ty: Option<PlainType> },
+    }
+
+    let mut plan: BTreeMap<String, ZipLowering> = BTreeMap::new();
+    let mut type_rewrites: BTreeMap<String, PlainType> = BTreeMap::new();
+
+    for (zip_name, opt_raw_ty) in &zip_defs {
+        let zip_res_name = format!("Zip_{zip_name}");
+        if let Some(elem_ty) = opt_raw_ty
+            .as_ref()
+            .and_then(|raw| match_canonical_list_zipper(raw, &zip_res_name))
+        {
+            let canon_zip_ty = PlainType::resource(format!("Zip({elem_ty})"));
+            type_rewrites.insert(zip_res_name, canon_zip_ty.clone());
+            plan.insert(
+                zip_name.clone(),
+                ZipLowering::ListZipper {
+                    elem_ty,
+                    canon_zip_ty,
+                },
+            );
+        } else {
+            match opt_raw_ty {
+                None => {
+                    type_rewrites.insert(zip_res_name, PlainType::int());
+                    plan.insert(zip_name.clone(), ZipLowering::Static { repr_ty: None });
+                }
+                Some(raw_ty) if !type_mentions_resource(raw_ty, &zip_res_name) => {
+                    type_rewrites.insert(zip_res_name, raw_ty.clone());
+                    plan.insert(
+                        zip_name.clone(),
+                        ZipLowering::Static {
+                            repr_ty: Some(raw_ty.clone()),
+                        },
+                    );
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    if type_rewrites.is_empty() {
+        return;
+    }
+
+    // Apply type substitutions to all procedure signatures and bodies.
+    for proc_ir in &mut module.procs {
+        for r in &mut proc_ir.inputs {
+            r.ty = rewrite_plain_type(&r.ty, &type_rewrites);
+        }
+        for r in &mut proc_ir.outputs {
+            r.ty = rewrite_plain_type(&r.ty, &type_rewrites);
+        }
+        rewrite_types_in_body(&mut proc_ir.body, &type_rewrites);
+    }
+
+    // Rewrite `fold_Zip_<name>` and `unfold_Zip_<name>` goals in every procedure.
+    for proc_ir in &mut module.procs {
+        for (zip_name, mode) in &plan {
+            let fold_op = format!("fold_Zip_{zip_name}");
+            let unfold_op = format!("unfold_Zip_{zip_name}");
+            match mode {
+                ZipLowering::ListZipper {
+                    elem_ty,
+                    canon_zip_ty,
+                } => {
+                    rewrite_list_zipper_fold_in_body(&mut proc_ir.body, &fold_op, canon_zip_ty);
+                    rewrite_list_zipper_unfold_in_body(
+                        &mut proc_ir.body,
+                        &unfold_op,
+                        elem_ty,
+                        canon_zip_ty,
+                    );
+                }
+                ZipLowering::Static { repr_ty } => {
+                    rewrite_static_zipper_in_body(
+                        &mut proc_ir.body,
+                        &fold_op,
+                        &unfold_op,
+                        repr_ty.is_none(),
+                    );
+                }
+            }
+        }
+    }
+
+    // Synthesize `decreases depth(z_in)` on recursive `<name>_put` procedures that
+    // lower a `ListZipper` and do not already carry an explicit `decreases` clause.
+    let sccs = compute_call_sccs(module);
+    let mut recursive_procs = BTreeSet::new();
+    for scc in &sccs {
+        if scc.is_recursive {
+            for &idx in &scc.members {
+                recursive_procs.insert(idx);
+            }
+        }
+    }
+    for (idx, proc_ir) in module.procs.iter_mut().enumerate() {
+        if !recursive_procs.contains(&idx) || proc_ir.contracts.decreases.is_some() {
+            continue;
+        }
+        if let Some(zip_name) = proc_ir.name.strip_suffix("_put") {
+            if matches!(plan.get(zip_name), Some(ZipLowering::ListZipper { .. })) {
+                if let Some(first_in) = proc_ir.inputs.first() {
+                    proc_ir.contracts.decreases = Some(VarExpr::Term(LinTerm::Base(
+                        PosTerm::Measure {
+                            measure: "depth".to_string(),
+                            reg: first_in.name.clone(),
+                        },
+                    )));
+                }
+            }
+        }
+    }
+}
+
+fn collect_zip_defs_in_body(
+    body: &LpvmBody,
+    out: &mut BTreeMap<String, Option<PlainType>>,
+) {
+    for g in &body.goals {
+        if let LpvmGoal::PrimOp { op, outputs, .. } = g {
+            if let Some(name) = op.strip_prefix("unfold_Zip_") {
+                let raw_ty = outputs.first().map(|r| r.ty.clone());
+                out.insert(name.to_string(), raw_ty);
+            } else if let Some(name) = op.strip_prefix("fold_Zip_") {
+                out.entry(name.to_string()).or_insert(None);
+            }
+        }
+    }
+    if let LpvmEnd::SwitchCmp {
+        on_true, on_false, ..
+    } = &body.end
+    {
+        collect_zip_defs_in_body(on_true, out);
+        collect_zip_defs_in_body(on_false, out);
+    }
+}
+
+fn match_canonical_list_zipper(raw_ty: &PlainType, zip_res_name: &str) -> Option<PlainType> {
+    let PlainType::Sum(left, right) = raw_ty else {
+        return None;
+    };
+    let elem_ty = list_elem_type(left)?;
+    let PlainType::Tensor(head_ty, sub_zip_ty) = right.as_ref() else {
+        return None;
+    };
+    if head_ty.as_ref() == &elem_ty
+        && sub_zip_ty.as_ref() == &PlainType::Resource(zip_res_name.to_string())
+    {
+        Some(elem_ty)
+    } else {
+        None
+    }
+}
+
+fn type_mentions_resource(ty: &PlainType, target: &str) -> bool {
+    match ty {
+        PlainType::Resource(r) => r == target,
+        PlainType::Tensor(a, b) | PlainType::Sum(a, b) => {
+            type_mentions_resource(a, target) || type_mentions_resource(b, target)
+        }
+        PlainType::Shared(inner) => type_mentions_resource(inner, target),
+        PlainType::Scalar(_) | PlainType::Empty | PlainType::Fn { .. } => false,
+    }
+}
+
+fn rewrite_plain_type(ty: &PlainType, map: &BTreeMap<String, PlainType>) -> PlainType {
+    match ty {
+        PlainType::Resource(r) => {
+            if let Some(rep) = map.get(r) {
+                rep.clone()
+            } else {
+                ty.clone()
+            }
+        }
+        PlainType::Tensor(a, b) => {
+            PlainType::tensor(rewrite_plain_type(a, map), rewrite_plain_type(b, map))
+        }
+        PlainType::Sum(a, b) => {
+            PlainType::sum(rewrite_plain_type(a, map), rewrite_plain_type(b, map))
+        }
+        PlainType::Shared(inner) => PlainType::shared(rewrite_plain_type(inner, map)),
+        PlainType::Scalar(_) | PlainType::Empty | PlainType::Fn { .. } => ty.clone(),
+    }
+}
+
+fn rewrite_types_in_body(body: &mut LpvmBody, map: &BTreeMap<String, PlainType>) {
+    for goal in &mut body.goals {
+        match goal {
+            LpvmGoal::PrimOp { outputs, .. } | LpvmGoal::Call { outputs, .. } => {
+                for r in outputs {
+                    r.ty = rewrite_plain_type(&r.ty, map);
+                }
+            }
+            LpvmGoal::AssertCmp { .. } => {}
+            LpvmGoal::InspectTag {
+                tag_out, sum_out, ..
+            } => {
+                tag_out.ty = rewrite_plain_type(&tag_out.ty, map);
+                sum_out.ty = rewrite_plain_type(&sum_out.ty, map);
+            }
+            LpvmGoal::UnpackInl { out: Some(r), .. }
+            | LpvmGoal::UnpackInr { out: Some(r), .. }
+            | LpvmGoal::PackInl { sum_out: r, .. }
+            | LpvmGoal::PackInr { sum_out: r, .. }
+            | LpvmGoal::PackPair { pair_out: r, .. } => {
+                r.ty = rewrite_plain_type(&r.ty, map);
+            }
+            LpvmGoal::UnpackInl { out: None, .. } | LpvmGoal::UnpackInr { out: None, .. } => {}
+            LpvmGoal::UnpackPair {
+                left_out,
+                right_out,
+                ..
+            } => {
+                left_out.ty = rewrite_plain_type(&left_out.ty, map);
+                right_out.ty = rewrite_plain_type(&right_out.ty, map);
+            }
+        }
+    }
+    if let LpvmEnd::SwitchCmp {
+        on_true, on_false, ..
+    } = &mut body.end
+    {
+        rewrite_types_in_body(on_true, map);
+        rewrite_types_in_body(on_false, map);
+    }
+}
+
+fn rewrite_list_zipper_fold_in_body(
+    body: &mut LpvmBody,
+    fold_op: &str,
+    canon_zip_ty: &PlainType,
+) {
+    // Match `[..., PackInl(Some(t) ; z_raw), fold_Zip(z_raw ; z_out)]` -> `pack_zhere(t ; z_out)`
+    // and `[..., PackPair(h, z_sub ; z_pair), PackInr(Some(z_pair) ; z_raw), fold_Zip(z_raw ; z_out)]`
+    // -> `pack_znext(h, z_sub ; z_out)`.
+    let mut pairs: BTreeMap<String, (LpvmVal, LpvmVal)> = BTreeMap::new();
+    let mut inls: BTreeMap<String, LpvmVal> = BTreeMap::new();
+    let mut inrs: BTreeMap<String, LpvmVal> = BTreeMap::new();
+
+    let fold_targets: BTreeSet<String> = body
+        .goals
+        .iter()
+        .filter_map(|g| match g {
+            LpvmGoal::PrimOp { op, inputs, .. } if op == fold_op => {
+                inputs.first().and_then(LpvmVal::as_reg).map(str::to_string)
+            }
+            _ => None,
+        })
+        .collect();
+
+    if !fold_targets.is_empty() {
+        let pair_targets: BTreeSet<String> = body
+            .goals
+            .iter()
+            .filter_map(|g| match g {
+                LpvmGoal::PackInr {
+                    in_val: Some(LpvmVal::Reg(p)),
+                    sum_out,
+                } if fold_targets.contains(&sum_out.name) => Some(p.clone()),
+                _ => None,
+            })
+            .collect();
+
+        let mut new_goals = Vec::with_capacity(body.goals.len());
+        for goal in std::mem::take(&mut body.goals) {
+            match goal {
+                LpvmGoal::PackPair {
+                    left,
+                    right,
+                    pair_out,
+                } if pair_targets.contains(&pair_out.name) => {
+                    pairs.insert(pair_out.name, (left, right));
+                }
+                LpvmGoal::PackInl {
+                    in_val: Some(tail_val),
+                    sum_out,
+                } if fold_targets.contains(&sum_out.name) => {
+                    inls.insert(sum_out.name, tail_val);
+                }
+                LpvmGoal::PackInr {
+                    in_val: Some(pair_val),
+                    sum_out,
+                } if fold_targets.contains(&sum_out.name) => {
+                    inrs.insert(sum_out.name, pair_val);
+                }
+                LpvmGoal::PrimOp {
+                    op,
+                    inputs,
+                    outputs,
+                } if op == fold_op && inputs.len() == 1 && outputs.len() == 1 => {
+                    let raw_name = inputs[0].as_reg().unwrap_or("");
+                    let z_out = TypedReg::new(outputs[0].name.clone(), canon_zip_ty.clone());
+                    if let Some(tail_val) = inls.remove(raw_name) {
+                        new_goals.push(LpvmGoal::PrimOp {
+                            op: "pack_zhere".to_string(),
+                            inputs: vec![tail_val],
+                            outputs: vec![z_out],
+                        });
+                    } else if let Some(LpvmVal::Reg(p_name)) = inrs.remove(raw_name) {
+                        if let Some((head_val, sub_val)) = pairs.remove(&p_name) {
+                            new_goals.push(LpvmGoal::PrimOp {
+                                op: "pack_znext".to_string(),
+                                inputs: vec![head_val, sub_val],
+                                outputs: vec![z_out],
+                            });
+                        }
+                    }
+                }
+                other => new_goals.push(other),
+            }
+        }
+        body.goals = new_goals;
+    }
+
+    if let LpvmEnd::SwitchCmp {
+        on_true, on_false, ..
+    } = &mut body.end
+    {
+        rewrite_list_zipper_fold_in_body(on_true, fold_op, canon_zip_ty);
+        rewrite_list_zipper_fold_in_body(on_false, fold_op, canon_zip_ty);
+    }
+}
+
+fn rewrite_list_zipper_unfold_in_body(
+    body: &mut LpvmBody,
+    unfold_op: &str,
+    elem_ty: &PlainType,
+    canon_zip_ty: &PlainType,
+) {
+    // Match `unfold_Zip(z_in ; z_raw)` + `InspectTag(z_raw ; tag, z_raw_1)` followed by
+    // `SwitchCmp ==(tag, 0) { true: UnpackInl(z_raw_1 ; t), false: UnpackInr(z_raw_1 ; p) + UnpackPair(p ; h, z_sub) }`.
+    let mut unfolded_map: BTreeMap<String, LpvmVal> = BTreeMap::new();
+    let mut mid_zip_regs: BTreeSet<String> = BTreeSet::new();
+
+    let mut new_goals = Vec::with_capacity(body.goals.len());
+    for goal in std::mem::take(&mut body.goals) {
+        match goal {
+            LpvmGoal::PrimOp {
+                op,
+                inputs,
+                outputs,
+            } if op == unfold_op && inputs.len() == 1 && outputs.len() == 1 => {
+                unfolded_map.insert(outputs[0].name.clone(), inputs[0].clone());
+            }
+            LpvmGoal::InspectTag {
+                sum_in,
+                tag_out,
+                sum_out,
+            } if unfolded_map.contains_key(&sum_in) => {
+                let z_in = unfolded_map.remove(&sum_in).expect("checked unfold");
+                let z_mid = TypedReg::new(sum_out.name.clone(), canon_zip_ty.clone());
+                mid_zip_regs.insert(z_mid.name.clone());
+                new_goals.push(LpvmGoal::PrimOp {
+                    op: "inspect_ztag".to_string(),
+                    inputs: vec![z_in],
+                    outputs: vec![tag_out, z_mid],
+                });
+            }
+            other => new_goals.push(other),
+        }
+    }
+    body.goals = new_goals;
+
+    if let LpvmEnd::SwitchCmp {
+        on_true, on_false, ..
+    } = &mut body.end
+    {
+        for z_mid in &mid_zip_regs {
+            rewrite_zhere_branch(on_true, z_mid);
+            rewrite_znext_branch(on_false, z_mid, elem_ty, canon_zip_ty);
+        }
+        rewrite_list_zipper_unfold_in_body(on_true, unfold_op, elem_ty, canon_zip_ty);
+        rewrite_list_zipper_unfold_in_body(on_false, unfold_op, elem_ty, canon_zip_ty);
+    }
+}
+
+fn rewrite_zhere_branch(body: &mut LpvmBody, z_mid: &str) {
+    for goal in &mut body.goals {
+        if let LpvmGoal::UnpackInl {
+            sum_in,
+            out: Some(tail_reg),
+        } = goal
+        {
+            if sum_in == z_mid {
+                *goal = LpvmGoal::PrimOp {
+                    op: "unpack_zhere".to_string(),
+                    inputs: vec![LpvmVal::Reg(z_mid.to_string())],
+                    outputs: vec![tail_reg.clone()],
+                };
+                return;
+            }
+        }
+    }
+}
+
+fn rewrite_znext_branch(
+    body: &mut LpvmBody,
+    z_mid: &str,
+    elem_ty: &PlainType,
+    canon_zip_ty: &PlainType,
+) {
+    let mut pair_reg_name: Option<String> = None;
+    let mut new_goals = Vec::with_capacity(body.goals.len());
+    for goal in std::mem::take(&mut body.goals) {
+        match goal {
+            LpvmGoal::UnpackInr {
+                sum_in,
+                out: Some(p_reg),
+            } if sum_in == z_mid => {
+                pair_reg_name = Some(p_reg.name);
+            }
+            LpvmGoal::UnpackPair {
+                pair_in,
+                left_out,
+                right_out,
+            } if pair_reg_name.as_deref() == Some(pair_in.as_str()) => {
+                pair_reg_name = None;
+                new_goals.push(LpvmGoal::PrimOp {
+                    op: "unpack_znext".to_string(),
+                    inputs: vec![LpvmVal::Reg(z_mid.to_string())],
+                    outputs: vec![
+                        TypedReg::new(left_out.name, elem_ty.clone()),
+                        TypedReg::new(right_out.name, canon_zip_ty.clone()),
+                    ],
+                });
+            }
+            other => new_goals.push(other),
+        }
+    }
+    body.goals = new_goals;
+}
+
+fn rewrite_static_zipper_in_body(
+    body: &mut LpvmBody,
+    fold_op: &str,
+    unfold_op: &str,
+    is_unit_repr: bool,
+) {
+    let mut new_goals = Vec::with_capacity(body.goals.len());
+    for goal in std::mem::take(&mut body.goals) {
+        match goal {
+            LpvmGoal::PrimOp {
+                op,
+                inputs,
+                outputs,
+            } if op == fold_op => {
+                if is_unit_repr {
+                    if let Some(out) = outputs.first() {
+                        new_goals.push(LpvmGoal::PrimOp {
+                            op: "const_int".to_string(),
+                            inputs: vec![LpvmVal::IntLit(0)],
+                            outputs: vec![TypedReg::new(out.name.clone(), PlainType::int())],
+                        });
+                    }
+                } else if inputs.len() == 1 && outputs.len() == 1 {
+                    new_goals.push(make_move_or_copy_goal(
+                        inputs[0].clone(),
+                        outputs[0].clone(),
+                    ));
+                }
+            }
+            LpvmGoal::PrimOp {
+                op,
+                inputs,
+                outputs,
+            } if op == unfold_op => {
+                if !is_unit_repr && inputs.len() == 1 && outputs.len() == 1 {
+                    new_goals.push(make_move_or_copy_goal(
+                        inputs[0].clone(),
+                        outputs[0].clone(),
+                    ));
+                }
+            }
+            other => new_goals.push(other),
+        }
+    }
+    body.goals = new_goals;
+
+    if let LpvmEnd::SwitchCmp {
+        on_true, on_false, ..
+    } = &mut body.end
+    {
+        rewrite_static_zipper_in_body(on_true, fold_op, unfold_op, is_unit_repr);
+        rewrite_static_zipper_in_body(on_false, fold_op, unfold_op, is_unit_repr);
+    }
+}
+
+fn make_move_or_copy_goal(src: LpvmVal, dst: TypedReg) -> LpvmGoal {
+    let op = if dst.ty == PlainType::int() {
+        "copy_int"
+    } else if dst.ty == PlainType::bool_ty() {
+        "copy_bool"
+    } else {
+        "move_val"
+    };
+    LpvmGoal::PrimOp {
+        op: op.to_string(),
+        inputs: vec![src],
+        outputs: vec![dst],
+    }
+}
+
+/// Canonicalizes `Reactor` IR constructs (`move_val`, `or_int`, `ActQ<A>`,
+/// `schedule_<act>`) AND specializes `step_tag_<root>` across its acyclic
+/// `react_*` / `join_*` stages so cross-reactor relational `Oct_≠` proofs
+/// (`POS-04`) and zero-boxing linear `Buf` handoffs (`POS-01`) succeed.
+pub fn canonicalize_reactor_lpvm(
+    module: &mut LpvmModule,
+    preserved_names: &BTreeSet<String>,
+) {
+    canonicalize_actq_and_or_int(module);
+    specialize_reactor_step_tag(module, preserved_names);
+    canonicalize_scalar_binops_and_moves(module);
+}
+
+fn canonicalize_actq_and_or_int(module: &mut LpvmModule) {
+    // 1. Discover any `ActQ<Payload>` types and rewrite them to `List(Int ⊗ Payload)`
+    // (or `List(Int)` when `Payload == 1`).
+    let mut actq_rewrites: BTreeMap<String, PlainType> = BTreeMap::new();
+    for proc_ir in &module.procs {
+        for r in proc_ir.inputs.iter().chain(proc_ir.outputs.iter()) {
+            collect_actq_types(&r.ty, &mut actq_rewrites);
+        }
+        collect_actq_types_in_body(&proc_ir.body, &mut actq_rewrites);
+    }
+
+    if !actq_rewrites.is_empty() {
+        for proc_ir in &mut module.procs {
+            for r in &mut proc_ir.inputs {
+                r.ty = rewrite_plain_type(&r.ty, &actq_rewrites);
+            }
+            for r in &mut proc_ir.outputs {
+                r.ty = rewrite_plain_type(&r.ty, &actq_rewrites);
+            }
+            rewrite_types_in_body(&mut proc_ir.body, &actq_rewrites);
+        }
+    }
+
+    // 2. Rewrite `schedule_<act>` and `or_int` inside every procedure body.
+    for proc_ir in &mut module.procs {
+        let mut fresh_idx = max_numeric_suffix_in_proc(proc_ir) + 1;
+        rewrite_reactor_ops_in_body(&mut proc_ir.body, &mut fresh_idx);
+    }
+}
+
+fn collect_actq_types(ty: &PlainType, out: &mut BTreeMap<String, PlainType>) {
+    match ty {
+        PlainType::Resource(r) => {
+            if let Some(inner) = r.strip_prefix("ActQ<").and_then(|s| s.strip_suffix('>')) {
+                let inner = inner.trim();
+                let list_ty = if inner == "1" {
+                    PlainType::resource("List(Int)")
+                } else {
+                    PlainType::resource(format!("List(Int ⊗ ({inner}))"))
+                        .to_string()
+                        .pipe(|_| {
+                            let payload_ty = parse_actq_payload_ty(inner);
+                            let elem = PlainType::tensor(PlainType::int(), payload_ty);
+                            PlainType::resource(format!("List({elem})"))
+                        })
+                };
+                out.insert(r.clone(), list_ty);
+            }
+        }
+        PlainType::Tensor(a, b) | PlainType::Sum(a, b) => {
+            collect_actq_types(a, out);
+            collect_actq_types(b, out);
+        }
+        PlainType::Shared(inner) => collect_actq_types(inner, out),
+        PlainType::Scalar(_) | PlainType::Empty | PlainType::Fn { .. } => {}
+    }
+}
+
+trait PipeExt: Sized {
+    fn pipe<R>(self, f: impl FnOnce(Self) -> R) -> R {
+        f(self)
+    }
+}
+impl<T> PipeExt for T {}
+
+fn parse_actq_payload_ty(raw: &str) -> PlainType {
+    match raw.trim() {
+        "1" => PlainType::unit(),
+        "Int" => PlainType::int(),
+        "Bool" => PlainType::bool_ty(),
+        s if s.starts_with('!') => PlainType::shared(parse_actq_payload_ty(&s[1..])),
+        other => PlainType::resource(other),
+    }
+}
+
+fn collect_actq_types_in_body(body: &LpvmBody, out: &mut BTreeMap<String, PlainType>) {
+    for g in &body.goals {
+        for r in g.defined_regs() {
+            collect_actq_types(&r.ty, out);
+        }
+    }
+    if let LpvmEnd::SwitchCmp {
+        on_true, on_false, ..
+    } = &body.end
+    {
+        collect_actq_types_in_body(on_true, out);
+        collect_actq_types_in_body(on_false, out);
+    }
+}
+
+fn rewrite_reactor_ops_in_body(body: &mut LpvmBody, fresh_idx: &mut usize) {
+    let mut new_goals = Vec::with_capacity(body.goals.len());
+    for goal in std::mem::take(&mut body.goals) {
+        match goal {
+            LpvmGoal::PrimOp {
+                op,
+                inputs,
+                outputs,
+            } if op == "or_int" && !inputs.is_empty() && outputs.len() == 1 => {
+                if inputs.len() == 1 {
+                    new_goals.push(LpvmGoal::PrimOp {
+                        op: "copy_int".to_string(),
+                        inputs,
+                        outputs,
+                    });
+                } else {
+                    let mut acc = inputs[0].clone();
+                    for (idx, item) in inputs.iter().enumerate().skip(1) {
+                        let out_reg = if idx + 1 == inputs.len() {
+                            outputs[0].clone()
+                        } else {
+                            let r = TypedReg::new(
+                                format!("_or_acc_{}", *fresh_idx),
+                                PlainType::int(),
+                            );
+                            *fresh_idx += 1;
+                            r
+                        };
+                        new_goals.push(LpvmGoal::PrimOp {
+                            op: "add_int".to_string(),
+                            inputs: vec![acc, item.clone()],
+                            outputs: vec![out_reg.clone()],
+                        });
+                        acc = LpvmVal::Reg(out_reg.name);
+                    }
+                }
+            }
+            LpvmGoal::PrimOp {
+                op,
+                inputs,
+                outputs,
+            } if op.starts_with("schedule_") && inputs.len() >= 2 && outputs.len() == 1 => {
+                let prev_q = inputs[0].clone();
+                let delay_val = inputs[1].clone();
+                let out_q = outputs[0].clone();
+                if inputs.len() == 2 {
+                    new_goals.push(LpvmGoal::PrimOp {
+                        op: "pack_cons".to_string(),
+                        inputs: vec![delay_val, prev_q],
+                        outputs: vec![out_q],
+                    });
+                } else {
+                    let elem_ty = list_elem_type(&out_q.ty).expect("ActQ rewritten to List(...)");
+                    let ev_reg = TypedReg::new(format!("_act_ev_{}", *fresh_idx), elem_ty);
+                    *fresh_idx += 1;
+                    new_goals.push(LpvmGoal::PackPair {
+                        left: delay_val,
+                        right: inputs[2].clone(),
+                        pair_out: ev_reg.clone(),
+                    });
+                    new_goals.push(LpvmGoal::PrimOp {
+                        op: "pack_cons".to_string(),
+                        inputs: vec![LpvmVal::Reg(ev_reg.name), prev_q],
+                        outputs: vec![out_q],
+                    });
+                }
+            }
+            other => new_goals.push(other),
+        }
+    }
+    body.goals = new_goals;
+
+    if let LpvmEnd::SwitchCmp {
+        on_true, on_false, ..
+    } = &mut body.end
+    {
+        rewrite_reactor_ops_in_body(on_true, fresh_idx);
+        rewrite_reactor_ops_in_body(on_false, fresh_idx);
+    }
+}
+
+/// Unfolds acyclic `react_*` and `join_*` procedures into `step_tag_<root>` and
+/// reduces statically known sum tags/payloads (`PackInl`/`PackInr` ->
+/// `InspectTag` -> `SwitchCmp` -> `UnpackInl`/`UnpackInr`).
+fn specialize_reactor_step_tag(
+    module: &mut LpvmModule,
+    preserved_names: &BTreeSet<String>,
+) {
+    let Some(step_idx) = module
+        .procs
+        .iter()
+        .position(|p| p.name.starts_with("step_tag_"))
+    else {
+        return;
+    };
+
+    let mut inlineable: BTreeMap<String, LpvmProc> = BTreeMap::new();
+    for (idx, p) in module.procs.iter().enumerate() {
+        if idx != step_idx
+            && (p.name.starts_with("react_") || p.name.starts_with("join_"))
+            && p.contracts.requires.is_empty()
+            && p.contracts.ensures.is_empty()
+            && p.contracts.decreases.is_none()
+        {
+            inlineable.insert(p.name.clone(), p.clone());
+        }
+    }
+
+    if inlineable.is_empty() {
+        return;
+    }
+
+    let mut step_proc = module.procs[step_idx].clone();
+    let mut fresh_counter = max_numeric_suffix_in_proc(&step_proc) + 1;
+
+    // Bounded fixed-point unfolding across the finite acyclic reaction DAG.
+    for _ in 0..(inlineable.len() + 2) {
+        let changed = inline_calls_in_body(&mut step_proc.body, &inlineable, &mut fresh_counter);
+        if !changed {
+            break;
+        }
+    }
+
+    reduce_known_sums_in_proc(&mut step_proc);
+    module.procs[step_idx] = step_proc;
+
+    // Retain `step_tag_<root>` plus any explicitly preserved `react_*`/`join_*` procedures.
+    module.procs.retain(|p| {
+        p.name.starts_with("step_tag_")
+            || preserved_names.contains(&p.name)
+            || !inlineable.contains_key(&p.name)
+    });
+}
+
+fn inline_calls_in_body(
+    body: &mut LpvmBody,
+    inlineable: &BTreeMap<String, LpvmProc>,
+    fresh_counter: &mut usize,
+) -> bool {
+    let mut changed = false;
+
+    // First recurse into existing switch arms.
+    if let LpvmEnd::SwitchCmp {
+        on_true, on_false, ..
+    } = &mut body.end
+    {
+        changed |= inline_calls_in_body(on_true, inlineable, fresh_counter);
+        changed |= inline_calls_in_body(on_false, inlineable, fresh_counter);
+    }
+
+    // Find the first inlineable call in `body.goals`.
+    let Some(call_pos) = body.goals.iter().position(|g| {
+        matches!(g, LpvmGoal::Call { callee, .. } if inlineable.contains_key(callee))
+    }) else {
+        return changed;
+    };
+
+    let prefix_goals: Vec<LpvmGoal> = body.goals.drain(..call_pos).collect();
+    let mut suffix_goals = std::mem::take(&mut body.goals);
+    let call_goal = suffix_goals.remove(0);
+    let orig_end = std::mem::replace(&mut body.end, LpvmEnd::Done);
+
+    let LpvmGoal::Call {
+        callee,
+        inputs: actual_ins,
+        outputs: actual_outs,
+    } = call_goal
+    else {
+        unreachable!()
+    };
+
+    let callee_proc = &inlineable[&callee];
+    let continuation = LpvmBody {
+        goals: suffix_goals,
+        end: orig_end,
+    };
+
+    let mut expanded = instantiate_callee_body(
+        callee_proc,
+        &actual_ins,
+        &actual_outs,
+        &continuation,
+        fresh_counter,
+    );
+    let mut merged = prefix_goals;
+    merged.append(&mut expanded.goals);
+    expanded.goals = merged;
+    *body = expanded;
+
+    // Continue inlining any remaining calls in the newly spliced body.
+    let _ = inline_calls_in_body(body, inlineable, fresh_counter);
+    true
+}
+
+fn instantiate_callee_body(
+    callee: &LpvmProc,
+    actual_ins: &[LpvmVal],
+    actual_outs: &[TypedReg],
+    continuation: &LpvmBody,
+    fresh_counter: &mut usize,
+) -> LpvmBody {
+    let call_id = *fresh_counter;
+    *fresh_counter += 1;
+
+    let mut reg_map: BTreeMap<String, LpvmVal> = BTreeMap::new();
+    for (formal_in, act_val) in callee.inputs.iter().zip(actual_ins.iter()) {
+        reg_map.insert(formal_in.name.clone(), act_val.clone());
+    }
+
+    let mut out_rename: BTreeMap<String, TypedReg> = BTreeMap::new();
+    for (formal_out, act_out) in callee.outputs.iter().zip(actual_outs.iter()) {
+        out_rename.insert(formal_out.name.clone(), act_out.clone());
+    }
+
+    splice_inlined_body(
+        &callee.body,
+        &reg_map,
+        &out_rename,
+        call_id,
+        continuation,
+        fresh_counter,
+    )
+}
+
+fn splice_inlined_body(
+    callee_body: &LpvmBody,
+    reg_map_in: &BTreeMap<String, LpvmVal>,
+    out_rename: &BTreeMap<String, TypedReg>,
+    call_id: usize,
+    continuation: &LpvmBody,
+    fresh_counter: &mut usize,
+) -> LpvmBody {
+    let mut reg_map = reg_map_in.clone();
+    let mut goals = Vec::with_capacity(callee_body.goals.len() + continuation.goals.len());
+
+    for g in &callee_body.goals {
+        let mapped = remap_inlined_goal(g, &mut reg_map, out_rename, call_id);
+        goals.push(mapped);
+    }
+
+    match &callee_body.end {
+        LpvmEnd::Done => {
+            // Ensure every `actual_out` is bound if `formal_out` came directly from an input
+            // (`reg_map` entry that wasn't defined by a local goal).
+            for (formal_out_name, act_out_reg) in out_rename {
+                if let Some(mapped_val) = reg_map.get(formal_out_name) {
+                    let already_named =
+                        matches!(mapped_val, LpvmVal::Reg(r) if r == &act_out_reg.name);
+                    if !already_named {
+                        goals.push(make_move_or_copy_goal(
+                            mapped_val.clone(),
+                            act_out_reg.clone(),
+                        ));
+                    }
+                }
+            }
+            let cont_clone = clone_body_with_fresh_defs(continuation, fresh_counter);
+            goals.extend(cont_clone.goals);
+            LpvmBody {
+                goals,
+                end: cont_clone.end,
+            }
+        }
+        LpvmEnd::SwitchCmp {
+            op,
+            lhs,
+            rhs,
+            on_true,
+            on_false,
+        } => {
+            let mut m_lhs = lhs.clone();
+            let mut m_rhs = rhs.clone();
+            subst_lpvm_val(&mut m_lhs, &reg_map);
+            subst_lpvm_val(&mut m_rhs, &reg_map);
+
+            let true_br = splice_inlined_body(
+                on_true,
+                &reg_map,
+                out_rename,
+                call_id,
+                continuation,
+                fresh_counter,
+            );
+            let false_br = splice_inlined_body(
+                on_false,
+                &reg_map,
+                out_rename,
+                call_id,
+                continuation,
+                fresh_counter,
+            );
+            LpvmBody::switch_cmp(goals, *op, m_lhs, m_rhs, true_br, false_br)
+        }
+    }
+}
+
+fn remap_inlined_goal(
+    goal: &LpvmGoal,
+    reg_map: &mut BTreeMap<String, LpvmVal>,
+    out_rename: &BTreeMap<String, TypedReg>,
+    call_id: usize,
+) -> LpvmGoal {
+    let mut g = goal.clone();
+    subst_goal_inputs(&mut g, reg_map);
+
+    let remap_def = |def: &mut TypedReg, reg_map: &mut BTreeMap<String, LpvmVal>| {
+        let orig = def.name.clone();
+        let new_name = if let Some(act_out) = out_rename.get(&orig) {
+            act_out.name.clone()
+        } else {
+            format!("_inl{call_id}_{orig}")
+        };
+        def.name = new_name.clone();
+        reg_map.insert(orig, LpvmVal::Reg(new_name));
+    };
+
+    match &mut g {
+        LpvmGoal::PrimOp { outputs, .. } | LpvmGoal::Call { outputs, .. } => {
+            for d in outputs {
+                remap_def(d, reg_map);
+            }
+        }
+        LpvmGoal::AssertCmp { .. } => {}
+        LpvmGoal::InspectTag {
+            tag_out, sum_out, ..
+        } => {
+            remap_def(tag_out, reg_map);
+            remap_def(sum_out, reg_map);
+        }
+        LpvmGoal::UnpackInl { out: Some(d), .. }
+        | LpvmGoal::UnpackInr { out: Some(d), .. }
+        | LpvmGoal::PackInl { sum_out: d, .. }
+        | LpvmGoal::PackInr { sum_out: d, .. }
+        | LpvmGoal::PackPair { pair_out: d, .. } => {
+            remap_def(d, reg_map);
+        }
+        LpvmGoal::UnpackInl { out: None, .. } | LpvmGoal::UnpackInr { out: None, .. } => {}
+        LpvmGoal::UnpackPair {
+            left_out,
+            right_out,
+            ..
+        } => {
+            remap_def(left_out, reg_map);
+            remap_def(right_out, reg_map);
+        }
+    }
+
+    g
+}
+
+fn clone_body_with_fresh_defs(body: &LpvmBody, fresh_counter: &mut usize) -> LpvmBody {
+    let clone_id = *fresh_counter;
+    *fresh_counter += 1;
+    let mut rename_map = BTreeMap::new();
+    clone_body_rec(body, &mut rename_map, clone_id)
+}
+
+fn clone_body_rec(
+    body: &LpvmBody,
+    rename_map: &mut BTreeMap<String, LpvmVal>,
+    clone_id: usize,
+) -> LpvmBody {
+    // Only rename locally defined registers that are NOT head outputs (Wait: continuation's
+    // final goals bind `final_outputs`, so Wait: inside a single root-to-leaf path, distinct
+    // branches of `SwitchCmp` CAN define the same register name in `LPVM_L`! In `LPVM_L`,
+    // single-assignment is per root-to-leaf path, NOT global across sibling branches!).
+    let _ = (rename_map, clone_id);
+    body.clone()
+}
+
+#[derive(Clone, Debug)]
+enum KnownSum {
+    Inl(Option<LpvmVal>),
+    Inr(Option<LpvmVal>),
+}
+
+/// Reduces known `PackInl`/`PackInr` -> `InspectTag` -> `SwitchCmp` ->
+/// `UnpackInl`/`UnpackInr` chains along each path of `proc_ir`, deleting dead
+/// `PackInl`/`PackInr` definitions whose sum register is no longer referenced.
+///
+/// To guarantee path-uniform linear single-consumption (`T05`), a packed sum
+/// register `s` is eligible for constructor reduction iff `s` (and any
+/// capability-threaded `InspectTag` alias of `s`) is never returned as a head
+/// output and never passed as an opaque `1 ⊕ A` value to a `Call`, `PrimOp`,
+/// or `PackPair`.
+fn reduce_known_sums_in_proc(proc_ir: &mut LpvmProc) {
+    let head_out_names: BTreeSet<String> =
+        proc_ir.outputs.iter().map(|r| r.name.clone()).collect();
+    let reducible = collect_reducible_sum_regs(&proc_ir.body, &head_out_names);
+    if reducible.is_empty() {
+        return;
+    }
+    let known_sums = BTreeMap::new();
+    let known_ints = BTreeMap::new();
+    let aliases = BTreeMap::new();
+
+    proc_ir.body = reduce_sums_in_body(
+        &proc_ir.body,
+        &reducible,
+        &known_sums,
+        &known_ints,
+        &aliases,
+        &head_out_names,
+    );
+}
+
+fn collect_reducible_sum_regs(
+    body: &LpvmBody,
+    head_out_names: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut candidates = BTreeSet::new();
+    let mut inspect_edges: Vec<(String, String)> = Vec::new();
+    let mut escaped = head_out_names.clone();
+
+    collect_sum_usage_in_body(body, &mut candidates, &mut inspect_edges, &mut escaped);
+
+    // Propagate escape backward across `InspectTag(sum_in ; tag, sum_out)` edges.
+    loop {
+        let mut changed = false;
+        for (sum_in, sum_out) in &inspect_edges {
+            if escaped.contains(sum_out) && escaped.insert(sum_in.clone()) {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    candidates
+        .into_iter()
+        .filter(|s| !escaped.contains(s))
+        .collect()
+}
+
+fn collect_sum_usage_in_body(
+    body: &LpvmBody,
+    candidates: &mut BTreeSet<String>,
+    inspect_edges: &mut Vec<(String, String)>,
+    escaped: &mut BTreeSet<String>,
+) {
+    for goal in &body.goals {
+        match goal {
+            LpvmGoal::PackInl { in_val, sum_out } | LpvmGoal::PackInr { in_val, sum_out } => {
+                candidates.insert(sum_out.name.clone());
+                if let Some(LpvmVal::Reg(r)) = in_val {
+                    escaped.insert(r.clone());
+                }
+            }
+            LpvmGoal::InspectTag {
+                sum_in, sum_out, ..
+            } => {
+                inspect_edges.push((sum_in.clone(), sum_out.name.clone()));
+            }
+            LpvmGoal::UnpackInl { .. } | LpvmGoal::UnpackInr { .. } => {}
+            other => {
+                for r in other.input_regs() {
+                    escaped.insert(r.to_string());
+                }
+            }
+        }
+    }
+    if let LpvmEnd::SwitchCmp {
+        lhs,
+        rhs,
+        on_true,
+        on_false,
+        ..
+    } = &body.end
+    {
+        for v in [lhs, rhs] {
+            if let Some(r) = v.as_reg() {
+                escaped.insert(r.to_string());
+            }
+        }
+        collect_sum_usage_in_body(on_true, candidates, inspect_edges, escaped);
+        collect_sum_usage_in_body(on_false, candidates, inspect_edges, escaped);
+    }
+}
+
+fn reduce_sums_in_body(
+    body: &LpvmBody,
+    reducible: &BTreeSet<String>,
+    known_sums_in: &BTreeMap<String, KnownSum>,
+    known_ints_in: &BTreeMap<String, i64>,
+    aliases_in: &BTreeMap<String, String>,
+    head_out_names: &BTreeSet<String>,
+) -> LpvmBody {
+    let mut known_sums = known_sums_in.clone();
+    let mut known_ints = known_ints_in.clone();
+    let mut aliases = aliases_in.clone();
+    let mut goals = Vec::with_capacity(body.goals.len());
+
+    let resolve_alias = |name: &str, map: &BTreeMap<String, String>| -> String {
+        let mut cur = name.to_string();
+        while let Some(nxt) = map.get(&cur) {
+            if nxt == &cur {
+                break;
+            }
+            cur = nxt.clone();
+        }
+        cur
+    };
+
+    let resolve_val = |val: &LpvmVal, map: &BTreeMap<String, String>| -> LpvmVal {
+        match val {
+            LpvmVal::Reg(r) => LpvmVal::Reg(resolve_alias(r, map)),
+            other => other.clone(),
+        }
+    };
+
+    for goal in &body.goals {
+        match goal {
+            LpvmGoal::PackInl { in_val, sum_out } => {
+                let mapped_in = in_val.as_ref().map(|v| resolve_val(v, &aliases));
+                if reducible.contains(&sum_out.name) {
+                    known_sums.insert(sum_out.name.clone(), KnownSum::Inl(mapped_in.clone()));
+                }
+                goals.push(LpvmGoal::PackInl {
+                    in_val: mapped_in,
+                    sum_out: sum_out.clone(),
+                });
+            }
+            LpvmGoal::PackInr { in_val, sum_out } => {
+                let mapped_in = in_val.as_ref().map(|v| resolve_val(v, &aliases));
+                if reducible.contains(&sum_out.name) {
+                    known_sums.insert(sum_out.name.clone(), KnownSum::Inr(mapped_in.clone()));
+                }
+                goals.push(LpvmGoal::PackInr {
+                    in_val: mapped_in,
+                    sum_out: sum_out.clone(),
+                });
+            }
+            LpvmGoal::InspectTag {
+                sum_in,
+                tag_out,
+                sum_out,
+            } => {
+                let resolved_in = resolve_alias(sum_in, &aliases);
+                if let Some(ks) = known_sums.get(&resolved_in).cloned() {
+                    let tag_val = match &ks {
+                        KnownSum::Inl(_) => 0,
+                        KnownSum::Inr(_) => 1,
+                    };
+                    known_ints.insert(tag_out.name.clone(), tag_val);
+                    aliases.insert(sum_out.name.clone(), resolved_in);
+                    known_sums.insert(sum_out.name.clone(), ks);
+                    goals.push(LpvmGoal::PrimOp {
+                        op: "const_int".to_string(),
+                        inputs: vec![LpvmVal::IntLit(tag_val)],
+                        outputs: vec![tag_out.clone()],
+                    });
+                } else {
+                    goals.push(LpvmGoal::InspectTag {
+                        sum_in: resolved_in,
+                        tag_out: tag_out.clone(),
+                        sum_out: sum_out.clone(),
+                    });
+                }
+            }
+            LpvmGoal::UnpackInl { sum_in, out } => {
+                let resolved_in = resolve_alias(sum_in, &aliases);
+                if let Some(KnownSum::Inl(payload)) = known_sums.get(&resolved_in).cloned() {
+                    if let (Some(val), Some(out_reg)) = (payload, out) {
+                        goals.push(make_move_or_copy_goal(val, out_reg.clone()));
+                    }
+                } else {
+                    goals.push(LpvmGoal::UnpackInl {
+                        sum_in: resolved_in,
+                        out: out.clone(),
+                    });
+                }
+            }
+            LpvmGoal::UnpackInr { sum_in, out } => {
+                let resolved_in = resolve_alias(sum_in, &aliases);
+                if let Some(KnownSum::Inr(payload)) = known_sums.get(&resolved_in).cloned() {
+                    if let (Some(val), Some(out_reg)) = (payload, out) {
+                        match val {
+                            LpvmVal::IntLit(n) => goals.push(LpvmGoal::PrimOp {
+                                op: "const_int".to_string(),
+                                inputs: vec![LpvmVal::IntLit(n)],
+                                outputs: vec![out_reg.clone()],
+                            }),
+                            LpvmVal::BoolLit(b) => goals.push(LpvmGoal::PrimOp {
+                                op: "const_bool".to_string(),
+                                inputs: vec![LpvmVal::BoolLit(b)],
+                                outputs: vec![out_reg.clone()],
+                            }),
+                            reg_val => {
+                                goals.push(make_move_or_copy_goal(reg_val, out_reg.clone()));
+                            }
+                        }
+                    }
+                } else {
+                    goals.push(LpvmGoal::UnpackInr {
+                        sum_in: resolved_in,
+                        out: out.clone(),
+                    });
+                }
+            }
+            other => {
+                let mut g = other.clone();
+                let val_aliases: BTreeMap<String, LpvmVal> = aliases
+                    .iter()
+                    .map(|(k, v)| (k.clone(), LpvmVal::Reg(resolve_alias(v, &aliases))))
+                    .collect();
+                subst_goal_inputs(&mut g, &val_aliases);
+                if let LpvmGoal::PrimOp {
+                    op,
+                    inputs,
+                    outputs,
+                } = &g
+                {
+                    if (op == "const_int" || op == "copy_int")
+                        && inputs.len() == 1
+                        && outputs.len() == 1
+                    {
+                        if let Some(c) = eval_known_int(&inputs[0], &known_ints) {
+                            known_ints.insert(outputs[0].name.clone(), c);
+                        }
+                    }
+                }
+                goals.push(g);
+            }
+        }
+    }
+
+    let reduced_tail = match &body.end {
+        LpvmEnd::Done => LpvmBody {
+            goals,
+            end: LpvmEnd::Done,
+        },
+        LpvmEnd::SwitchCmp {
+            op,
+            lhs,
+            rhs,
+            on_true,
+            on_false,
+        } => {
+            let m_lhs = resolve_val(lhs, &aliases);
+            let m_rhs = resolve_val(rhs, &aliases);
+            if let (Some(lc), Some(rc)) = (
+                eval_known_int(&m_lhs, &known_ints),
+                eval_known_int(&m_rhs, &known_ints),
+            ) {
+                let chosen = if op.eval_i64(lc, rc) {
+                    on_true
+                } else {
+                    on_false
+                };
+                let mut sub = reduce_sums_in_body(
+                    chosen,
+                    reducible,
+                    &known_sums,
+                    &known_ints,
+                    &aliases,
+                    head_out_names,
+                );
+                goals.append(&mut sub.goals);
+                LpvmBody {
+                    goals,
+                    end: sub.end,
+                }
+            } else {
+                let t_br = reduce_sums_in_body(
+                    on_true,
+                    reducible,
+                    &known_sums,
+                    &known_ints,
+                    &aliases,
+                    head_out_names,
+                );
+                let f_br = reduce_sums_in_body(
+                    on_false,
+                    reducible,
+                    &known_sums,
+                    &known_ints,
+                    &aliases,
+                    head_out_names,
+                );
+                LpvmBody::switch_cmp(goals, *op, m_lhs, m_rhs, t_br, f_br)
+            }
+        }
+    };
+
+    prune_dead_packs_and_consts(reduced_tail, head_out_names)
+}
+
+fn eval_known_int(val: &LpvmVal, known_ints: &BTreeMap<String, i64>) -> Option<i64> {
+    match val {
+        LpvmVal::IntLit(n) => Some(*n),
+        LpvmVal::BoolLit(b) => Some(i64::from(*b)),
+        LpvmVal::Reg(r) => known_ints.get(r).copied(),
+    }
+}
+
+fn prune_dead_packs_and_consts(
+    mut body: LpvmBody,
+    head_out_names: &BTreeSet<String>,
+) -> LpvmBody {
+    if let LpvmEnd::SwitchCmp {
+        on_true, on_false, ..
+    } = &mut body.end
+    {
+        **on_true = prune_dead_packs_and_consts((**on_true).clone(), head_out_names);
+        **on_false = prune_dead_packs_and_consts((**on_false).clone(), head_out_names);
+    }
+
+    let mut live_after = BTreeSet::new();
+    match &body.end {
+        LpvmEnd::Done => {
+            live_after.extend(head_out_names.iter().cloned());
+        }
+        LpvmEnd::SwitchCmp {
+            lhs,
+            rhs,
+            on_true,
+            on_false,
+            ..
+        } => {
+            if let Some(r) = lhs.as_reg() {
+                live_after.insert(r.to_string());
+            }
+            if let Some(r) = rhs.as_reg() {
+                live_after.insert(r.to_string());
+            }
+            let mut sub_uses = BTreeMap::new();
+            count_uses_in_body(on_true, &mut sub_uses);
+            count_uses_in_body(on_false, &mut sub_uses);
+            live_after.extend(sub_uses.into_keys());
+            live_after.extend(head_out_names.iter().cloned());
+        }
+    }
+
+    let mut kept_rev = Vec::with_capacity(body.goals.len());
+    for goal in body.goals.into_iter().rev() {
+        let drop_goal = match &goal {
+            LpvmGoal::PackInl { sum_out, .. } | LpvmGoal::PackInr { sum_out, .. } => {
+                !live_after.contains(&sum_out.name)
+            }
+            LpvmGoal::PrimOp { op, outputs, .. }
+                if op == "const_int" && outputs.len() == 1 =>
+            {
+                !live_after.contains(&outputs[0].name)
+            }
+            _ => false,
+        };
+        if !drop_goal {
+            for def in goal.defined_regs() {
+                live_after.remove(&def.name);
+            }
+            for inp in goal.input_regs() {
+                live_after.insert(inp.to_string());
+            }
+            kept_rev.push(goal);
+        }
+    }
+    kept_rev.reverse();
+    body.goals = kept_rev;
+    body
+}
+
+/// Replaces any `move_val` goals with typed `_id_<T>` helper calls and lowers
+/// value-position scalar boolean/comparison primitives (`lt_int`, `eq_int`,
+/// `and_bool`, `or_bool`, ...) into pure `SwitchCmp` + `const_bool` helpers.
+pub fn canonicalize_scalar_binops_and_moves(module: &mut LpvmModule) {
+    let existing_names: BTreeSet<String> = module.procs.iter().map(|p| p.name.clone()).collect();
+    let mut id_helpers: BTreeMap<String, (String, PlainType)> = BTreeMap::new();
+    let mut cmp_helpers: BTreeMap<String, LpvmProc> = BTreeMap::new();
+
+    for proc_ir in &mut module.procs {
+        rewrite_moves_and_cmps_in_body(
+            &mut proc_ir.body,
+            &existing_names,
+            &mut id_helpers,
+            &mut cmp_helpers,
+        );
+    }
+
+    for (_, (h_name, ty)) in id_helpers {
+        if !module.procs.iter().any(|p| p.name == h_name) {
+            let reg = TypedReg::new("v_0", ty);
+            module.procs.push(LpvmProc::new(
+                h_name,
+                vec![reg.clone()],
+                vec![reg],
+                LpvmBody::done(vec![]),
+            ));
+        }
+    }
+    for (_, h_proc) in cmp_helpers {
+        if !module.procs.iter().any(|p| p.name == h_proc.name) {
+            module.procs.push(h_proc);
+        }
+    }
+}
+
+fn rewrite_moves_and_cmps_in_body(
+    body: &mut LpvmBody,
+    existing_names: &BTreeSet<String>,
+    id_helpers: &mut BTreeMap<String, (String, PlainType)>,
+    cmp_helpers: &mut BTreeMap<String, LpvmProc>,
+) {
+    for goal in &mut body.goals {
+        if let LpvmGoal::PrimOp {
+            op,
+            inputs,
+            outputs,
+        } = goal
+        {
+            if op == "move_val" && inputs.len() == 1 && outputs.len() == 1 {
+                let ty = outputs[0].ty.clone();
+                if ty == PlainType::int() {
+                    *op = "copy_int".to_string();
+                } else if ty == PlainType::bool_ty() {
+                    *op = "copy_bool".to_string();
+                } else {
+                    let key = ty.to_string();
+                    let helper_name = id_helpers
+                        .entry(key.clone())
+                        .or_insert_with(|| (format!("_id_{}", sanitize_ident(&key)), ty))
+                        .0
+                        .clone();
+                    *goal = LpvmGoal::Call {
+                        callee: helper_name,
+                        inputs: inputs.clone(),
+                        outputs: outputs.clone(),
+                    };
+                }
+            } else if inputs.len() == 2 && outputs.len() == 1 {
+                if let Some(h_proc) = synthesize_scalar_bool_op(op, existing_names) {
+                    let callee = h_proc.name.clone();
+                    cmp_helpers.entry(callee.clone()).or_insert(h_proc);
+                    *goal = LpvmGoal::Call {
+                        callee,
+                        inputs: inputs.clone(),
+                        outputs: outputs.clone(),
+                    };
+                }
+            }
+        }
+    }
+
+    if let LpvmEnd::SwitchCmp {
+        on_true, on_false, ..
+    } = &mut body.end
+    {
+        rewrite_moves_and_cmps_in_body(on_true, existing_names, id_helpers, cmp_helpers);
+        rewrite_moves_and_cmps_in_body(on_false, existing_names, id_helpers, cmp_helpers);
+    }
+}
+
+fn synthesize_scalar_bool_op(
+    op: &str,
+    existing_names: &BTreeSet<String>,
+) -> Option<LpvmProc> {
+    let bool_true_leaf = |out_name: &str| {
+        LpvmBody::done(vec![LpvmGoal::PrimOp {
+            op: "const_bool".to_string(),
+            inputs: vec![LpvmVal::BoolLit(true)],
+            outputs: vec![TypedReg::new(out_name, PlainType::bool_ty())],
+        }])
+    };
+    let bool_false_leaf = |out_name: &str| {
+        LpvmBody::done(vec![LpvmGoal::PrimOp {
+            op: "const_bool".to_string(),
+            inputs: vec![LpvmVal::BoolLit(false)],
+            outputs: vec![TypedReg::new(out_name, PlainType::bool_ty())],
+        }])
+    };
+
+    let base_name = format!("_prim_{op}");
+    let proc_name = if existing_names.contains(&base_name) {
+        format!("__laminar_{op}")
+    } else {
+        base_name
+    };
+
+    match op {
+        "eq_int" | "ne_int" | "lt_int" | "le_int" | "gt_int" | "ge_int" => {
+            let cmp = match op {
+                "eq_int" => CmpOp::Eq,
+                "ne_int" => CmpOp::Ne,
+                "lt_int" => CmpOp::Lt,
+                "le_int" => CmpOp::Le,
+                "gt_int" => CmpOp::Gt,
+                "ge_int" => CmpOp::Ge,
+                _ => unreachable!(),
+            };
+            Some(LpvmProc::new(
+                proc_name,
+                vec![
+                    TypedReg::new("a_0", PlainType::int()),
+                    TypedReg::new("b_0", PlainType::int()),
+                ],
+                vec![TypedReg::new("out_0", PlainType::bool_ty())],
+                LpvmBody::switch_cmp(
+                    vec![],
+                    cmp,
+                    LpvmVal::reg("a_0"),
+                    LpvmVal::reg("b_0"),
+                    bool_true_leaf("out_0"),
+                    bool_false_leaf("out_0"),
+                ),
+            ))
+        }
+        "eq_bool" | "ne_bool" => {
+            let cmp = if op == "eq_bool" {
+                CmpOp::Eq
+            } else {
+                CmpOp::Ne
+            };
+            Some(LpvmProc::new(
+                proc_name,
+                vec![
+                    TypedReg::new("a_0", PlainType::bool_ty()),
+                    TypedReg::new("b_0", PlainType::bool_ty()),
+                ],
+                vec![TypedReg::new("out_0", PlainType::bool_ty())],
+                LpvmBody::switch_cmp(
+                    vec![],
+                    cmp,
+                    LpvmVal::reg("a_0"),
+                    LpvmVal::reg("b_0"),
+                    bool_true_leaf("out_0"),
+                    bool_false_leaf("out_0"),
+                ),
+            ))
+        }
+        "and_bool" => Some(LpvmProc::new(
+            proc_name,
+            vec![
+                TypedReg::new("a_0", PlainType::bool_ty()),
+                TypedReg::new("b_0", PlainType::bool_ty()),
+            ],
+            vec![TypedReg::new("out_0", PlainType::bool_ty())],
+            LpvmBody::switch_cmp(
+                vec![],
+                CmpOp::Eq,
+                LpvmVal::reg("a_0"),
+                LpvmVal::BoolLit(true),
+                LpvmBody::done(vec![LpvmGoal::PrimOp {
+                    op: "copy_bool".to_string(),
+                    inputs: vec![LpvmVal::reg("b_0")],
+                    outputs: vec![TypedReg::new("out_0", PlainType::bool_ty())],
+                }]),
+                bool_false_leaf("out_0"),
+            ),
+        )),
+        "or_bool" => Some(LpvmProc::new(
+            proc_name,
+            vec![
+                TypedReg::new("a_0", PlainType::bool_ty()),
+                TypedReg::new("b_0", PlainType::bool_ty()),
+            ],
+            vec![TypedReg::new("out_0", PlainType::bool_ty())],
+            LpvmBody::switch_cmp(
+                vec![],
+                CmpOp::Eq,
+                LpvmVal::reg("a_0"),
+                LpvmVal::BoolLit(true),
+                bool_true_leaf("out_0"),
+                LpvmBody::done(vec![LpvmGoal::PrimOp {
+                    op: "copy_bool".to_string(),
+                    inputs: vec![LpvmVal::reg("b_0")],
+                    outputs: vec![TypedReg::new("out_0", PlainType::bool_ty())],
+                }]),
+            ),
+        )),
+        _ => None,
+    }
+}
+
+/// Builds the extended [`PrimRegistry`] used by `laminar-verify` (`Oct_≠` + DCE),
+/// augmenting `PrimRegistry::with_builtins()` with zipper destructors, linear
+/// buffer finalizers (`freeze_buf`, `checksum_and_free`), list constructors,
+/// and user-declared external procedures.
+pub fn build_pipeline_prim_registry(
+    externs: &[(String, Vec<PlainType>, Vec<PlainType>)],
+) -> PrimRegistry {
+    let mut reg = PrimRegistry::with_builtins();
+
+    let var = |s: &str| LinTerm::Base(PosTerm::Var(s.into()));
+    let cst = |c: i64| LinTerm::Base(PosTerm::Const(c));
+    let meas = |m: &str, r: &str| {
+        LinTerm::Base(PosTerm::Measure {
+            measure: m.into(),
+            reg: r.into(),
+        })
+    };
+    let meas_off = |m: &str, r: &str, off: i64| LinTerm::MeasureOffset {
+        measure: m.into(),
+        reg: r.into(),
+        offset: off,
+    };
+    let atom = |op: CmpOp, lhs: LinTerm, rhs: LinTerm| RelAtom { op, lhs, rhs };
+
+    // Linear finalizers producing unrestricted outputs (`!Bytes` / `Int`) must be
+    // `EffectRoot` so DCE never drops them when their unrestricted output is unused.
+    reg.register(PrimSpec {
+        name: "freeze_buf".into(),
+        inputs: vec!["b_0".into()],
+        outputs: vec!["bytes_0".into()],
+        requires: vec![],
+        ensures: vec![],
+        effect_class: PrimEffectClass::EffectRoot,
+    });
+    reg.register(PrimSpec {
+        name: "checksum_and_free".into(),
+        inputs: vec!["b_0".into()],
+        outputs: vec!["sum_0".into()],
+        requires: vec![],
+        ensures: vec![],
+        effect_class: PrimEffectClass::EffectRoot,
+    });
+    reg.register(PrimSpec {
+        name: "mul_int".into(),
+        inputs: vec!["x_0".into(), "y_0".into()],
+        outputs: vec!["z_0".into()],
+        requires: vec![],
+        ensures: vec![],
+        effect_class: PrimEffectClass::Pure,
+    });
+
+    // List constructors & zipper observer/destructors (`T05`).
+    reg.register(PrimSpec {
+        name: "pack_nil".into(),
+        inputs: vec![],
+        outputs: vec!["xs_0".into()],
+        requires: vec![],
+        ensures: vec![atom(CmpOp::Eq, meas("len", "xs_0"), cst(0))],
+        effect_class: PrimEffectClass::Pure,
+    });
+    reg.register(PrimSpec {
+        name: "pack_cons".into(),
+        inputs: vec!["h_0".into(), "t_0".into()],
+        outputs: vec!["xs_0".into()],
+        requires: vec![],
+        ensures: vec![
+            atom(CmpOp::Eq, meas("len", "xs_0"), meas_off("len", "t_0", 1)),
+            atom(CmpOp::Le, cst(0), meas("len", "t_0")),
+        ],
+        effect_class: PrimEffectClass::Pure,
+    });
+    reg.register(PrimSpec {
+        name: "inspect_ztag".into(),
+        inputs: vec!["z_0".into()],
+        outputs: vec!["tag_0".into(), "z_1".into()],
+        requires: vec![],
+        ensures: vec![
+            atom(CmpOp::Le, cst(0), var("tag_0")),
+            atom(CmpOp::Le, var("tag_0"), cst(1)),
+            atom(CmpOp::Eq, meas("depth", "z_1"), meas("depth", "z_0")),
+            atom(CmpOp::Le, cst(0), meas("depth", "z_0")),
+        ],
+        effect_class: PrimEffectClass::PureObserver {
+            carrier_in: 0,
+            carrier_out: 1,
+        },
+    });
+    reg.register(PrimSpec {
+        name: "unpack_zhere".into(),
+        inputs: vec!["z_0".into()],
+        outputs: vec!["t_0".into()],
+        requires: vec![],
+        ensures: vec![atom(CmpOp::Le, cst(0), meas("len", "t_0"))],
+        effect_class: PrimEffectClass::Pure,
+    });
+    reg.register(PrimSpec {
+        name: "unpack_znext".into(),
+        inputs: vec!["z_0".into()],
+        outputs: vec!["h_0".into(), "z_1".into()],
+        requires: vec![],
+        ensures: vec![
+            atom(
+                CmpOp::Eq,
+                meas("depth", "z_0"),
+                meas_off("depth", "z_1", 1),
+            ),
+            atom(CmpOp::Le, cst(0), meas("depth", "z_1")),
+        ],
+        effect_class: PrimEffectClass::Pure,
+    });
+
+    // Register user-declared externs without overwriting rich built-in specs.
+    for (name, ins, outs) in externs {
+        if reg.get(name).is_some() || name == "alloc_buf" {
+            continue;
+        }
+        let consumes_linear = ins.iter().any(PlainType::is_linear);
+        let effect_class = if outs.is_empty() || consumes_linear {
+            PrimEffectClass::EffectRoot
+        } else {
+            PrimEffectClass::Pure
+        };
+        reg.register(PrimSpec {
+            name: name.clone(),
+            inputs: (0..ins.len()).map(|i| format!("in_{i}")).collect(),
+            outputs: (0..outs.len()).map(|j| format!("out_{j}")).collect(),
+            requires: vec![],
+            ensures: vec![],
+            effect_class,
+        });
+    }
+
+    reg
+}
+
+/// Resolves canonical parameter/output aliases inside `contracts` onto the
+/// concrete head `inputs` and `outputs` register names of `proc_ir`.
+///
+/// This allows callers to write contracts using either exact lowered `LpvmProc`
+/// head register names (`b_0`, `sent_out`) OR surface/SSA aliases (`b`, `b_out`,
+/// `sent_1`, `rcvd_1`, `out`).
+pub fn resolve_contracts_for_proc(
+    contracts: &ProcContracts,
+    proc_ir: &LpvmProc,
+    flow_decl: Option<&FlowProcDecl>,
+) -> ProcContracts {
+    let mut exact_io: BTreeSet<&str> = BTreeSet::new();
+    for r in proc_ir.inputs.iter().chain(proc_ir.outputs.iter()) {
+        exact_io.insert(r.name.as_str());
+    }
+
+    let mut alias_map: BTreeMap<String, String> = BTreeMap::new();
+
+    // Map `<stem>_0`, `<stem>_1`, `<stem>_out`, `<stem>` from `proc_ir` inputs/outputs.
+    for inp in &proc_ir.inputs {
+        if let Some(stem) = inp.name.strip_suffix("_0") {
+            alias_map.entry(stem.to_string()).or_insert_with(|| inp.name.clone());
+            // Check if a matching output starts with `<stem>_`:
+            if let Some(matching_out) = proc_ir.outputs.iter().find(|o| {
+                o.name == format!("{stem}_out")
+                    || o.name == format!("{stem}_out_0")
+                    || o.name.starts_with(&format!("{stem}_"))
+            }) {
+                for cand in [
+                    format!("{stem}_1"),
+                    format!("{stem}_out"),
+                    format!("{stem}_out_0"),
+                ] {
+                    alias_map
+                        .entry(cand)
+                        .or_insert_with(|| matching_out.name.clone());
+                }
+            }
+        }
+    }
+
+    for out in &proc_ir.outputs {
+        if let Some(stem) = out.name.strip_suffix("_out") {
+            alias_map
+                .entry(format!("{stem}_1"))
+                .or_insert_with(|| out.name.clone());
+            alias_map
+                .entry(format!("{stem}_out_0"))
+                .or_insert_with(|| out.name.clone());
+        } else if let Some(stem) = out.name.strip_suffix("_0") {
+            alias_map
+                .entry(stem.to_string())
+                .or_insert_with(|| out.name.clone());
+        }
+    }
+
+    if let Some(decl) = flow_decl {
+        let mut in_cursor = 0usize;
+        let mut out_cursor = match &decl.ret {
+            RetType::Plain(ret_ty) if !ret_ty.is_unit_erased() => {
+                if let Some(ret_reg) = proc_ir.outputs.first() {
+                    for k in ["out", "out_0", "ret", "result"] {
+                        alias_map
+                            .entry(k.to_string())
+                            .or_insert_with(|| ret_reg.name.clone());
+                    }
+                }
+                1usize
+            }
+            RetType::Flow(ft) => {
+                let focus_slots = usize::from(!ft.before.is_unit_erased());
+                if focus_slots == 1 {
+                    if let Some(f_reg) = proc_ir.outputs.first() {
+                        alias_map
+                            .entry("focus".to_string())
+                            .or_insert_with(|| f_reg.name.clone());
+                    }
+                }
+                if let Some(z_reg) = proc_ir.outputs.get(focus_slots) {
+                    for k in ["z_out", "z_out_0"] {
+                        alias_map
+                            .entry(k.to_string())
+                            .or_insert_with(|| z_reg.name.clone());
+                    }
+                }
+                proc_ir.outputs.len()
+            }
+            RetType::Plain(_) => 0usize,
+        };
+
+        for param in &decl.params {
+            let ft = param.ty.as_flow();
+            if !ft.before.is_unit_erased() {
+                if let Some(in_reg) = proc_ir.inputs.get(in_cursor) {
+                    alias_map
+                        .entry(param.name.clone())
+                        .or_insert_with(|| in_reg.name.clone());
+                    alias_map
+                        .entry(format!("{}_0", param.name))
+                        .or_insert_with(|| in_reg.name.clone());
+                }
+                in_cursor += 1;
+            }
+            if !ft.after.is_unit_erased() && matches!(decl.ret, RetType::Plain(_)) {
+                if let Some(out_reg) = proc_ir.outputs.get(out_cursor) {
+                    for cand in [
+                        format!("{}_out", param.name),
+                        format!("{}_out_0", param.name),
+                        format!("{}_1", param.name),
+                    ] {
+                        alias_map
+                            .entry(cand)
+                            .or_insert_with(|| out_reg.name.clone());
+                    }
+                }
+                out_cursor += 1;
+            }
+        }
+    }
+
+    let map_name = |name: &str| -> String {
+        if exact_io.contains(name) {
+            name.to_string()
+        } else {
+            alias_map
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| name.to_string())
+        }
+    };
+
+    let map_pos = |pt: &PosTerm| -> PosTerm {
+        match pt {
+            PosTerm::Const(c) => PosTerm::Const(*c),
+            PosTerm::Var(v) => PosTerm::Var(map_name(v)),
+            PosTerm::Measure { measure, reg } => PosTerm::Measure {
+                measure: measure.clone(),
+                reg: map_name(reg),
+            },
+        }
+    };
+
+    let map_lin = |lt: &LinTerm| -> LinTerm {
+        match lt {
+            LinTerm::Base(p) => LinTerm::Base(map_pos(p)),
+            LinTerm::VarOffset { reg, offset } => LinTerm::VarOffset {
+                reg: map_name(reg),
+                offset: *offset,
+            },
+            LinTerm::MeasureOffset {
+                measure,
+                reg,
+                offset,
+            } => LinTerm::MeasureOffset {
+                measure: measure.clone(),
+                reg: map_name(reg),
+                offset: *offset,
+            },
+        }
+    };
+
+    let map_atom = |a: &RelAtom| -> RelAtom {
+        RelAtom {
+            op: a.op,
+            lhs: map_lin(&a.lhs),
+            rhs: map_lin(&a.rhs),
+        }
+    };
+
+    ProcContracts {
+        requires: contracts.requires.iter().map(map_atom).collect(),
+        ensures: contracts.ensures.iter().map(map_atom).collect(),
+        decreases: contracts.decreases.as_ref().map(|d| match d {
+            VarExpr::Term(lt) => VarExpr::Term(map_lin(lt)),
+            VarExpr::Diff(a, b) => VarExpr::Diff(map_pos(a), map_pos(b)),
+        }),
+    }
+}
+
+fn resolve_reg_name(name: &str, subst: &BTreeMap<String, LpvmVal>) -> String {
+    let mut cur = name.to_string();
+    while let Some(LpvmVal::Reg(nxt)) = subst.get(&cur) {
+        if nxt == &cur {
+            break;
+        }
+        cur = nxt.clone();
+    }
+    cur
+}
+
+fn subst_lpvm_val(val: &mut LpvmVal, subst: &BTreeMap<String, LpvmVal>) {
+    if let LpvmVal::Reg(r) = val {
+        let mut cur = LpvmVal::Reg(r.clone());
+        while let LpvmVal::Reg(ref name) = cur {
+            if let Some(next) = subst.get(name) {
+                if next == &cur {
+                    break;
+                }
+                cur = next.clone();
+            } else {
+                break;
+            }
+        }
+        *val = cur;
+    }
+}
+
+fn subst_goal_inputs(goal: &mut LpvmGoal, subst: &BTreeMap<String, LpvmVal>) {
+    match goal {
+        LpvmGoal::PrimOp { inputs, .. } | LpvmGoal::Call { inputs, .. } => {
+            for v in inputs {
+                subst_lpvm_val(v, subst);
+            }
+        }
+        LpvmGoal::AssertCmp { lhs, rhs, .. } => {
+            subst_lpvm_val(lhs, subst);
+            subst_lpvm_val(rhs, subst);
+        }
+        LpvmGoal::InspectTag { sum_in, .. }
+        | LpvmGoal::UnpackInl { sum_in, .. }
+        | LpvmGoal::UnpackInr { sum_in, .. } => {
+            *sum_in = resolve_reg_name(sum_in, subst);
+        }
+        LpvmGoal::PackInl {
+            in_val: Some(v), ..
+        }
+        | LpvmGoal::PackInr {
+            in_val: Some(v), ..
+        } => {
+            subst_lpvm_val(v, subst);
+        }
+        LpvmGoal::PackInl { in_val: None, .. } | LpvmGoal::PackInr { in_val: None, .. } => {}
+        LpvmGoal::PackPair { left, right, .. } => {
+            subst_lpvm_val(left, subst);
+            subst_lpvm_val(right, subst);
+        }
+        LpvmGoal::UnpackPair { pair_in, .. } => {
+            *pair_in = resolve_reg_name(pair_in, subst);
+        }
+    }
+}
+
+fn max_numeric_suffix_in_proc(proc_ir: &LpvmProc) -> usize {
+    let mut max_id = 0usize;
+    for r in proc_ir.inputs.iter().chain(proc_ir.outputs.iter()) {
+        max_id = max_id.max(trailing_num(&r.name));
+    }
+    max_numeric_suffix_in_body(&proc_ir.body, &mut max_id);
+    max_id
+}
+
+fn max_numeric_suffix_in_body(body: &LpvmBody, max_id: &mut usize) {
+    for g in &body.goals {
+        for r in g.defined_regs() {
+            *max_id = (*max_id).max(trailing_num(&r.name));
+        }
+    }
+    if let LpvmEnd::SwitchCmp {
+        on_true, on_false, ..
+    } = &body.end
+    {
+        max_numeric_suffix_in_body(on_true, max_id);
+        max_numeric_suffix_in_body(on_false, max_id);
+    }
+}
+
+fn trailing_num(name: &str) -> usize {
+    name.rsplit('_')
+        .next()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0)
+}
+
+fn sanitize_ident(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        "v".to_string()
+    } else if trimmed.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        format!("t_{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
+}

@@ -21,6 +21,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "laminar-pipeline"
+version = "0.1.0"
+dependencies = [
+ "laminar-core",
+ "laminar-flow",
+ "laminar-lpvm",
+ "laminar-reactor",
+ "laminar-verify",
+]
+
+[[package]]
 name = "laminar-reactor"
 version = "0.1.0"
 dependencies = [

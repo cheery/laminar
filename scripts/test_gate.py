@@ -100,7 +100,7 @@ class GateSuiteTests(unittest.TestCase):
 
     def test_g04_enforces_dag_single_piece_flow_and_fixed_bug_regression_proof(self) -> None:
         frontier = [cid for cid, _, _, _ in compute_ready_frontier(self.root)]
-        self.assertEqual(frontier, ["C-009", "C-010"])
+        self.assertEqual(frontier, ["C-011"])
 
         board = self.root / "BOARD.md"
         board.write_text(
@@ -118,28 +118,26 @@ class GateSuiteTests(unittest.TestCase):
             .replace("- **depends_on**: C-001\n- **owns**: crates/laminar-extra/", "- **depends_on**: C-098\n- **owns**: crates/laminar-extra/")
             .replace(
                 "## Ready\n",
-                "## Ready\n\n### C-097: Conflicting parallel card\n- **depends_on**: C-008\n- **owns**: crates/laminar-pipeline/src/\n- **because**: x\n- **postcondition**: y\n- **verify**: `./gate`\n\n"
+                "## Ready\n\n### C-097: Conflicting parallel card\n- **depends_on**: C-009\n- **owns**: crates/laminar-syntax/src/\n- **because**: x\n- **postcondition**: y\n- **verify**: `./gate`\n\n"
                 "### C-098: Cyclic task\n- **depends_on**: C-099\n- **owns**: crates/laminar-cyc/\n- **because**: x\n- **postcondition**: y\n- **verify**: `./gate`\n",
             ),
             encoding="utf-8",
         )
         bugs = self.root / "BUGS.md"
         bugs.write_text(
-            bugs.read_text(encoding="utf-8").replace(
-                "_No faults recorded yet._",
-                "### BUG-001: Active bug\n"
-                "- **status**: active\n"
-                "- **symptom**: crash\n"
-                "- **repro**: `./gate`\n"
-                "- **root_cause**: pending\n"
-                "- **regression_test**: pending\n\n"
-                "### BUG-002: Prematurely closed bug\n"
-                "- **status**: fixed\n"
-                "- **symptom**: wrong type\n"
-                "- **repro**: `./gate`\n"
-                "- **root_cause**: pending\n"
-                "- **regression_test**: pending\n",
-            ),
+            bugs.read_text(encoding="utf-8")
+            + "\n### BUG-091: Active bug\n"
+            "- **status**: active\n"
+            "- **symptom**: crash\n"
+            "- **repro**: `./gate`\n"
+            "- **root_cause**: pending\n"
+            "- **regression_test**: pending\n\n"
+            "### BUG-092: Prematurely closed bug\n"
+            "- **status**: fixed\n"
+            "- **symptom**: wrong type\n"
+            "- **repro**: `./gate`\n"
+            "- **root_cause**: pending\n"
+            "- **regression_test**: pending\n",
             encoding="utf-8",
         )
         diags, _ = run_all_gates(self.root)

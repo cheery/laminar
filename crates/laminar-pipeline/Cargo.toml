@@ -1,0 +1,11 @@
+[package]
+name = "laminar-pipeline"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+laminar-core = { path = "../laminar-core" }
+laminar-lpvm = { path = "../laminar-lpvm" }
+laminar-flow = { path = "../laminar-flow" }
+laminar-verify = { path = "../laminar-verify" }
+laminar-reactor = { path = "../laminar-reactor" }

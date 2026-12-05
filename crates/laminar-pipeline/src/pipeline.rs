@@ -1,0 +1,499 @@
+//! Unified 6-stage compilation, relational Horn verification (`Oct_≠`),
+//! neededness optimization, and translation-validation pipeline.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use laminar_core::{
+    lower_proc_signature, Diagnostic, LpvmModule, PlainType, ProcContracts, RetType, Span,
+};
+use laminar_flow::{ExternProcDecl, FlowModule, FlowProcDecl};
+use laminar_lpvm::{ExternSig, E_LPVM_REDEF};
+use laminar_reactor::{ReactorModule, VerifiedReactorModule};
+
+use crate::bridge::{
+    build_pipeline_prim_registry, canonicalize_flow_lpvm, canonicalize_reactor_lpvm,
+    is_intrinsic_flow_extern, resolve_contracts_for_proc,
+};
+
+/// Diagnostic code emitted when `ProgramUnit::proc_contracts` names an
+/// undeclared procedure.
+pub const E_PIPELINE_UNKNOWN_CONTRACT_TARGET: &str = "E-PIPELINE-UNKNOWN-CONTRACT-TARGET";
+
+/// Diagnostic code emitted when an external declaration uses a returned lens
+/// signature (`RetType::Flow`) without a concrete `FlowProcDecl` body.
+pub const E_PIPELINE_LENS_EXTERN_UNSUPPORTED: &str = "E-PIPELINE-LENS-EXTERN-UNSUPPORTED";
+
+/// Unified compilation unit combining `λ_F⁰` Flow procedures, optional
+/// declarative relational contracts (`Oct_≠`), optional static-topology
+/// `Reactor⁰` graphs, and exported root entry points.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProgramUnit {
+    /// First-order `λ_F⁰` procedures and external host declarations.
+    pub flow: FlowModule,
+    /// Optional relational contracts (`requires`, `ensures`, `decreases`) keyed
+    /// by procedure name (e.g. `"write_head_checked"`, `"nth_buf"`, or
+    /// `"step_tag_Conservation"`).
+    pub proc_contracts: BTreeMap<String, ProcContracts>,
+    /// Optional `Reactor⁰` topology whose reactions may invoke Flow/LPVM procedures.
+    pub reactors: Option<ReactorModule>,
+    /// Exported procedure names (and/or `step_tag_<root>`) whose external
+    /// signatures must be preserved by interprocedural neededness DCE.
+    pub public_roots: Vec<String>,
+}
+
+impl ProgramUnit {
+    /// Creates a Flow-only compilation unit with empty contracts and default roots.
+    pub fn from_flow(flow: FlowModule) -> Self {
+        Self {
+            flow,
+            proc_contracts: BTreeMap::new(),
+            reactors: None,
+            public_roots: Vec::new(),
+        }
+    }
+
+    /// Creates a Reactor-centric compilation unit with empty Flow procedures.
+    pub fn from_reactors(reactors: ReactorModule) -> Self {
+        Self {
+            flow: FlowModule::default(),
+            proc_contracts: BTreeMap::new(),
+            reactors: Some(reactors),
+            public_roots: Vec::new(),
+        }
+    }
+
+    /// Attaches a [`ProcContracts`] specification to `proc_name`.
+    pub fn with_contract(
+        mut self,
+        proc_name: impl Into<String>,
+        contracts: ProcContracts,
+    ) -> Self {
+        self.proc_contracts.insert(proc_name.into(), contracts);
+        self
+    }
+
+    /// Attaches a [`ReactorModule`] to this compilation unit.
+    pub fn with_reactors(mut self, reactors: ReactorModule) -> Self {
+        self.reactors = Some(reactors);
+        self
+    }
+
+    /// Sets the exported `public_roots` retained during interprocedural DCE.
+    pub fn with_public_roots<I, S>(mut self, roots: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.public_roots = roots.into_iter().map(Into::into).collect();
+        self
+    }
+}
+
+/// Configuration flags controlling [`compile_and_verify`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CompileOptions {
+    /// Enables Stage 5 (`Oct_≠` relational safety & termination verification,
+    /// verified `assert_cmp` erasure, and 2-phase neededness DCE). Defaults to `true`.
+    pub verify_horn: bool,
+}
+
+impl Default for CompileOptions {
+    fn default() -> Self {
+        Self { verify_horn: true }
+    }
+}
+
+impl CompileOptions {
+    /// Default options with full Horn safety verification and DCE enabled.
+    pub const fn new() -> Self {
+        Self { verify_horn: true }
+    }
+
+    /// Disables Stage 5 (`Oct_≠` + DCE), running Flow/Reactor elaboration and
+    /// `laminar-lpvm` linear single-consumer verification only.
+    pub const fn without_horn_verify() -> Self {
+        Self { verify_horn: false }
+    }
+}
+
+/// Verified, translation-validated compilation output ready for deterministic
+/// execution via [`crate::run_proc`] or [`crate::ReactorSim`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompiledArtifact {
+    /// Final verified (and DCE-optimized when `verify_horn` is enabled) `LPVM_L` module.
+    pub lpvm: LpvmModule,
+    /// Pre-optimization merged `LPVM_L` module validated in Stage 4.
+    pub pre_opt_lpvm: LpvmModule,
+    /// Erased plain-type external procedure signatures linked against `lpvm`.
+    pub extern_sigs: Vec<ExternSig>,
+    /// Verified static reactor hierarchy, ownership summary, and `γ_N` causality
+    /// schedule when `ProgramUnit::reactors` is `Some`.
+    pub verified_reactors: Option<VerifiedReactorModule>,
+    /// Canonical whole-tag entry procedure `step_tag_<root>` when `reactors` is `Some`.
+    pub step_proc_name: Option<String>,
+}
+
+/// Output format for [`render_diagnostics`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DiagnosticFormat {
+    /// Multi-line human/LLM repair blocks (`FAIL [code] file:line:col ...`).
+    #[default]
+    Text,
+    /// Deterministic RFC 8259 JSON-Lines (`1` JSON object per line, `OQ-000-1`).
+    JsonLines,
+}
+
+/// Renders a slice of structured [`Diagnostic`]s in either [`DiagnosticFormat::Text`]
+/// or [`DiagnosticFormat::JsonLines`] layout.
+pub fn render_diagnostics(diags: &[Diagnostic], fmt: DiagnosticFormat) -> String {
+    match fmt {
+        DiagnosticFormat::Text => diags
+            .iter()
+            .map(Diagnostic::format_block)
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        DiagnosticFormat::JsonLines => diags
+            .iter()
+            .map(Diagnostic::to_json_line)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
+/// Compiles, verifies, optimizes, and translation-validates a [`ProgramUnit`]
+/// across all five Laminar compiler crates:
+///
+/// 1. **Stage 1 — Flow Elaboration & Lowering**: Typechecks `unit.flow` under
+///    stateful bidirectional `λ_F⁰` rules (`laminar_flow::compile_module`) and
+///    canonicalizes intrinsic assertions and defunctionalized lens zippers.
+/// 2. **Stage 2 — Reactor Ownership, Causality & `step_tag` Lowering**:
+///    Flattens `unit.reactors`, proves 1-to-1 linear port ownership and acyclic
+///    `γ_N` causality (`laminar_reactor::compile_module`), and specializes
+///    whole-tag reaction stages.
+/// 3. **Stage 3 — Unified `LPVM_L` Assembly & Contract Attachment**: Merges
+///    Flow and Reactor procedures (rejecting collisions via `E-LPVM-REDEF`) and
+///    binds `unit.proc_contracts` onto lowered `LpvmProc`s (mapping lens-returning
+///    `<name>` contracts onto `<name>_get`).
+/// 4. **Stage 4 — Pre-Optimization Translation Validation**: Runs the small
+///    `laminar_lpvm::verify_module` kernel to verify single-assignment, unit
+///    erasure, type soundness, and exact linear single-consumption on the
+///    freshly lowered `LPVM_L` module.
+/// 5. **Stage 5 — Horn Safety Verification (`Oct_≠`), Assertion Erasure &
+///    2-Phase Neededness DCE** (when `opts.verify_horn` is `true`): Proves
+///    divisor non-zero, array/list bounds, `requires`/`ensures` contracts, and
+///    recursive `decreases` variants via `laminar_verify`, erases proven
+///    `assert_cmp` goals, and eliminates dead pure observers (`len_buf`,
+///    `inspect_tag`) and unused parameters.
+/// 6. **Stage 6 — Post-Optimization Translation Validation (Trusted Small Kernel)**:
+///    Re-runs `laminar_lpvm::verify_module` on the DCE-optimized `LpvmModule`.
+///    Following translation validation (Pnueli, Siegel & Singerman, *TACAS* 1998;
+///    Necula, *PLDI* 2000), keeping `laminar-verify`'s interprocedural fixpoints,
+///    `DCE-PureObserver` carrier coalescing, and `DCE-CarrierId` parameter
+///    stripping **outside** the trusted computing base guarantees that an
+///    optimizer bug can never silently introduce a linear resource leak
+///    (`E-LPVM-LINEAR-DROP`), linear double-use (`E-LPVM-LINEAR-DOUBLE-USE`),
+///    dangling register read, or type mismatch in executable code.
+pub fn compile_and_verify(
+    unit: &ProgramUnit,
+    opts: &CompileOptions,
+) -> Result<CompiledArtifact, Vec<Diagnostic>> {
+    // Stages 1 & 2: Run Flow and Reactor frontends, collecting all frontend
+    // diagnostics deterministically if either rejects the input.
+    let flow_res = laminar_flow::compile_module(&unit.flow);
+    let reactor_res = unit
+        .reactors
+        .as_ref()
+        .map(laminar_reactor::compile_module);
+
+    let mut frontend_diags = Vec::new();
+    if let Err(diags) = &flow_res {
+        frontend_diags.extend(diags.iter().cloned());
+    }
+    if let Some(Err(diags)) = &reactor_res {
+        frontend_diags.extend(diags.iter().cloned());
+    }
+    if !frontend_diags.is_empty() {
+        return Err(frontend_diags);
+    }
+
+    let mut flow_lpvm = flow_res.expect("checked Ok");
+    canonicalize_flow_lpvm(&unit.flow, &mut flow_lpvm);
+
+    // Build lowered external signatures (`ExternSig`) from `unit.flow.externs`.
+    let (extern_sigs, raw_extern_tuples) = lower_flow_externs(&unit.flow.externs)?;
+
+    // Preserve any explicitly contracted or rooted `react_*` / `join_*` procedures.
+    let mut preserved_reactor_procs: BTreeSet<String> =
+        unit.public_roots.iter().cloned().collect();
+    preserved_reactor_procs.extend(unit.proc_contracts.keys().cloned());
+
+    let (verified_reactors, step_proc_name, reactor_procs) = match reactor_res {
+        Some(Ok((verified, mut r_lpvm))) => {
+            let step_name = r_lpvm
+                .procs
+                .iter()
+                .find(|p| p.name.starts_with("step_tag_"))
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| format!("step_tag_{}", verified.hierarchy.root_decl_name));
+            canonicalize_reactor_lpvm(&mut r_lpvm, &preserved_reactor_procs);
+            (Some(verified), Some(step_name), r_lpvm.procs)
+        }
+        Some(Err(_)) => unreachable!("checked above"),
+        None => (None, None, Vec::new()),
+    };
+
+    // Stage 3: Unified `LPVM_L` Module Assembly & Contract Attachment.
+    let mut merged = merge_lpvm_procs(flow_lpvm.procs, reactor_procs)?;
+    attach_proc_contracts(&mut merged, &unit.flow.procs, &unit.proc_contracts)?;
+
+    // Stage 4: Pre-Optimization Translation Validation via `laminar-lpvm`.
+    laminar_lpvm::verify_module(&merged, &extern_sigs)?;
+    let pre_opt_lpvm = merged.clone();
+
+    // Stage 5: Horn Safety Verification (`Oct_≠`), Assertion Erasure & 2-Phase DCE.
+    let final_lpvm = if opts.verify_horn {
+        let prim_registry = build_pipeline_prim_registry(&raw_extern_tuples);
+        let effective_roots = compute_effective_roots(unit, step_proc_name.as_deref());
+        let root_refs: Vec<&str> = effective_roots.iter().map(String::as_str).collect();
+        let optimized = laminar_verify::verify_and_optimize_with_registry(
+            &merged,
+            &root_refs,
+            &prim_registry,
+        )?;
+
+        // Stage 6: Post-Optimization Translation Validation (Trusted Small Kernel!).
+        laminar_lpvm::verify_module(&optimized, &extern_sigs)?;
+        optimized
+    } else {
+        merged
+    };
+
+    Ok(CompiledArtifact {
+        lpvm: final_lpvm,
+        pre_opt_lpvm,
+        extern_sigs,
+        verified_reactors,
+        step_proc_name,
+    })
+}
+
+type LoweredExternList = (
+    Vec<ExternSig>,
+    Vec<(String, Vec<PlainType>, Vec<PlainType>)>,
+);
+
+fn lower_flow_externs(externs: &[ExternProcDecl]) -> Result<LoweredExternList, Vec<Diagnostic>> {
+    let mut sigs = Vec::new();
+    let mut tuples = Vec::new();
+    let mut diags = Vec::new();
+
+    for ext in externs {
+        if is_intrinsic_flow_extern(ext) {
+            continue;
+        }
+        match &ext.ret {
+            RetType::Plain(ret_ty) => {
+                let param_tys: Vec<_> = ext.params.iter().map(|p| p.ty.clone()).collect();
+                let (ins, outs) = lower_proc_signature(&param_tys, ret_ty);
+                sigs.push(ExternSig::new(ext.name.clone(), ins.clone(), outs.clone()));
+                tuples.push((ext.name.clone(), ins, outs));
+            }
+            RetType::Flow(_) => {
+                diags.push(
+                    Diagnostic::new(
+                        E_PIPELINE_LENS_EXTERN_UNSUPPORTED,
+                        ext.span.clone(),
+                        format!(
+                            "External procedure `{}` declares a returned lens signature `{}` without a `FlowProcDecl` body to defunctionalize into `{}_get`/`{}_put`.",
+                            ext.name, ext.ret, ext.name, ext.name
+                        ),
+                    )
+                    .with_repairs([
+                        format!(
+                            "Provide a `FlowProcDecl::lens` implementation for `{0}` so `laminar-flow` can synthesize `{0}_get` and `{0}_put`",
+                            ext.name
+                        ),
+                        format!(
+                            "change `{}` to a plain-returning `ExternProcDecl::plain` taking a borrow parameter `~x : A / B`",
+                            ext.name
+                        ),
+                    ]),
+                );
+            }
+        }
+    }
+
+    if diags.is_empty() {
+        Ok((sigs, tuples))
+    } else {
+        Err(diags)
+    }
+}
+
+fn merge_lpvm_procs(
+    flow_procs: Vec<laminar_core::LpvmProc>,
+    reactor_procs: Vec<laminar_core::LpvmProc>,
+) -> Result<LpvmModule, Vec<Diagnostic>> {
+    let mut seen: BTreeMap<String, Span> = BTreeMap::new();
+    let mut procs = Vec::with_capacity(flow_procs.len() + reactor_procs.len());
+    let mut diags = Vec::new();
+
+    for p in flow_procs {
+        seen.insert(p.name.clone(), p.span.clone());
+        procs.push(p);
+    }
+
+    for p in reactor_procs {
+        if p.name.starts_with("_id_") && seen.contains_key(&p.name) {
+            // Identical compiler-synthesized `_id_<T>` helper already emitted by `laminar-flow`.
+            continue;
+        }
+        if let Some(prev_span) = seen.get(&p.name) {
+            diags.push(
+                Diagnostic::new(
+                    E_LPVM_REDEF,
+                    p.span.clone(),
+                    format!(
+                        "Duplicate `LPVM_L` procedure `{}` during Flow + Reactor module assembly (previously defined at `{}`).",
+                        p.name, prev_span
+                    ),
+                )
+                .with_repairs([
+                    format!(
+                        "Rename the conflicting Flow procedure or reactor/reaction generating `{}`",
+                        p.name
+                    ),
+                    "keep `react_*` and `step_tag_*` prefixes reserved for lowered `ReactorModule` procedures".to_string(),
+                ]),
+            );
+        } else {
+            seen.insert(p.name.clone(), p.span.clone());
+            procs.push(p);
+        }
+    }
+
+    if diags.is_empty() {
+        Ok(LpvmModule { procs })
+    } else {
+        Err(diags)
+    }
+}
+
+fn attach_proc_contracts(
+    module: &mut LpvmModule,
+    flow_procs: &[FlowProcDecl],
+    contracts_map: &BTreeMap<String, ProcContracts>,
+) -> Result<(), Vec<Diagnostic>> {
+    if contracts_map.is_empty() {
+        return Ok(());
+    }
+
+    let flow_by_name: BTreeMap<&str, &FlowProcDecl> = flow_procs
+        .iter()
+        .map(|d| (d.name.as_str(), d))
+        .collect();
+    let mut diags = Vec::new();
+
+    for (target_name, raw_contracts) in contracts_map {
+        // Direct match (`foo`, `foo_get`, `foo_put`, `step_tag_<root>`, `react_<r>`),
+        // or lens-returning `FlowProcDecl` `<name>` mapping onto `<name>_get`.
+        let get_fallback = format!("{target_name}_get");
+        let proc_idx = module
+            .procs
+            .iter()
+            .position(|p| &p.name == target_name)
+            .or_else(|| {
+                let is_lens_decl = flow_by_name
+                    .get(target_name.as_str())
+                    .is_some_and(|d| matches!(d.ret, RetType::Flow(_)));
+                if is_lens_decl {
+                    module.procs.iter().position(|p| p.name == get_fallback)
+                } else {
+                    None
+                }
+            });
+
+        match proc_idx {
+            Some(idx) => {
+                let flow_decl = flow_by_name.get(target_name.as_str()).copied().or_else(|| {
+                    target_name
+                        .strip_suffix("_get")
+                        .and_then(|stem| flow_by_name.get(stem).copied())
+                });
+                let resolved =
+                    resolve_contracts_for_proc(raw_contracts, &module.procs[idx], flow_decl);
+                module.procs[idx].contracts = resolved;
+            }
+            None => {
+                diags.push(
+                    Diagnostic::new(
+                        E_PIPELINE_UNKNOWN_CONTRACT_TARGET,
+                        Span::synthetic(format!("contract:{target_name}")),
+                        format!(
+                            "`proc_contracts` specifies contracts for `{}`, which does not match any lowered Flow or Reactor procedure.",
+                            target_name
+                        ),
+                    )
+                    .with_repairs([
+                        format!(
+                            "Attach the contract to a declared procedure name (or `step_tag_<root>` for reactor tag invariants) instead of `{}`",
+                            target_name
+                        ),
+                        format!(
+                            "declare procedure `{}` in `ProgramUnit::flow`",
+                            target_name
+                        ),
+                    ]),
+                );
+            }
+        }
+    }
+
+    if diags.is_empty() {
+        Ok(())
+    } else {
+        Err(diags)
+    }
+}
+
+fn compute_effective_roots(unit: &ProgramUnit, step_proc_name: Option<&str>) -> Vec<String> {
+    let lens_flow_names: BTreeSet<&str> = unit
+        .flow
+        .procs
+        .iter()
+        .filter(|d| matches!(d.ret, RetType::Flow(_)))
+        .map(|d| d.name.as_str())
+        .collect();
+
+    let mut roots = Vec::new();
+    let mut push_unique = |name: String| {
+        if !roots.contains(&name) {
+            roots.push(name);
+        }
+    };
+
+    if !unit.public_roots.is_empty() {
+        for r in &unit.public_roots {
+            if lens_flow_names.contains(r.as_str()) {
+                push_unique(format!("{r}_get"));
+                push_unique(format!("{r}_put"));
+            } else {
+                push_unique(r.clone());
+            }
+        }
+        return roots;
+    }
+
+    for d in &unit.flow.procs {
+        if matches!(d.ret, RetType::Flow(_)) {
+            push_unique(format!("{}_get", d.name));
+            push_unique(format!("{}_put", d.name));
+        } else {
+            push_unique(d.name.clone());
+        }
+    }
+    if let Some(step_name) = step_proc_name {
+        push_unique(step_name.to_string());
+    }
+    roots
+}

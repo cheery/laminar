@@ -12,16 +12,33 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Ready
 
-### C-021: Implement `laminar-cli` `--package-root` multi-file driver and `--arg b"..."` byte-slice I/O
+### C-022: Specify runtime-monitored `extern proc` `ensures` contracts at the `HostCallCtx` boundary (`OQ-007-1`)
 
-- **depends_on**: C-013, C-014, C-015, C-019, C-020
-- **owns**: crates/laminar-cli/
-- **because**: Exposes `--package-root <dir>` confinement (`specs/005-module-imports.md` §2.1), `--arg 'b"..."'` literal decoding/formatting (`specs/006-byte-literals.md` §3.2), and `E-FFI-UNBOUND-EXTERN` CLI reporting (`specs/007-host-ffi.md` `NEG-01`) in the `laminar` executable.
-- **postcondition**: `laminar-cli` passes end-to-end binary and library tests for multi-file packages, byte-literal CLI runs, and host-unbound rejections with deterministic exit codes `0`/`1`/`2`.
-- **verify**: `cargo test --offline -p laminar-cli`
+- **depends_on**: C-019, C-021
+- **owns**: specs/008-host-contract-monitors.md
+- **because**: Turns trusted `extern proc` `ensures` axioms (`BUG-003`) into nanosecond runtime-checked postconditions (`E-FFI-CONTRACT-VIOLATION`) without `unsafe` code (`OQ-007-1`).
+- **postcondition**: Complete `008` specification defining concrete `RelAtom` evaluation over `RtVal` scalars/measures and worked positive/negative repair diagnostics.
+- **verify**: `./gate`
+
+### C-023: Specify zero-copy `!Bytes` sub-slicing (`slice_bytes`) and `eq_bytes` branch length refinement (`OQ-006-3`, `OQ-006-4`)
+
+- **depends_on**: C-018, C-021
+- **owns**: specs/009-bytes-slicing.md
+- **because**: Enables zero-copy protocol payload forwarding after header stripping with static `Oct_≠` `len(result) == n` bounds (`OQ-006-3`, `OQ-006-4`).
+- **postcondition**: Complete `009` specification covering `slice_bytes` preconditions, `O(1)` shared range views, `eq_bytes` guard refinement, and worked positive/negative diagnostics.
+- **verify**: `./gate`
+
+### C-024: Specify cross-tag reactor ranking invariants (`decreases` on `Reactor⁰` state) to bound Zeno microsteps (`T03`)
+
+- **depends_on**: C-017, C-021
+- **owns**: specs/010-reactor-zeno-bounds.md
+- **because**: Discharges `T03` (Blind Spot 2 in `specs/004-surface-and-pipeline.md`) by proving `delay == 0` `logical action` chains terminate in finite microsteps via `Oct_≠` state variants.
+- **postcondition**: Complete `010` specification defining superdense microstep variant obligations on `step_tag` and worked positive/negative Zeno counterexamples.
+- **verify**: `./gate`
 
 ## Done
 
+- `C-021`: Implement `crates/laminar-cli/` `--package-root <dir>` multi-file driver, `--arg 'b"..."'` literal I/O, and Stage-5.5 `E-FFI-UNBOUND-EXTERN` CLI checks (`5/5` unit + binary e2e tests, `2026-12-06`).
 - `C-020`: Implement `crates/laminar-syntax/` 3-color DFS multi-file `.lam` loader (`G_mod`, `E-IMPORT-*`, `slug(stem)__name` linker), `b"..."` lexer (`E-LEX-*`), and contextual `ActionAttr` `capacity` parser (`16/16` tests, `2026-12-06`).
 - `C-019`: Implement `crates/laminar-pipeline/` `Extern-Effect-Default` (fixing `BUG-005`), `validate_host_bindings`, `ReactorSim::try_push_physical`, `_lifecycle_{startup,shutdown}_*` synthesis, and `ShutdownMode` drainage (`15/15` tests, `2026-12-06`).
 - `C-018`: Implement `crates/laminar-lpvm/` `!Bytes` builtins (`const_bytes`, `len_bytes`, `get_byte`, `eq_bytes`, `append_bytes`), capability-safe `HostRegistry` & `HostCallCtx`, and Layer-2 `E-FFI-LINEAR-VIOLATION` checks (`16/16` tests, `2026-12-06`).

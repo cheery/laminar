@@ -105,5 +105,62 @@ fn laminar_binary_executes_retry_worker_and_enforces_exit_codes_0_1_2() {
     assert!(stderr_s.starts_with("CLI ERROR: "));
     assert!(stderr_s.contains("invalid UTF-8"));
 
+    // 4. Multi-file `--package-root` + `b"..."` `--arg` + `E-FFI-UNBOUND-EXTERN` subprocess checks:
+    let pkg_dir = tmp_dir.join("pkg");
+    let cmd_dir = tmp_dir.join("cmd");
+    fs::create_dir_all(&pkg_dir).unwrap();
+    fs::create_dir_all(&cmd_dir).unwrap();
+
+    fs::write(
+        pkg_dir.join("hdr.lam"),
+        "\
+extern proc len_bytes(s: !Bytes) -> Int;
+extern proc get_byte(s: !Bytes, idx: Int) -> Int;
+
+proc read_ver(pkt: !Bytes) -> Int {
+  if len_bytes(pkt) < 4 {
+    0
+  } else {
+    if get_byte(pkt, 0) == get_byte(b\"LAM\\x01\", 0) {
+      get_byte(pkt, 3)
+    } else {
+      0
+    }
+  }
+}
+",
+    )
+    .unwrap();
+    let app_path = cmd_dir.join("app.lam");
+    fs::write(
+        &app_path,
+        "\
+import \"../pkg/hdr.lam\" exposing (read_ver);
+
+proc inspect_pkt(pkt: !Bytes) -> Int {
+  read_ver(pkt)
+}
+",
+    )
+    .unwrap();
+
+    let pkg_run = Command::new(bin)
+        .args([
+            "run",
+            app_path.to_str().unwrap(),
+            "--package-root",
+            tmp_dir.to_str().unwrap(),
+            "--entry",
+            "inspect_pkt",
+            "--arg",
+            "b\"LAM\\x07\"",
+        ])
+        .output()
+        .expect("spawn multi-file laminar run");
+    assert_eq!(pkg_run.status.code(), Some(0));
+    assert!(String::from_utf8(pkg_run.stdout)
+        .unwrap()
+        .contains("outputs = [7]"));
+
     let _ = fs::remove_dir_all(&tmp_dir);
 }

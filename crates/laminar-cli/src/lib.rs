@@ -5,17 +5,21 @@
 #![forbid(unsafe_code)]
 #![deny(missing_debug_implementations)]
 
-use std::fs;
+use std::cell::RefCell;
+use std::fmt;
 use std::path::Path;
 
-use laminar_core::Diagnostic;
-use laminar_lpvm::RtVal;
+use laminar_core::{format_byte_literal, Diagnostic};
+use laminar_lpvm::{HostRegistry, RtVal};
 use laminar_pipeline::{
-    port_absent, render_diagnostics, run_proc, CompileOptions, DiagnosticFormat, ReactorSim,
-    DEFAULT_STEP_BUDGET,
+    compile_and_verify, port_absent, render_diagnostics, run_proc, validate_host_bindings,
+    CompileOptions, DiagnosticFormat, ReactorSim, DEFAULT_STEP_BUDGET,
 };
 use laminar_reactor::Tag;
-use laminar_syntax::{compile_source, format_lpvm_module, verified_summary_counts};
+use laminar_syntax::{
+    compile_package, decode_byte_literal_str, format_lpvm_module, load_and_elaborate_package,
+    verified_summary_counts, FsSourceLoader, LoadedSource, SourceLoadError, SourceLoader,
+};
 
 /// Default maximum superdense tag steps for `laminar run --reactor <Name>` when
 /// `--steps` is omitted (`specs/004-surface-and-pipeline.md` §5.1).
@@ -85,49 +89,165 @@ pub fn sort_and_dedup_diagnostics(diags: &mut Vec<Diagnostic>) {
 enum ParsedCommand {
     Check {
         file: String,
+        package_root: Option<String>,
         diag_fmt: DiagnosticFormat,
     },
     Verify {
         file: String,
+        package_root: Option<String>,
         diag_fmt: DiagnosticFormat,
     },
     EmitLpvm {
         file: String,
+        package_root: Option<String>,
         unoptimized: bool,
         diag_fmt: DiagnosticFormat,
     },
     RunProc {
         file: String,
+        package_root: Option<String>,
         entry: String,
         raw_args: Vec<String>,
         diag_fmt: DiagnosticFormat,
     },
     RunReactor {
         file: String,
+        package_root: Option<String>,
         reactor: String,
         steps: usize,
         diag_fmt: DiagnosticFormat,
     },
 }
 
-const USAGE_SUMMARY: &str = "usage: laminar <check|verify|emit-lpvm|run> <file.lam> [--diagnostics=text|json] [options]";
+impl ParsedCommand {
+    fn file_and_root(&self) -> (&str, Option<&str>) {
+        match self {
+            Self::Check {
+                file, package_root, ..
+            }
+            | Self::Verify {
+                file, package_root, ..
+            }
+            | Self::EmitLpvm {
+                file, package_root, ..
+            }
+            | Self::RunProc {
+                file, package_root, ..
+            }
+            | Self::RunReactor {
+                file, package_root, ..
+            } => (file.as_str(), package_root.as_deref()),
+        }
+    }
+}
 
-/// Executes `laminar` against the host filesystem for `args` (excluding `argv[0]`).
+const USAGE_SUMMARY: &str =
+    "usage: laminar <check|verify|emit-lpvm|run> <file.lam> [--package-root <dir>] [--diagnostics=text|json] [options]";
+
+/// Executes `laminar` against the host filesystem for `args` (excluding `argv[0]`),
+/// enforcing `package_root` confinement (`specs/005-module-imports.md` §2.1).
 pub fn run_cli_with_fs<I, S>(args: I) -> CliOutcome
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    run_cli(args, |path| {
-        let bytes = fs::read(Path::new(path))
-            .map_err(|e| format!("cannot read `{path}`: {e}"))?;
-        String::from_utf8(bytes)
-            .map_err(|_| format!("input file `{path}` contains invalid UTF-8 byte sequence"))
-    })
+    let raw: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
+    let cmd = match parse_cli_args(&raw) {
+        Ok(c) => c,
+        Err(msg) => return CliOutcome::cli_error(msg),
+    };
+    let (file, pkg_root) = cmd.file_and_root();
+    let (loader, entry_id) =
+        match FsSourceLoader::for_entry(Path::new(file), pkg_root.map(Path::new)) {
+            Ok(pair) => pair,
+            Err(msg) => return CliOutcome::cli_error(msg),
+        };
+    execute_parsed_command(cmd, &entry_id, &loader)
+}
+
+struct CallbackLoader<F> {
+    prefix: String,
+    load_fn: RefCell<F>,
+}
+
+impl<F> fmt::Debug for CallbackLoader<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CallbackLoader")
+            .field("prefix", &self.prefix)
+            .finish()
+    }
+}
+
+impl<F> SourceLoader for CallbackLoader<F>
+where
+    F: FnMut(&str) -> Result<String, String>,
+{
+    fn load_module(&self, normalized_rel_path: &str) -> Result<LoadedSource, SourceLoadError> {
+        let lookup_key = if self.prefix.is_empty() {
+            normalized_rel_path.to_string()
+        } else {
+            format!("{}/{normalized_rel_path}", self.prefix)
+        };
+        match (self.load_fn.borrow_mut())(&lookup_key) {
+            Ok(source) => Ok(LoadedSource {
+                canonical_id: normalized_rel_path.to_string(),
+                source,
+            }),
+            Err(msg) => Err(SourceLoadError::NotFound(msg)),
+        }
+    }
+}
+
+fn resolve_virtual_entry(file: &str, package_root: Option<&str>) -> Result<(String, String), String> {
+    let norm_path = |raw: &str| -> Result<Vec<String>, String> {
+        let replaced = raw.trim().replace('\\', "/");
+        let mut stack: Vec<String> = Vec::new();
+        for seg in replaced.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                if stack.pop().is_none() {
+                    return Err(format!("path `{raw}` escapes virtual root"));
+                }
+            } else {
+                stack.push(seg.to_string());
+            }
+        }
+        Ok(stack)
+    };
+
+    let file_segs = norm_path(file)?;
+    if file_segs.is_empty() {
+        return Err(format!("invalid empty entry file `{file}`"));
+    }
+
+    match package_root {
+        Some(root_raw) => {
+            let root_segs = norm_path(root_raw)?;
+            if file_segs.len() <= root_segs.len() || file_segs[..root_segs.len()] != root_segs[..] {
+                return Err(format!(
+                    "entry file `{file}` lies outside `--package-root {root_raw}`"
+                ));
+            }
+            let entry_rel = file_segs[root_segs.len()..].join("/");
+            let prefix = root_segs.join("/");
+            Ok((prefix, entry_rel))
+        }
+        None => {
+            let entry_rel = file_segs.last().expect("non-empty").clone();
+            let prefix = if file_segs.len() > 1 {
+                file_segs[..file_segs.len() - 1].join("/")
+            } else {
+                String::new()
+            };
+            Ok((prefix, entry_rel))
+        }
+    }
 }
 
 /// Executes `laminar` using a custom `load_source` callback (enabling deterministic
-/// in-memory testing alongside filesystem execution).
+/// in-memory single-file and multi-file package testing alongside filesystem execution).
 pub fn run_cli<I, S, F>(args: I, mut load_source: F) -> CliOutcome
 where
     I: IntoIterator<Item = S>,
@@ -139,29 +259,45 @@ where
         Ok(c) => c,
         Err(msg) => return CliOutcome::cli_error(msg),
     };
+    let (file, pkg_root) = cmd.file_and_root();
+    let (prefix, entry_id) = match resolve_virtual_entry(file, pkg_root) {
+        Ok(pair) => pair,
+        Err(msg) => return CliOutcome::cli_error(msg),
+    };
+    let probe_path = if prefix.is_empty() {
+        entry_id.clone()
+    } else {
+        format!("{prefix}/{entry_id}")
+    };
+    if let Err(e) = load_source(&probe_path) {
+        return CliOutcome::cli_error(e);
+    }
+    let loader = CallbackLoader {
+        prefix,
+        load_fn: RefCell::new(load_source),
+    };
+    execute_parsed_command(cmd, &entry_id, &loader)
+}
 
+fn execute_parsed_command(
+    cmd: ParsedCommand,
+    entry_id: &str,
+    loader: &dyn SourceLoader,
+) -> CliOutcome {
     match cmd {
-        ParsedCommand::Check { file, diag_fmt } => {
-            let src = match load_source(&file) {
-                Ok(s) => s,
-                Err(e) => return CliOutcome::cli_error(e),
-            };
-            match compile_source(&file, &src, &CompileOptions::without_horn_verify(), None) {
-                Ok(_) => CliOutcome::ok(format!("OK: checked {file}")),
+        ParsedCommand::Check { diag_fmt, .. } => {
+            match compile_package(entry_id, loader, &CompileOptions::without_horn_verify(), None) {
+                Ok(_) => CliOutcome::ok(format!("OK: checked {entry_id}")),
                 Err(diags) => CliOutcome::diagnostics(diags, diag_fmt),
             }
         }
 
-        ParsedCommand::Verify { file, diag_fmt } => {
-            let src = match load_source(&file) {
-                Ok(s) => s,
-                Err(e) => return CliOutcome::cli_error(e),
-            };
-            match compile_source(&file, &src, &CompileOptions::new(), None) {
+        ParsedCommand::Verify { diag_fmt, .. } => {
+            match compile_package(entry_id, loader, &CompileOptions::new(), None) {
                 Ok((parsed, artifact)) => {
                     let (p_cnt, r_cnt) = verified_summary_counts(&parsed, &artifact);
                     CliOutcome::ok(format!(
-                        "OK: verified {file} ({p_cnt} proc(s), {r_cnt} reactor(s))"
+                        "OK: verified {entry_id} ({p_cnt} proc(s), {r_cnt} reactor(s))"
                     ))
                 }
                 Err(diags) => CliOutcome::diagnostics(diags, diag_fmt),
@@ -169,20 +305,16 @@ where
         }
 
         ParsedCommand::EmitLpvm {
-            file,
             unoptimized,
             diag_fmt,
+            ..
         } => {
-            let src = match load_source(&file) {
-                Ok(s) => s,
-                Err(e) => return CliOutcome::cli_error(e),
-            };
             let opts = if unoptimized {
                 CompileOptions::without_horn_verify()
             } else {
                 CompileOptions::new()
             };
-            match compile_source(&file, &src, &opts, None) {
+            match compile_package(entry_id, loader, &opts, None) {
                 Ok((_, artifact)) => {
                     let target_mod = if unoptimized {
                         &artifact.pre_opt_lpvm
@@ -196,54 +328,53 @@ where
         }
 
         ParsedCommand::RunProc {
-            file,
             entry,
             raw_args,
             diag_fmt,
+            ..
         } => {
-            let src = match load_source(&file) {
-                Ok(s) => s,
-                Err(e) => return CliOutcome::cli_error(e),
-            };
             let mut next_res_id = 1u64;
             let mut rt_args = Vec::with_capacity(raw_args.len());
             for a_str in &raw_args {
                 match parse_rtval_lit(a_str, &mut next_res_id) {
                     Ok(v) => rt_args.push(v),
                     Err(e) => {
-                        return CliOutcome::cli_error(format!(
-                            "invalid `--arg {a_str}`: {e}"
-                        ));
+                        return CliOutcome::cli_error(format!("invalid `--arg {a_str}`: {e}"));
                     }
                 }
             }
 
             // Preserve `--entry <proc>` against dead-parameter stripping so CLI
             // arguments match the declared signature of `<proc>`.
-            let (_, artifact) = {
-                let surface = match laminar_syntax::parse_surface_program(&file, &src) {
-                    Ok(s) => s,
-                    Err(diags) => return CliOutcome::diagnostics(diags, diag_fmt),
-                };
-                let mut parsed = match laminar_syntax::elaborate_surface_program(surface, None) {
+            let (canon_entry, artifact) = {
+                let mut parsed = match load_and_elaborate_package(entry_id, loader, None) {
                     Ok(p) => p,
                     Err(diags) => return CliOutcome::diagnostics(diags, diag_fmt),
                 };
-                parsed.unit.public_roots.push(entry.clone());
-                let art = match laminar_pipeline::compile_and_verify(
-                    &parsed.unit,
-                    &CompileOptions::new(),
-                ) {
+                let resolved_entry = parsed
+                    .resolve_entry_proc(&entry)
+                    .unwrap_or(entry.as_str())
+                    .to_string();
+                if !parsed.unit.public_roots.contains(&resolved_entry) {
+                    parsed.unit.public_roots.push(resolved_entry.clone());
+                }
+                let art = match compile_and_verify(&parsed.unit, &CompileOptions::new()) {
                     Ok(a) => a,
                     Err(diags) => return CliOutcome::diagnostics(diags, diag_fmt),
                 };
                 if !parsed.initiation_diagnostics.is_empty() {
                     return CliOutcome::diagnostics(parsed.initiation_diagnostics, diag_fmt);
                 }
-                (parsed, art)
+                (resolved_entry, art)
             };
 
-            match run_proc(&artifact, &entry, rt_args, DEFAULT_STEP_BUDGET) {
+            // Stage 5.5 (`specs/007-host-ffi.md` §2.1 & `NEG-01`): reject unbound custom externs
+            // with structured `E-FFI-UNBOUND-EXTERN` diagnostic (exit code `1`) before step `0`.
+            if let Err(diags) = validate_host_bindings(&artifact, &HostRegistry::empty()) {
+                return CliOutcome::diagnostics(diags, diag_fmt);
+            }
+
+            match run_proc(&artifact, &canon_entry, rt_args, DEFAULT_STEP_BUDGET) {
                 Ok((outs, trace)) => {
                     let out_strs: Vec<String> = outs.iter().map(format_rtval).collect();
                     let body = format!(
@@ -263,24 +394,24 @@ where
         }
 
         ParsedCommand::RunReactor {
-            file,
             reactor,
             steps,
             diag_fmt,
+            ..
         } => {
-            let src = match load_source(&file) {
-                Ok(s) => s,
-                Err(e) => return CliOutcome::cli_error(e),
-            };
             let (parsed, artifact) =
-                match compile_source(&file, &src, &CompileOptions::new(), Some(&reactor)) {
+                match compile_package(entry_id, loader, &CompileOptions::new(), Some(&reactor)) {
                     Ok(pair) => pair,
                     Err(diags) => return CliOutcome::diagnostics(diags, diag_fmt),
                 };
 
+            if let Err(diags) = validate_host_bindings(&artifact, &HostRegistry::empty()) {
+                return CliOutcome::diagnostics(diags, diag_fmt);
+            }
+
             let Some(verified) = &artifact.verified_reactors else {
                 return CliOutcome::cli_error(format!(
-                    "module `{file}` does not contain reactor `{reactor}`"
+                    "module `{entry_id}` does not contain reactor `{reactor}`"
                 ));
             };
 
@@ -380,6 +511,7 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCommand, String> {
     match subcmd {
         "check" | "verify" => {
             let mut file: Option<String> = None;
+            let mut package_root: Option<String> = None;
             let mut diag_fmt = DiagnosticFormat::Text;
             let mut idx = 1usize;
             while idx < args.len() {
@@ -392,6 +524,17 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCommand, String> {
                         .get(idx)
                         .ok_or_else(|| "missing value after `--diagnostics`".to_string())?;
                     diag_fmt = parse_diag_format(val)?;
+                } else if let Some(root_str) = arg.strip_prefix("--package-root=") {
+                    if root_str.is_empty() {
+                        return Err("empty path in `--package-root=`".to_string());
+                    }
+                    package_root = Some(root_str.to_string());
+                } else if arg == "--package-root" {
+                    idx += 1;
+                    let val = args
+                        .get(idx)
+                        .ok_or_else(|| "missing directory after `--package-root`".to_string())?;
+                    package_root = Some(val.clone());
                 } else if arg.starts_with('-') {
                     return Err(format!("unknown option `{arg}` for `laminar {subcmd}`"));
                 } else if file.is_none() {
@@ -405,14 +548,23 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCommand, String> {
             }
             let file = file.ok_or_else(|| format!("missing `<file.lam>` for `laminar {subcmd}`"))?;
             if subcmd == "check" {
-                Ok(ParsedCommand::Check { file, diag_fmt })
+                Ok(ParsedCommand::Check {
+                    file,
+                    package_root,
+                    diag_fmt,
+                })
             } else {
-                Ok(ParsedCommand::Verify { file, diag_fmt })
+                Ok(ParsedCommand::Verify {
+                    file,
+                    package_root,
+                    diag_fmt,
+                })
             }
         }
 
         "emit-lpvm" => {
             let mut file: Option<String> = None;
+            let mut package_root: Option<String> = None;
             let mut unoptimized = false;
             let mut diag_fmt = DiagnosticFormat::Text;
             let mut idx = 1usize;
@@ -428,6 +580,17 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCommand, String> {
                         .get(idx)
                         .ok_or_else(|| "missing value after `--diagnostics`".to_string())?;
                     diag_fmt = parse_diag_format(val)?;
+                } else if let Some(root_str) = arg.strip_prefix("--package-root=") {
+                    if root_str.is_empty() {
+                        return Err("empty path in `--package-root=`".to_string());
+                    }
+                    package_root = Some(root_str.to_string());
+                } else if arg == "--package-root" {
+                    idx += 1;
+                    let val = args
+                        .get(idx)
+                        .ok_or_else(|| "missing directory after `--package-root`".to_string())?;
+                    package_root = Some(val.clone());
                 } else if arg.starts_with('-') {
                     return Err(format!("unknown option `{arg}` for `laminar emit-lpvm`"));
                 } else if file.is_none() {
@@ -442,6 +605,7 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCommand, String> {
             let file = file.ok_or_else(|| "missing `<file.lam>` for `laminar emit-lpvm`".to_string())?;
             Ok(ParsedCommand::EmitLpvm {
                 file,
+                package_root,
                 unoptimized,
                 diag_fmt,
             })
@@ -449,6 +613,7 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCommand, String> {
 
         "run" => {
             let mut file: Option<String> = None;
+            let mut package_root: Option<String> = None;
             let mut entry: Option<String> = None;
             let mut raw_args: Vec<String> = Vec::new();
             let mut reactor: Option<String> = None;
@@ -466,6 +631,17 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCommand, String> {
                         .get(idx)
                         .ok_or_else(|| "missing value after `--diagnostics`".to_string())?;
                     diag_fmt = parse_diag_format(val)?;
+                } else if let Some(root_str) = arg.strip_prefix("--package-root=") {
+                    if root_str.is_empty() {
+                        return Err("empty path in `--package-root=`".to_string());
+                    }
+                    package_root = Some(root_str.to_string());
+                } else if arg == "--package-root" {
+                    idx += 1;
+                    let val = args
+                        .get(idx)
+                        .ok_or_else(|| "missing directory after `--package-root`".to_string())?;
+                    package_root = Some(val.clone());
                 } else if let Some(e_val) = arg.strip_prefix("--entry=") {
                     entry = Some(e_val.to_string());
                 } else if arg == "--entry" {
@@ -529,6 +705,7 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCommand, String> {
                     }
                     Ok(ParsedCommand::RunProc {
                         file,
+                        package_root,
                         entry: e_name,
                         raw_args,
                         diag_fmt,
@@ -543,6 +720,7 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCommand, String> {
                     }
                     Ok(ParsedCommand::RunReactor {
                         file,
+                        package_root,
                         reactor: r_name,
                         steps: steps.unwrap_or(DEFAULT_REACTOR_RUN_STEPS),
                         diag_fmt,
@@ -570,8 +748,8 @@ fn parse_steps_usize(raw: &str) -> Result<usize, String> {
         .map_err(|_| format!("invalid `--steps {raw}` (expected non-negative integer)"))
 }
 
-/// Parses a CLI `--arg <lit>` value (`42`, `-5`, `true`, `false`, `buf[1, 2]`,
-/// `list[...]`, `(a, b)`, `none`, `some(v)`).
+/// Parses a CLI `--arg <lit>` value (`42`, `-5`, `true`, `false`, `b"..."`,
+/// `buf[1, 2]`, `list[...]`, `(a, b)`, `none`, `some(v)`).
 pub fn parse_rtval_lit(raw: &str, next_id: &mut u64) -> Result<RtVal, String> {
     let s = raw.trim();
     if s == "true" {
@@ -582,6 +760,12 @@ pub fn parse_rtval_lit(raw: &str, next_id: &mut u64) -> Result<RtVal, String> {
     }
     if s == "none" {
         return Ok(RtVal::Inl(None));
+    }
+    if s.starts_with("b\"") {
+        let octets = decode_byte_literal_str(s)?;
+        return Ok(RtVal::shared_bytes(
+            octets.into_iter().map(i64::from).collect::<Vec<_>>(),
+        ));
     }
     if let Some(inner) = s.strip_prefix("some(").and_then(|r| r.strip_suffix(')')) {
         let v = parse_rtval_lit(inner, next_id)?;
@@ -625,15 +809,28 @@ pub fn parse_rtval_lit(raw: &str, next_id: &mut u64) -> Result<RtVal, String> {
     }
     s.parse::<i64>()
         .map(RtVal::Int)
-        .map_err(|_| format!("unsupported literal `{s}` (use `<Int>`, `true|false`, `buf[...]`, `list[...]`, `none`, or `some(...)`)"))
+        .map_err(|_| format!("unsupported literal `{s}` (use `<Int>`, `true|false`, `b\"...\"`, `buf[...]`, `list[...]`, `none`, or `some(...)`)"))
 }
 
 fn split_top_level_commas(s: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
     let mut start = 0usize;
     for (idx, ch) in s.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+            continue;
+        }
         match ch {
+            '"' => in_quotes = true,
             '[' | '(' | '{' => depth += 1,
             ']' | ')' | '}' => depth = depth.saturating_sub(1),
             ',' if depth == 0 => {
@@ -656,7 +853,13 @@ fn format_rtval(val: &RtVal) -> String {
         RtVal::Inl(Some(v)) => format!("inl({})", format_rtval(v)),
         RtVal::Inr(None) => "inr(())".to_string(),
         RtVal::Inr(Some(v)) => format!("inr({})", format_rtval(v)),
-        RtVal::Shared(inner) => format!("!{}", format_rtval(inner)),
+        RtVal::Shared(inner) => match inner.as_ref() {
+            RtVal::Bytes(words) if words.iter().all(|&w| (0..=255).contains(&w)) => {
+                let octets: Vec<u8> = words.iter().map(|&w| w as u8).collect();
+                format_byte_literal(&octets)
+            }
+            _ => format!("!{}", format_rtval(inner)),
+        },
         RtVal::Bytes(words) => {
             let ws: Vec<String> = words.iter().map(ToString::to_string).collect();
             format!("bytes[{}]", ws.join(", "))
@@ -953,7 +1156,7 @@ reactor BadBroadcast {
             "9",
         ]);
         assert_eq!(run_pkt.exit_code, 0);
-        assert!(run_pkt.stdout.contains("outputs = [!bytes[42, 5, 9]]"));
+        assert!(run_pkt.stdout.contains("outputs = [b\"*\\x05\\t\"]"));
         assert!(run_pkt.stdout.contains("live_bufs = 0, frozen_bufs = 1, freed_bufs = 0"));
 
         // POS-02: `laminar verify nth_lens.lam` & `laminar run nth_lens.lam --entry write_ninety_nine`
@@ -1056,6 +1259,8 @@ reactor BadBroadcast {
             &["unknown-cmd", "a.lam"][..],
             &["check"][..],
             &["check", "a.lam", "--diagnostics=xml"][..],
+            &["check", "a.lam", "--package-root"][..],
+            &["check", "a.lam", "--package-root="][..],
             &["run", "a.lam"][..],
             &["run", "a.lam", "--entry", "f", "--reactor", "R"][..],
             &["check", "does_not_exist_anywhere.lam"][..],
@@ -1065,5 +1270,184 @@ reactor BadBroadcast {
             assert!(out.stdout.is_empty());
             assert!(out.stderr.starts_with("CLI ERROR: "));
         }
+    }
+
+    #[test]
+    fn spec_005_006_007_package_root_byte_args_and_unbound_extern_cli() {
+        let virtual_fs = BTreeMap::from([
+            (
+                "ws/pkg/math.lam",
+                "\
+requires 0 < d
+proc safe_div(n: Int, d: Int) -> Int {
+  n / d
+}
+",
+            ),
+            (
+                "ws/cmd/app.lam",
+                "\
+import \"../pkg/math.lam\" exposing (safe_div);
+
+proc quarter(total: Int) -> Int {
+  safe_div(total, 4)
+}
+",
+            ),
+            (
+                "ws/cmd/escape.lam",
+                "\
+import \"../../outside.lam\" exposing (leak);
+proc f() -> Int { leak() }
+",
+            ),
+            (
+                "magic_parser.lam",
+                "\
+extern proc len_bytes(s: !Bytes) -> Int;
+extern proc get_byte(s: !Bytes, idx: Int) -> Int;
+
+ensures 0 <= result && result <= 255
+proc parse_lam_v1_flags(pkt: !Bytes) -> Int {
+  let magic = b\"LAM\\x01\";
+  assert len_bytes(magic) == 4;
+  if len_bytes(pkt) < 5 {
+    0
+  } else {
+    if get_byte(pkt, 0) == get_byte(magic, 0) && get_byte(pkt, 3) == get_byte(magic, 3) {
+      get_byte(pkt, 4)
+    } else {
+      0
+    }
+  }
+}
+",
+            ),
+            (
+                "frame_packet.lam",
+                "\
+extern proc alloc_buf() -> Buf;
+extern proc append_bytes(b: Buf / Buf, s: !Bytes) -> 1;
+extern proc append_int(b: Buf / Buf, x: Int) -> 1;
+extern proc freeze_buf(b: Buf) -> !Bytes;
+
+ensures len(result) == 5
+proc frame_v1_tag(tag: Int) -> !Bytes {
+  let b = alloc_buf();
+  append_bytes(~b, b\"LAM\\x01\");
+  append_int(~b, tag);
+  freeze_buf(b)
+}
+",
+            ),
+            (
+                "missing_host.lam",
+                "\
+extern proc tx_packet(pkt: !Bytes) -> 1;
+
+proc send_empty() -> 1 {
+  tx_packet(b\"PING\");
+}
+",
+            ),
+        ]);
+
+        let exec_v = |args: &[&str]| {
+            run_cli(args, |p| {
+                virtual_fs
+                    .get(p)
+                    .map(|s| (*s).to_string())
+                    .ok_or_else(|| format!("missing virtual file `{p}`"))
+            })
+        };
+
+        // 1. Spec 005 POS-03: `--package-root ws` normalizes `Span.file` & summary to `cmd/app.lam`
+        let ver_pkg = exec_v(&["verify", "ws/cmd/app.lam", "--package-root", "ws"]);
+        assert_eq!(ver_pkg.exit_code, 0, "{ver_pkg:?}");
+        assert_eq!(ver_pkg.stdout, "OK: verified cmd/app.lam (2 proc(s), 0 reactor(s))\n");
+
+        let run_pkg = exec_v(&[
+            "run",
+            "ws/cmd/app.lam",
+            "--package-root=ws",
+            "--entry",
+            "quarter",
+            "--arg",
+            "40",
+        ]);
+        assert_eq!(run_pkg.exit_code, 0, "{run_pkg:?}");
+        assert!(run_pkg.stdout.contains("outputs = [10]"));
+
+        // Entry outside `--package-root` -> exit code `2`; `..` import escape inside `.lam` -> exit code `1` (`E-IMPORT-INVALID-PATH`)!
+        let out_of_root = exec_v(&["check", "magic_parser.lam", "--package-root", "ws"]);
+        assert_eq!(out_of_root.exit_code, 2);
+        assert!(out_of_root.stderr.contains("lies outside `--package-root ws`"));
+
+        let esc_import = exec_v(&["check", "ws/cmd/escape.lam", "--package-root", "ws"]);
+        assert_eq!(esc_import.exit_code, 1);
+        assert!(esc_import.stdout.starts_with("FAIL [E-IMPORT-INVALID-PATH] cmd/escape.lam:1:8"));
+
+        // 2. Spec 006 POS-01 & POS-02: `--arg 'b"LAM\x01\x2a"'` and `b"LAM\x01\x7f"` output formatting (+ wide word fallback)
+        let run_magic = exec_v(&[
+            "run",
+            "magic_parser.lam",
+            "--entry",
+            "parse_lam_v1_flags",
+            "--arg",
+            "b\"LAM\\x01\\x2a\"",
+        ]);
+        assert_eq!(run_magic.exit_code, 0, "{run_magic:?}");
+        assert!(run_magic.stdout.contains("outputs = [42]"));
+        assert!(run_magic.stdout.contains("live_bufs = 0, frozen_bufs = 0, freed_bufs = 0"));
+
+        let run_frame = exec_v(&[
+            "run",
+            "frame_packet.lam",
+            "--entry",
+            "frame_v1_tag",
+            "--arg",
+            "127",
+        ]);
+        assert_eq!(run_frame.exit_code, 0, "{run_frame:?}");
+        assert!(run_frame.stdout.contains("outputs = [b\"LAM\\x01\\x7f\"]"));
+        assert!(run_frame.stdout.contains("live_bufs = 0, frozen_bufs = 1, freed_bufs = 0"));
+
+        let run_wide = exec_v(&[
+            "run",
+            "frame_packet.lam",
+            "--entry",
+            "frame_v1_tag",
+            "--arg",
+            "300",
+        ]);
+        assert_eq!(run_wide.exit_code, 0);
+        assert!(run_wide.stdout.contains("outputs = [!bytes[76, 65, 77, 1, 300]]"));
+
+        // Invalid `--arg b"\xGG"` -> exit code `2` CLI error
+        let bad_b_arg = exec_v(&[
+            "run",
+            "magic_parser.lam",
+            "--entry",
+            "parse_lam_v1_flags",
+            "--arg",
+            "b\"\\xGG\"",
+        ]);
+        assert_eq!(bad_b_arg.exit_code, 2);
+        assert!(bad_b_arg.stderr.starts_with("CLI ERROR: invalid `--arg b\"\\xGG\"`"));
+
+        // 3. Spec 007 NEG-01: `laminar verify` succeeds (`0`), while `laminar run` emits `E-FFI-UNBOUND-EXTERN` (`1`)!
+        let ver_ext = exec_v(&["verify", "missing_host.lam"]);
+        assert_eq!(ver_ext.exit_code, 0);
+
+        let run_ext = exec_v(&[
+            "run",
+            "missing_host.lam",
+            "--entry",
+            "send_empty",
+            "--diagnostics=json",
+        ]);
+        assert_eq!(run_ext.exit_code, 1, "{run_ext:?}");
+        assert!(run_ext.stderr.is_empty());
+        assert!(run_ext.stdout.starts_with("{\"code\":\"E-FFI-UNBOUND-EXTERN\""));
     }
 }

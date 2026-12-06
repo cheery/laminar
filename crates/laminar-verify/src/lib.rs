@@ -1364,4 +1364,565 @@ mod tests {
             .expect("BUG-001 pinned carrier-id branch join must verify and optimize cleanly");
         assert_linear_single_use_invariants(&opt);
     }
+
+    #[test]
+    fn spec006_pos_01_magic_header_parser_erases_assert_and_dead_len_bytes() {
+        let shared_bytes = PlainType::shared(PlainType::resource("Bytes"));
+        let lam_v1 = LpvmVal::bytes(b"LAM\x01".as_slice());
+
+        let inner_match = LpvmBody::switch_cmp(
+            vec![],
+            CmpOp::Eq,
+            LpvmVal::reg("ver_0"),
+            LpvmVal::reg("m3_0"),
+            LpvmBody::done(vec![LpvmGoal::PrimOp {
+                op: "get_byte".into(),
+                inputs: vec![LpvmVal::reg("pkt_0"), LpvmVal::IntLit(4)],
+                outputs: vec![TypedReg::new("out_0", PlainType::int())],
+            }]),
+            LpvmBody::done(vec![LpvmGoal::PrimOp {
+                op: "const_int".into(),
+                inputs: vec![LpvmVal::IntLit(0)],
+                outputs: vec![TypedReg::new("out_0", PlainType::int())],
+            }]),
+        );
+
+        let outer_match = LpvmBody::switch_cmp(
+            vec![
+                LpvmGoal::PrimOp {
+                    op: "get_byte".into(),
+                    inputs: vec![LpvmVal::reg("magic_0"), LpvmVal::IntLit(0)],
+                    outputs: vec![TypedReg::new("m0_0", PlainType::int())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "get_byte".into(),
+                    inputs: vec![LpvmVal::reg("pkt_0"), LpvmVal::IntLit(0)],
+                    outputs: vec![TypedReg::new("p0_0", PlainType::int())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "get_byte".into(),
+                    inputs: vec![LpvmVal::reg("pkt_0"), LpvmVal::IntLit(3)],
+                    outputs: vec![TypedReg::new("ver_0", PlainType::int())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "get_byte".into(),
+                    inputs: vec![LpvmVal::reg("magic_0"), LpvmVal::IntLit(3)],
+                    outputs: vec![TypedReg::new("m3_0", PlainType::int())],
+                },
+            ],
+            CmpOp::Eq,
+            LpvmVal::reg("p0_0"),
+            LpvmVal::reg("m0_0"),
+            inner_match,
+            LpvmBody::done(vec![LpvmGoal::PrimOp {
+                op: "const_int".into(),
+                inputs: vec![LpvmVal::IntLit(0)],
+                outputs: vec![TypedReg::new("out_0", PlainType::int())],
+            }]),
+        );
+
+        let parse_proc = LpvmProc::new(
+            "parse_lam_v1_flags",
+            vec![TypedReg::new("pkt_0", shared_bytes.clone())],
+            vec![TypedReg::new("out_0", PlainType::int())],
+            LpvmBody::switch_cmp(
+                vec![
+                    LpvmGoal::PrimOp {
+                        op: "const_bytes".into(),
+                        inputs: vec![lam_v1.clone()],
+                        outputs: vec![TypedReg::new("magic_0", shared_bytes.clone())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "len_bytes".into(),
+                        inputs: vec![LpvmVal::reg("magic_0")],
+                        outputs: vec![TypedReg::new("n_0", PlainType::int())],
+                    },
+                    LpvmGoal::AssertCmp {
+                        op: CmpOp::Eq,
+                        lhs: LpvmVal::reg("n_0"),
+                        rhs: LpvmVal::IntLit(4),
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "len_bytes".into(),
+                        inputs: vec![LpvmVal::reg("pkt_0")],
+                        outputs: vec![TypedReg::new("plen_0", PlainType::int())],
+                    },
+                ],
+                CmpOp::Lt,
+                LpvmVal::reg("plen_0"),
+                LpvmVal::IntLit(5),
+                LpvmBody::done(vec![LpvmGoal::PrimOp {
+                    op: "const_int".into(),
+                    inputs: vec![LpvmVal::IntLit(0)],
+                    outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                }]),
+                outer_match,
+            ),
+        )
+        .with_contracts(ProcContracts {
+            requires: vec![],
+            ensures: vec![
+                atom(CmpOp::Le, cst(0), var("out_0")),
+                atom(CmpOp::Le, var("out_0"), cst(255)),
+            ],
+            decreases: None,
+        });
+
+        let opt = verify_and_optimize(
+            &LpvmModule {
+                procs: vec![parse_proc],
+            },
+            &["parse_lam_v1_flags"],
+        )
+        .expect("POS-01 magic parser must verify and optimize");
+        assert_linear_single_use_invariants(&opt);
+
+        // `assert_cmp` and dead `len_bytes(magic_0 ; n_0)` are erased, while `const_bytes`
+        // and `len_bytes(pkt_0 ; plen_0)` remain!
+        assert_eq!(opt.procs[0].body.goals.len(), 2);
+        assert!(matches!(
+            &opt.procs[0].body.goals[0],
+            LpvmGoal::PrimOp { op, .. } if op == "const_bytes"
+        ));
+        assert!(matches!(
+            &opt.procs[0].body.goals[1],
+            LpvmGoal::PrimOp { op, inputs, .. }
+                if op == "len_bytes" && inputs == &[LpvmVal::reg("pkt_0")]
+        ));
+
+        // Full `DCE-PureGoal` collapse (`specs/006` §4.3.2): when `hdr_0` has no remaining
+        // consumers after assertion erasure, both `len_bytes` and `const_bytes` disappear!
+        let compile_time_only = LpvmProc::new(
+            "check_hdr_only",
+            vec![],
+            vec![TypedReg::new("out_0", PlainType::int())],
+            LpvmBody::done(vec![
+                LpvmGoal::PrimOp {
+                    op: "const_bytes".into(),
+                    inputs: vec![lam_v1],
+                    outputs: vec![TypedReg::new("hdr_0", shared_bytes)],
+                },
+                LpvmGoal::PrimOp {
+                    op: "len_bytes".into(),
+                    inputs: vec![LpvmVal::reg("hdr_0")],
+                    outputs: vec![TypedReg::new("n_0", PlainType::int())],
+                },
+                LpvmGoal::AssertCmp {
+                    op: CmpOp::Eq,
+                    lhs: LpvmVal::reg("n_0"),
+                    rhs: LpvmVal::IntLit(4),
+                },
+                LpvmGoal::PrimOp {
+                    op: "const_int".into(),
+                    inputs: vec![LpvmVal::IntLit(0)],
+                    outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                },
+            ]),
+        );
+        let opt_only = verify_and_optimize(
+            &LpvmModule {
+                procs: vec![compile_time_only],
+            },
+            &["check_hdr_only"],
+        )
+        .expect("compile-time byte length check must verify");
+        assert_eq!(opt_only.procs[0].body.goals.len(), 1);
+        assert!(matches!(
+            &opt_only.procs[0].body.goals[0],
+            LpvmGoal::PrimOp { op, .. } if op == "const_int"
+        ));
+    }
+
+    #[test]
+    fn spec006_pos_02_packet_framer_and_three_measure_append_bytes_projections() {
+        let buf = PlainType::resource("Buf");
+        let shared_bytes = PlainType::shared(PlainType::resource("Bytes"));
+
+        // 1. `POS-02`: 5-slot packet framer (`alloc_buf()` + `append_bytes` + `append_int` + `freeze_buf`)
+        let frame_v1 = LpvmProc::new(
+            "frame_v1_tag",
+            vec![TypedReg::new("tag_0", PlainType::int())],
+            vec![TypedReg::new("out_0", shared_bytes.clone())],
+            LpvmBody::done(vec![
+                LpvmGoal::Call {
+                    callee: "alloc_buf".into(),
+                    inputs: vec![],
+                    outputs: vec![TypedReg::new("b_0", buf.clone())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "const_bytes".into(),
+                    inputs: vec![LpvmVal::bytes(b"LAM\x01".as_slice())],
+                    outputs: vec![TypedReg::new("bytes_0", shared_bytes.clone())],
+                },
+                LpvmGoal::Call {
+                    callee: "append_bytes".into(),
+                    inputs: vec![LpvmVal::reg("b_0"), LpvmVal::reg("bytes_0")],
+                    outputs: vec![TypedReg::new("b_1", buf.clone())],
+                },
+                LpvmGoal::Call {
+                    callee: "append_int".into(),
+                    inputs: vec![LpvmVal::reg("b_1"), LpvmVal::reg("tag_0")],
+                    outputs: vec![TypedReg::new("b_2", buf.clone())],
+                },
+                LpvmGoal::Call {
+                    callee: "freeze_buf".into(),
+                    inputs: vec![LpvmVal::reg("b_2")],
+                    outputs: vec![TypedReg::new("out_0", shared_bytes.clone())],
+                },
+            ]),
+        )
+        .with_contracts(ProcContracts {
+            requires: vec![
+                atom(CmpOp::Le, cst(0), var("tag_0")),
+                atom(CmpOp::Le, var("tag_0"), cst(255)),
+            ],
+            ensures: vec![atom(CmpOp::Eq, meas("len", "out_0"), cst(5))],
+            decreases: None,
+        });
+
+        // 2. Arity-1 `alloc_buf(seed_0 ; b_0)` -> `len(b_0) == 1` + 4-byte literal -> `len == 5`
+        let seeded_frame = LpvmProc::new(
+            "seeded_frame",
+            vec![TypedReg::new("seed_0", PlainType::int())],
+            vec![TypedReg::new("out_0", shared_bytes.clone())],
+            LpvmBody::done(vec![
+                LpvmGoal::PrimOp {
+                    op: "alloc_buf".into(),
+                    inputs: vec![LpvmVal::reg("seed_0")],
+                    outputs: vec![TypedReg::new("b_0", buf.clone())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "const_bytes".into(),
+                    inputs: vec![LpvmVal::bytes(b"LAM\x01".as_slice())],
+                    outputs: vec![TypedReg::new("hdr_0", shared_bytes.clone())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "append_bytes".into(),
+                    inputs: vec![LpvmVal::reg("b_0"), LpvmVal::reg("hdr_0")],
+                    outputs: vec![TypedReg::new("b_1", buf.clone())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "freeze_buf".into(),
+                    inputs: vec![LpvmVal::reg("b_1")],
+                    outputs: vec![TypedReg::new("out_0", shared_bytes.clone())],
+                },
+            ]),
+        )
+        .with_contracts(ProcContracts {
+            requires: vec![],
+            ensures: vec![atom(CmpOp::Eq, meas("len", "out_0"), cst(5))],
+            decreases: None,
+        });
+
+        // 3. Symbolic `b_0 : Buf` + static literal `len(hdr_0) == 4` (`specs/006` §4.2 Case A):
+        //    proves `len(b_1) == len(b_0) + 4` even when `len(b_0)` is completely symbolic!
+        let symbolic_buf_plus_lit = LpvmProc::new(
+            "append_magic_suffix",
+            vec![TypedReg::new("b_0", buf.clone())],
+            vec![TypedReg::new("b_1", buf.clone())],
+            LpvmBody::done(vec![
+                LpvmGoal::PrimOp {
+                    op: "const_bytes".into(),
+                    inputs: vec![LpvmVal::bytes(b"LAM\x01".as_slice())],
+                    outputs: vec![TypedReg::new("hdr_0", shared_bytes.clone())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "append_bytes".into(),
+                    inputs: vec![LpvmVal::reg("b_0"), LpvmVal::reg("hdr_0")],
+                    outputs: vec![TypedReg::new("b_1", buf.clone())],
+                },
+            ]),
+        )
+        .with_contracts(ProcContracts {
+            requires: vec![],
+            ensures: vec![atom(
+                CmpOp::Eq,
+                meas("len", "b_1"),
+                LinTerm::MeasureOffset {
+                    measure: "len".into(),
+                    reg: "b_0".into(),
+                    offset: 4,
+                },
+            )],
+            decreases: None,
+        });
+
+        // 4. Empty `alloc_buf( ; b_0)` + symbolic `s_0 : !Bytes` (`specs/006` §4.2 Case B) + `eq_bytes`:
+        //    proves `len(out_0) == len(s_0)` and `0 <= eq_0 <= 1` + retains dead-output `freeze_buf` (`EffectRoot`)!
+        let clone_and_compare = LpvmProc::new(
+            "clone_and_compare",
+            vec![
+                TypedReg::new("s_0", shared_bytes.clone()),
+                TypedReg::new("extra_0", buf.clone()),
+            ],
+            vec![
+                TypedReg::new("out_0", shared_bytes.clone()),
+                TypedReg::new("eq_0", PlainType::bool_ty()),
+            ],
+            LpvmBody::done(vec![
+                LpvmGoal::PrimOp {
+                    op: "freeze_buf".into(),
+                    inputs: vec![LpvmVal::reg("extra_0")],
+                    outputs: vec![TypedReg::new("unused_frozen_0", shared_bytes.clone())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "alloc_buf".into(),
+                    inputs: vec![],
+                    outputs: vec![TypedReg::new("b_0", buf.clone())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "append_bytes".into(),
+                    inputs: vec![LpvmVal::reg("b_0"), LpvmVal::reg("s_0")],
+                    outputs: vec![TypedReg::new("b_1", buf)],
+                },
+                LpvmGoal::PrimOp {
+                    op: "freeze_buf".into(),
+                    inputs: vec![LpvmVal::reg("b_1")],
+                    outputs: vec![TypedReg::new("out_0", shared_bytes)],
+                },
+                LpvmGoal::PrimOp {
+                    op: "eq_bytes".into(),
+                    inputs: vec![LpvmVal::reg("out_0"), LpvmVal::reg("s_0")],
+                    outputs: vec![TypedReg::new("eq_0", PlainType::bool_ty())],
+                },
+            ]),
+        )
+        .with_contracts(ProcContracts {
+            requires: vec![],
+            ensures: vec![
+                atom(CmpOp::Eq, meas("len", "out_0"), meas("len", "s_0")),
+                atom(CmpOp::Le, cst(0), var("eq_0")),
+                atom(CmpOp::Le, var("eq_0"), cst(1)),
+            ],
+            decreases: None,
+        });
+
+        let module = LpvmModule {
+            procs: vec![
+                frame_v1,
+                seeded_frame,
+                symbolic_buf_plus_lit,
+                clone_and_compare,
+            ],
+        };
+        let opt = verify_and_optimize(
+            &module,
+            &[
+                "frame_v1_tag",
+                "seeded_frame",
+                "append_magic_suffix",
+                "clone_and_compare",
+            ],
+        )
+        .expect("POS-02 and 3-measure append_bytes cases must verify and optimize");
+        assert_linear_single_use_invariants(&opt);
+
+        // Confirm `freeze_buf(extra_0 ; unused_frozen_0)` was retained by `DCE-EffectRoot`!
+        let opt_clone = opt
+            .procs
+            .iter()
+            .find(|p| p.name == "clone_and_compare")
+            .expect("clone_and_compare present");
+        assert!(opt_clone.body.goals.iter().any(|g| matches!(
+            g,
+            LpvmGoal::PrimOp { op, inputs, .. }
+                if op == "freeze_buf" && inputs == &[LpvmVal::reg("extra_0")]
+        )));
+    }
+
+    #[test]
+    fn spec006_pos_03_png_signature_escape_length_and_dead_get_byte_erasure() {
+        let shared_bytes = PlainType::shared(PlainType::resource("Bytes"));
+        let png_bytes = LpvmVal::bytes(b"\x89PNG\r\n\x1a\n".as_slice());
+        assert_eq!(png_bytes.as_bytes().expect("bytes").len(), 8);
+
+        let verify_png = LpvmProc::new(
+            "verify_png_signature",
+            vec![],
+            vec![TypedReg::new("out_0", PlainType::int())],
+            LpvmBody::done(vec![
+                LpvmGoal::PrimOp {
+                    op: "const_bytes".into(),
+                    inputs: vec![png_bytes],
+                    outputs: vec![TypedReg::new("sig_0", shared_bytes)],
+                },
+                LpvmGoal::PrimOp {
+                    op: "get_byte".into(),
+                    inputs: vec![LpvmVal::reg("sig_0"), LpvmVal::IntLit(0)],
+                    outputs: vec![TypedReg::new("first_0", PlainType::int())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "get_byte".into(),
+                    inputs: vec![LpvmVal::reg("sig_0"), LpvmVal::IntLit(6)],
+                    outputs: vec![TypedReg::new("dos_eof_0", PlainType::int())],
+                },
+                LpvmGoal::AssertCmp {
+                    op: CmpOp::Ge,
+                    lhs: LpvmVal::reg("first_0"),
+                    rhs: LpvmVal::IntLit(0),
+                },
+                LpvmGoal::AssertCmp {
+                    op: CmpOp::Le,
+                    lhs: LpvmVal::reg("dos_eof_0"),
+                    rhs: LpvmVal::IntLit(255),
+                },
+                LpvmGoal::PrimOp {
+                    op: "len_bytes".into(),
+                    inputs: vec![LpvmVal::reg("sig_0")],
+                    outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                },
+            ]),
+        )
+        .with_contracts(ProcContracts {
+            requires: vec![],
+            ensures: vec![atom(CmpOp::Eq, var("out_0"), cst(8))],
+            decreases: None,
+        });
+
+        let opt = verify_and_optimize(
+            &LpvmModule {
+                procs: vec![verify_png],
+            },
+            &["verify_png_signature"],
+        )
+        .expect("POS-03 PNG signature check must verify");
+        assert_linear_single_use_invariants(&opt);
+
+        // Both assertions and both now-dead `get_byte` calls must be erased!
+        assert_eq!(opt.procs[0].body.goals.len(), 2);
+        assert!(matches!(
+            &opt.procs[0].body.goals[0],
+            LpvmGoal::PrimOp { op, .. } if op == "const_bytes"
+        ));
+        assert!(matches!(
+            &opt.procs[0].body.goals[1],
+            LpvmGoal::PrimOp { op, .. } if op == "len_bytes"
+        ));
+    }
+
+    #[test]
+    fn spec006_neg_02_and_neg_04_get_byte_bounds_and_entry_witnesses() {
+        let shared_bytes = PlainType::shared(PlainType::resource("Bytes"));
+
+        // 1. `NEG-02`: Off-by-one constant index `4` on `b"LAM\x01"` (`len == 4`)
+        let neg_02 = LpvmProc::new(
+            "read_past_magic",
+            vec![],
+            vec![TypedReg::new("out_0", PlainType::int())],
+            LpvmBody::done(vec![
+                LpvmGoal::PrimOp {
+                    op: "const_bytes".into(),
+                    inputs: vec![LpvmVal::bytes(b"LAM\x01".as_slice())],
+                    outputs: vec![TypedReg::new("hdr_0", shared_bytes.clone())],
+                },
+                LpvmGoal::Call {
+                    callee: "get_byte".into(),
+                    inputs: vec![LpvmVal::reg("hdr_0"), LpvmVal::IntLit(4)],
+                    outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                },
+            ]),
+        )
+        .with_span(Span::point("hdr_off_by_one.lam", 3, 1));
+
+        let errs_02 = verify_module(&LpvmModule {
+            procs: vec![neg_02],
+        })
+        .expect_err("NEG-02 off-by-one get_byte must fail");
+        assert_eq!(errs_02.len(), 1);
+        assert_eq!(errs_02[0].code, ERR_PRECOND_UNMET);
+        assert_eq!(errs_02[0].location, Span::point("hdr_off_by_one.lam", 3, 1));
+        assert!(
+            errs_02[0].violation.contains("4 < len(hdr_0)")
+                && errs_02[0].violation.contains("entry witness `()`"),
+            "unexpected NEG-02 violation: {}",
+            errs_02[0].violation
+        );
+
+        // Direct immediate `LpvmVal::Bytes` operand substitution also catches out-of-bounds:
+        let direct_imm_bad = LpvmProc::new(
+            "read_direct_imm_past",
+            vec![],
+            vec![TypedReg::new("out_0", PlainType::int())],
+            LpvmBody::done(vec![LpvmGoal::PrimOp {
+                op: "get_byte".into(),
+                inputs: vec![LpvmVal::bytes(b"LAM\x01".as_slice()), LpvmVal::IntLit(4)],
+                outputs: vec![TypedReg::new("out_0", PlainType::int())],
+            }]),
+        );
+        let errs_imm = verify_module(&LpvmModule {
+            procs: vec![direct_imm_bad],
+        })
+        .expect_err("direct immediate Bytes out-of-bounds must fail");
+        assert_eq!(errs_imm[0].code, ERR_PRECOND_UNMET);
+
+        // 2. `NEG-04`: Unchecked dynamic slice index (`requires 0 <= idx_0`, missing `idx_0 < len(pkt_0)`)
+        let neg_04 = LpvmProc::new(
+            "read_dynamic_octet",
+            vec![
+                TypedReg::new("pkt_0", shared_bytes.clone()),
+                TypedReg::new("idx_0", PlainType::int()),
+            ],
+            vec![TypedReg::new("out_0", PlainType::int())],
+            LpvmBody::done(vec![LpvmGoal::Call {
+                callee: "get_byte".into(),
+                inputs: vec![LpvmVal::reg("pkt_0"), LpvmVal::reg("idx_0")],
+                outputs: vec![TypedReg::new("out_0", PlainType::int())],
+            }]),
+        )
+        .with_span(Span::new("unchecked_pkt_idx.lam", 4, 1, 6, 2))
+        .with_contracts(ProcContracts {
+            requires: vec![atom(CmpOp::Le, cst(0), var("idx_0"))],
+            ensures: vec![],
+            decreases: None,
+        });
+
+        let errs_04 = verify_module(&LpvmModule {
+            procs: vec![neg_04],
+        })
+        .expect_err("NEG-04 unchecked dynamic get_byte must fail");
+        assert_eq!(errs_04.len(), 1);
+        assert_eq!(errs_04[0].code, ERR_PRECOND_UNMET);
+        assert!(
+            errs_04[0].violation.contains("idx_0 < len(pkt_0)")
+                && errs_04[0]
+                    .violation
+                    .contains("entry witness `idx_0 = 0, len(pkt_0) = 0`"),
+            "unexpected NEG-04 violation: {}",
+            errs_04[0].violation
+        );
+
+        // 3. Backward `append_bytes` singleton sum refinement (`len(b_1) == 3` => `len(b_0) + len(s_0) == 3`)
+        let buf = PlainType::resource("Buf");
+        let bad_append_post = LpvmProc::new(
+            "forbid_len_three",
+            vec![
+                TypedReg::new("b_0", buf.clone()),
+                TypedReg::new("s_0", shared_bytes),
+            ],
+            vec![TypedReg::new("b_1", buf)],
+            LpvmBody::done(vec![LpvmGoal::PrimOp {
+                op: "append_bytes".into(),
+                inputs: vec![LpvmVal::reg("b_0"), LpvmVal::reg("s_0")],
+                outputs: vec![TypedReg::new("b_1", PlainType::resource("Buf"))],
+            }]),
+        )
+        .with_contracts(ProcContracts {
+            requires: vec![],
+            ensures: vec![atom(CmpOp::Ne, meas("len", "b_1"), cst(3))],
+            decreases: None,
+        });
+
+        let errs_append = verify_module(&LpvmModule {
+            procs: vec![bad_append_post],
+        })
+        .expect_err("append_bytes can produce len == 3");
+        assert_eq!(errs_append[0].code, ERR_POSTCOND_UNMET);
+        assert!(
+            errs_append[0]
+                .violation
+                .contains("len(b_0) = 0, len(s_0) = 3"),
+            "unexpected backward append_bytes witness: {}",
+            errs_append[0].violation
+        );
+    }
 }

@@ -12,22 +12,6 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Ready
 
-### C-016: Implement `b"..." : !Bytes` IR, `λ_F⁰` `T-Bytes` typing, and `Oct_≠` length axioms
-
-- **depends_on**: C-014
-- **owns**: crates/laminar-core/, crates/laminar-flow/, crates/laminar-verify/
-- **because**: Mechanizes `LpvmVal::Bytes`, `const_bytes` lowering, `!Bytes` length seeding (`len(s_0) == k`), and 3-measure `append_bytes` projection (`specs/006-byte-literals.md` §2–§4).
-- **postcondition**: `laminar-core`, `laminar-flow`, and `laminar-verify` pass all `006` positive/negative typing, `Oct_≠` bounds, and `DCE-PureGoal` collapse tests.
-- **verify**: `cargo test --offline -p laminar-core -p laminar-flow -p laminar-verify`
-
-### C-017: Implement bounded `physical action` `capacity` and static `A_P` scheduling rules
-
-- **depends_on**: C-015
-- **owns**: crates/laminar-reactor/
-- **because**: Enforces `capacity >= 1` on `physical action`s (`E-REACTOR-INVALID-CAPACITY`), forbids internal `schedule(~p, ...)` on `A_P` (`E-REACTOR-PHYSICAL-SCHEDULE`), and refines `EventQueue::try_push_physical` policies (`specs/007-host-ffi.md` §3–§4).
-- **postcondition**: `laminar-reactor` passes all `007` static ownership/capacity rejections and bounded `EventQueue` physical ingress unit tests.
-- **verify**: `cargo test --offline -p laminar-reactor`
-
 ### C-018: Implement `laminar-lpvm` `!Bytes` builtins, capability-safe `HostRegistry`, and linear ledger checks
 
 - **depends_on**: C-015, C-016
@@ -62,6 +46,8 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Done
 
+- `C-017`: Implement `crates/laminar-reactor/` bounded `physical action` `capacity` (`DEFAULT_PHYSICAL_CAPACITY`), `E-REACTOR-INVALID-CAPACITY`, `E-REACTOR-PHYSICAL-SCHEDULE`, `PushOutcome`, and `clamp_physical_floor` (`25/25` tests, `2026-12-06`).
+- `C-016`: Implement `LpvmVal::Bytes`, `λ_F⁰` `T-Bytes` typing & `const_bytes` lowering, and `Oct_≠` `!Bytes` length seeding + 3-measure `append_bytes` projection across `laminar-{core,flow,verify}` (`60/60` tests, `2026-12-06`).
 - `C-015`: Specify capability-safe safe-Rust host FFI bindings (`HostRegistry`, `HostCallCtx`, `Extern-Effect-Default`) and bounded `physical action` ingress (`PushOutcome`, `ShutdownMode`) in `specs/007-host-ffi.md` (`2026-12-06`).
 - `C-014`: Specify immutable byte-slice literals (`b"..." : !Bytes`), companion `!Bytes` primitives, and static `Oct_≠` `len` seeding in `specs/006-byte-literals.md` (`2026-12-06`).
 - `C-013`: Specify multi-file `.lam` module imports (`import "..." exposing (...);`), `package_root`-confined 3-color DFS DAGs (`G_mod`), and prefix-free symbol linking in `specs/005-module-imports.md` (`2026-12-06`).

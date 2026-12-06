@@ -124,6 +124,7 @@ pub enum TypedExprKind {
     Unit,
     Int(i64),
     Bool(bool),
+    Bytes(Vec<u8>),
     Var {
         name: String,
         consumed: bool,
@@ -742,6 +743,10 @@ impl<'a> Checker<'a> {
             ExprKind::Unit => (PlainType::unit(), TypedExprKind::Unit),
             ExprKind::Int(v) => (PlainType::int(), TypedExprKind::Int(*v)),
             ExprKind::Bool(b) => (PlainType::bool_ty(), TypedExprKind::Bool(*b)),
+            ExprKind::Bytes(bytes) => (
+                PlainType::shared(PlainType::resource("Bytes")),
+                TypedExprKind::Bytes(bytes.clone()),
+            ),
 
             ExprKind::Var(name) => {
                 let consumer = self.current_consumer.clone();
@@ -2116,6 +2121,38 @@ impl<'a> Checker<'a> {
                 (ParamType::Flow(flow_ty), CallArg::Lens(lens_expr)) => {
                     let pending = self.synth_lens_get(lens_expr)?;
                     if pending.before_ty() != flow_ty.before {
+                        let shared_bytes = PlainType::shared(PlainType::resource("Bytes"));
+                        let buf_ty = PlainType::resource("Buf");
+                        if pending.before_ty() == shared_bytes
+                            && flow_ty.before == buf_ty
+                            && flow_ty.after == buf_ty
+                        {
+                            let lens_desc = describe_lens_short(lens_expr);
+                            let target_label = match &lens_expr.kind {
+                                LensExprKind::Var(v) => v.clone(),
+                                _ => lens_desc.clone(),
+                            };
+                            return Err(vec![Diagnostic::new(
+                                E_FLOW_TYPE_MISMATCH,
+                                lens_expr.span.clone(),
+                                format!(
+                                    "Argument {} (`{}`) of `{}` expects flow lens `{}`, but `{}` has immutable unrestricted type `!Bytes` (`!Bytes / !Bytes`).",
+                                    idx + 1,
+                                    lens_desc,
+                                    callee,
+                                    flow_ty,
+                                    target_label
+                                ),
+                            )
+                            .with_repairs([
+                                format!(
+                                    "Copy `{}` into a fresh linear `Buf` before mutating (`let b = alloc_buf(); append_bytes(~b, {}); ...; freeze_buf(b)`)",
+                                    target_label, target_label
+                                ),
+                                format!("pass a mutable `Buf` variable to `{}`", callee),
+                            ])
+                            .with_blind_spot(FLOW_BLIND_SPOT)]);
+                        }
                         return Err(vec![Diagnostic::new(
                             E_FLOW_TYPE_MISMATCH,
                             lens_expr.span.clone(),
@@ -3137,7 +3174,7 @@ fn collect_fv_expr(
     out: &mut BTreeMap<String, FvUse>,
 ) {
     match &expr.kind {
-        ExprKind::Unit | ExprKind::Int(_) | ExprKind::Bool(_) => {}
+        ExprKind::Unit | ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Bytes(_) => {}
         ExprKind::Var(name) => {
             if !bound.contains(name) {
                 record_fv(out, name, &expr.span, false);

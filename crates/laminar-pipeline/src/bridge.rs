@@ -363,6 +363,13 @@ fn bind_or_subst_val(
                 outputs: vec![out_reg],
             });
         }
+        LpvmVal::Bytes(bytes) => {
+            goals.push(LpvmGoal::PrimOp {
+                op: "const_bytes".to_string(),
+                inputs: vec![LpvmVal::Bytes(bytes)],
+                outputs: vec![out_reg],
+            });
+        }
     }
 }
 
@@ -2200,6 +2207,7 @@ fn eval_known_int(val: &LpvmVal, known_ints: &BTreeMap<String, i64>) -> Option<i
     match val {
         LpvmVal::IntLit(n) => Some(*n),
         LpvmVal::BoolLit(b) => Some(i64::from(*b)),
+        LpvmVal::Bytes(_) => None,
         LpvmVal::Reg(r) => known_ints.get(r).copied(),
     }
 }
@@ -2507,16 +2515,9 @@ pub fn build_pipeline_prim_registry(
     };
     let atom = |op: CmpOp, lhs: LinTerm, rhs: LinTerm| RelAtom { op, lhs, rhs };
 
-    // Linear finalizers producing unrestricted outputs (`!Bytes` / `Int`) must be
-    // `EffectRoot` so DCE never drops them when their unrestricted output is unused.
-    reg.register(PrimSpec {
-        name: "freeze_buf".into(),
-        inputs: vec!["b_0".into()],
-        outputs: vec!["bytes_0".into()],
-        requires: vec![],
-        ensures: vec![],
-        effect_class: PrimEffectClass::EffectRoot,
-    });
+    // Linear finalizer producing unrestricted `Int` must be `EffectRoot` so DCE
+    // never drops it when its unrestricted output is unused (`freeze_buf` is
+    // already registered with `EffectRoot` + length `ensures` in `with_builtins()`).
     reg.register(PrimSpec {
         name: "checksum_and_free".into(),
         inputs: vec!["b_0".into()],

@@ -1413,4 +1413,277 @@ mod tests {
         let errs_d = compile_module(&mod_swap_drop).expect_err("dropping displaced linear focus must fail");
         assert_eq!(errs_d[0].code, E_FLOW_UNCONSUMED_LINEAR);
     }
+
+    #[test]
+    fn spec006_t_bytes_duplication_shared_closure_and_const_bytes_lowering() {
+        let buf = PlainType::resource("Buf");
+        let shared_bytes = PlainType::shared(PlainType::resource("Bytes"));
+        let f = "spec006_pos.lam";
+
+        let externs = vec![
+            ExternProcDecl::plain("alloc_buf", vec![], buf.clone(), pt(f, 1, 1)),
+            ExternProcDecl::plain(
+                "append_bytes",
+                vec![
+                    ProcParam::borrow("b", buf.clone(), pt(f, 2, 26)),
+                    ProcParam::value("s", shared_bytes.clone(), pt(f, 2, 41)),
+                ],
+                PlainType::unit(),
+                pt(f, 2, 1),
+            ),
+            ExternProcDecl::plain(
+                "append_int",
+                vec![
+                    ProcParam::borrow("b", buf.clone(), pt(f, 3, 24)),
+                    ProcParam::value("x", PlainType::int(), pt(f, 3, 39)),
+                ],
+                PlainType::unit(),
+                pt(f, 3, 1),
+            ),
+            ExternProcDecl::plain(
+                "freeze_buf",
+                vec![ProcParam::value("b", buf.clone(), pt(f, 4, 24))],
+                shared_bytes.clone(),
+                pt(f, 4, 1),
+            ),
+            ExternProcDecl::plain(
+                "get_byte",
+                vec![
+                    ProcParam::value("s", shared_bytes.clone(), pt(f, 5, 22)),
+                    ProcParam::value("idx", PlainType::int(), pt(f, 5, 33)),
+                ],
+                PlainType::int(),
+                pt(f, 5, 1),
+            ),
+        ];
+
+        // 1. `POS-02`: `frame_v1_tag(tag: Int) -> !Bytes`
+        let frame_body = Expr::let_in(
+            "b",
+            Expr::call("alloc_buf", vec![], pt(f, 8, 13)),
+            Expr::let_in(
+                "_",
+                Expr::call(
+                    "append_bytes",
+                    vec![
+                        CallArg::Lens(LensExpr::var("b", pt(f, 9, 18))),
+                        CallArg::Val(Expr::bytes(b"LAM\x01".as_slice(), pt(f, 9, 22))),
+                    ],
+                    pt(f, 9, 5),
+                ),
+                Expr::let_in(
+                    "_",
+                    Expr::call(
+                        "append_int",
+                        vec![
+                            CallArg::Lens(LensExpr::var("b", pt(f, 10, 16))),
+                            CallArg::Val(Expr::var("tag", pt(f, 10, 20))),
+                        ],
+                        pt(f, 10, 5),
+                    ),
+                    Expr::call(
+                        "freeze_buf",
+                        vec![CallArg::Val(Expr::var("b", pt(f, 11, 16)))],
+                        pt(f, 11, 5),
+                    ),
+                    pt(f, 10, 5),
+                ),
+                pt(f, 9, 5),
+            ),
+            pt(f, 8, 5),
+        );
+
+        let frame_proc = FlowProcDecl::plain(
+            "frame_v1_tag",
+            vec![ProcParam::value("tag", PlainType::int(), pt(f, 7, 19))],
+            shared_bytes.clone(),
+            frame_body,
+            pt(f, 7, 1),
+        );
+
+        // 2. Zero-cleanup drop + unrestricted duplication + `!Fn(Int, Int)` shared closure capture
+        let shared_reader_body = Expr::let_in(
+            "_",
+            Expr::bytes(b"PING".as_slice(), pt(f, 15, 13)),
+            Expr::let_in(
+                "hdr",
+                Expr::bytes(b"LAM\x01".as_slice(), pt(f, 16, 15)),
+                Expr::let_in(
+                    "sum_first_two",
+                    Expr::bin_op(
+                        BinOp::Add,
+                        Expr::call(
+                            "get_byte",
+                            vec![
+                                CallArg::Val(Expr::var("hdr", pt(f, 17, 32))),
+                                CallArg::Val(Expr::int(0, pt(f, 17, 37))),
+                            ],
+                            pt(f, 17, 23),
+                        ),
+                        Expr::call(
+                            "get_byte",
+                            vec![
+                                CallArg::Val(Expr::var("hdr", pt(f, 17, 52))),
+                                CallArg::Val(Expr::int(1, pt(f, 17, 57))),
+                            ],
+                            pt(f, 17, 43),
+                        ),
+                        pt(f, 17, 23),
+                    ),
+                    Expr::let_in(
+                        "read_at",
+                        Expr::promote_shared(
+                            Expr::closure(
+                                "i",
+                                ParamType::value(PlainType::int()),
+                                PlainType::int(),
+                                Expr::call(
+                                    "get_byte",
+                                    vec![
+                                        CallArg::Val(Expr::var("hdr", pt(f, 18, 49))),
+                                        CallArg::Val(Expr::var("i", pt(f, 18, 54))),
+                                    ],
+                                    pt(f, 18, 40),
+                                ),
+                                pt(f, 18, 20),
+                            ),
+                            pt(f, 18, 19),
+                        ),
+                        Expr::bin_op(
+                            BinOp::Add,
+                            Expr::var("sum_first_two", pt(f, 19, 5)),
+                            Expr::bin_op(
+                                BinOp::Add,
+                                Expr::apply_closure(
+                                    Expr::var("read_at", pt(f, 19, 21)),
+                                    CallArg::Val(Expr::int(2, pt(f, 19, 29))),
+                                    pt(f, 19, 21),
+                                ),
+                                Expr::apply_closure(
+                                    Expr::var("read_at", pt(f, 19, 34)),
+                                    CallArg::Val(Expr::int(3, pt(f, 19, 42))),
+                                    pt(f, 19, 34),
+                                ),
+                                pt(f, 19, 21),
+                            ),
+                            pt(f, 19, 5),
+                        ),
+                        pt(f, 18, 5),
+                    ),
+                    pt(f, 17, 5),
+                ),
+                pt(f, 16, 5),
+            ),
+            pt(f, 15, 5),
+        );
+
+        let reader_proc = FlowProcDecl::plain(
+            "sum_header_via_shared_clos",
+            vec![],
+            PlainType::int(),
+            shared_reader_body,
+            pt(f, 14, 1),
+        );
+
+        let module = FlowModule::new(externs, vec![frame_proc, reader_proc]);
+        let lpvm = compile_module(&module).expect("spec006 T-Bytes module must compile");
+        verify_lpvm_invariants(&lpvm).expect("LPVM_L invariants must hold");
+
+        let frame_ir = lpvm
+            .procs
+            .iter()
+            .find(|p| p.name == "frame_v1_tag")
+            .expect("frame_v1_tag present");
+        assert_eq!(
+            frame_ir.to_string(),
+            concat!(
+                "frame_v1_tag(tag_0 : Int ; out_0 : !Bytes) <-\n",
+                "  alloc_buf(; b_0 : Buf),\n",
+                "  const_bytes(b\"LAM\\x01\" ; bytes_0 : !Bytes),\n",
+                "  append_bytes(b_0, bytes_0 ; b_1 : Buf),\n",
+                "  append_int(b_1, tag_0 ; b_2 : Buf),\n",
+                "  freeze_buf(b_2 ; out_0 : !Bytes)."
+            )
+        );
+
+        let reader_ir = lpvm
+            .procs
+            .iter()
+            .find(|p| p.name == "sum_header_via_shared_clos")
+            .expect("sum_header_via_shared_clos present");
+        let reader_text = reader_ir.to_string();
+        assert!(reader_text.contains("const_bytes(b\"LAM\\x01\" ; hdr_0 : !Bytes)"));
+    }
+
+    #[test]
+    fn spec006_neg_03_mutate_bytes_via_buf_lens_and_type_mismatch() {
+        let buf = PlainType::resource("Buf");
+        let shared_bytes = PlainType::shared(PlainType::resource("Bytes"));
+        let f = "mutate_bytes.lam";
+
+        let externs = vec![ExternProcDecl::plain(
+            "set_buf",
+            vec![
+                ProcParam::borrow("b", buf.clone(), pt(f, 1, 21)),
+                ProcParam::value("idx", PlainType::int(), pt(f, 1, 33)),
+                ProcParam::value("val", PlainType::int(), pt(f, 1, 43)),
+            ],
+            PlainType::unit(),
+            pt(f, 1, 1),
+        )];
+
+        // 1. `NEG-03`: passing `~hdr` (`hdr : !Bytes`) to `set_buf(b: Buf / Buf, ...)`
+        let mod_neg03 = FlowModule::new(
+            externs,
+            vec![FlowProcDecl::plain(
+                "overwrite_literal",
+                vec![],
+                shared_bytes,
+                Expr::let_in(
+                    "hdr",
+                    Expr::bytes(b"LAM\x01".as_slice(), pt(f, 4, 15)),
+                    Expr::let_in(
+                        "_",
+                        Expr::call(
+                            "set_buf",
+                            vec![
+                                CallArg::Lens(LensExpr::var("hdr", pt(f, 5, 11))),
+                                CallArg::Val(Expr::int(0, pt(f, 5, 17))),
+                                CallArg::Val(Expr::int(88, pt(f, 5, 20))),
+                            ],
+                            pt(f, 5, 3),
+                        ),
+                        Expr::var("hdr", pt(f, 6, 3)),
+                        pt(f, 5, 3),
+                    ),
+                    pt(f, 4, 3),
+                ),
+                pt(f, 3, 1),
+            )],
+        );
+
+        let errs = compile_module(&mod_neg03).expect_err("NEG-03 mutating !Bytes as Buf / Buf must fail");
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].code, E_FLOW_TYPE_MISMATCH);
+        assert_eq!(errs[0].location, pt(f, 5, 11));
+        assert!(errs[0].violation.contains("Buf / Buf"));
+        assert!(errs[0].violation.contains("!Bytes"));
+        assert!(errs[0].repair[0].contains("append_bytes(~b, hdr)"));
+
+        // 2. Checking `b"LAM\x01"` directly against `Buf` or `Int` fails with `E-FLOW-TYPE-MISMATCH`
+        for bad_ret in [buf, PlainType::int()] {
+            let mod_bad_ret = FlowModule::new(
+                vec![],
+                vec![FlowProcDecl::plain(
+                    "wrong_ret",
+                    vec![],
+                    bad_ret,
+                    Expr::bytes(b"LAM\x01".as_slice(), pt(f, 2, 3)),
+                    pt(f, 1, 1),
+                )],
+            );
+            let errs_ret = compile_module(&mod_bad_ret).expect_err("Bytes literal != Buf / Int");
+            assert_eq!(errs_ret[0].code, E_FLOW_TYPE_MISMATCH);
+        }
+    }
 }

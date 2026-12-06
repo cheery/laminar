@@ -20,14 +20,17 @@ pub use causality::{
     CausalitySchedule, DepEdgeKind, DepNode, FeedthroughMap, ScheduledReaction,
     CAUSALITY_BLIND_SPOT, CAUSALITY_CYCLE_CODE,
 };
-pub use lower::{actq_type, lower_to_lpvm, maybe_type, EventQueue, ScheduleOutcome};
+pub use lower::{
+    actq_type, clamp_physical_floor, lower_to_lpvm, maybe_type, EventQueue, PushOutcome,
+    ScheduleOutcome,
+};
 pub use model::{
     flatten_hierarchy, AccessKind, ActionCapBinding, ActionDecl, ActionInstance, ActionNodeId,
     ActionOrigin, ChildDecl, Connection, EffectBinding, FlattenedHierarchy, InstanceId,
-    PortDirection, PortInstance, PortNodeId, PortDecl, PortRef, Priority, ReactionBlock,
+    PortDecl, PortDirection, PortInstance, PortNodeId, PortRef, Priority, ReactionBlock,
     ReactionBody, ReactionDecl, ReactionEnd, ReactionInstance, ReactionNodeId, ReactionOp,
     ReactionTarget, ReactorDecl, ReactorInstance, ReactorModule, SourceBinding, SpacingPolicy,
-    StateDecl, Tag, TriggerBinding, TriggerRef, WireInstance,
+    StateDecl, Tag, TriggerBinding, TriggerRef, WireInstance, DEFAULT_PHYSICAL_CAPACITY,
 };
 pub use ownership::{check_ownership, codes, OwnershipSummary, ReaderKind, ResolvedReader};
 

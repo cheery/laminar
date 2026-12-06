@@ -88,6 +88,8 @@ pub enum ExprKind {
     Int(i64),
     /// Boolean literal of type `Bool`.
     Bool(bool),
+    /// Immutable byte-slice literal `b"..."` of unrestricted type `!Bytes` (`specs/006` §2).
+    Bytes(Vec<u8>),
     /// Variable reference `x` (`Flow-Var`: consumes linear `x ↦ x†`, preserves unrestricted `x`).
     Var(String),
     /// Binary scalar operation `lhs op rhs`.
@@ -367,6 +369,10 @@ impl Expr {
 
     pub fn bool_lit(val: bool, span: Span) -> Self {
         Self::new(ExprKind::Bool(val), span)
+    }
+
+    pub fn bytes(bytes: impl Into<Vec<u8>>, span: Span) -> Self {
+        Self::new(ExprKind::Bytes(bytes.into()), span)
     }
 
     pub fn var(name: impl Into<String>, span: Span) -> Self {

@@ -1732,6 +1732,7 @@ fn val_type(val: &LpvmVal, defs: &[RegDef], env: &HashMap<String, usize>) -> Opt
     match val {
         LpvmVal::IntLit(_) => Some(PlainType::int()),
         LpvmVal::BoolLit(_) => Some(PlainType::bool_ty()),
+        LpvmVal::Bytes(_) => Some(crate::prim::frozen_bytes_type()),
         LpvmVal::Reg(name) => reg_type(name, defs, env).cloned(),
     }
 }

@@ -292,6 +292,85 @@ impl PrimRegistry {
             ensures: vec![],
             effect_class: PrimEffectClass::Pure,
         });
+
+        // Verified `!Bytes` & companion `Buf` primitives (`specs/006-byte-literals.md` §3.3)
+        self.register(PrimSpec {
+            name: "const_bytes".into(),
+            inputs: vec!["lit_0".into()],
+            outputs: vec!["s_0".into()],
+            requires: vec![],
+            ensures: vec![atom(CmpOp::Le, cst(0), meas("len", "s_0"))],
+            effect_class: PrimEffectClass::Pure,
+        });
+        self.register(PrimSpec {
+            name: "len_bytes".into(),
+            inputs: vec!["s_0".into()],
+            outputs: vec!["n_0".into()],
+            requires: vec![],
+            ensures: vec![
+                atom(CmpOp::Eq, var("n_0"), meas("len", "s_0")),
+                atom(CmpOp::Le, cst(0), meas("len", "s_0")),
+            ],
+            effect_class: PrimEffectClass::Pure,
+        });
+        self.register(PrimSpec {
+            name: "get_byte".into(),
+            inputs: vec!["s_0".into(), "i_0".into()],
+            outputs: vec!["v_0".into()],
+            requires: vec![
+                atom(CmpOp::Le, cst(0), var("i_0")),
+                atom(CmpOp::Lt, var("i_0"), meas("len", "s_0")),
+            ],
+            ensures: vec![
+                atom(CmpOp::Le, cst(0), var("v_0")),
+                atom(CmpOp::Le, var("v_0"), cst(255)),
+                atom(CmpOp::Le, cst(0), meas("len", "s_0")),
+            ],
+            effect_class: PrimEffectClass::Pure,
+        });
+        self.register(PrimSpec {
+            name: "eq_bytes".into(),
+            inputs: vec!["a_0".into(), "b_0".into()],
+            outputs: vec!["eq_0".into()],
+            requires: vec![],
+            ensures: vec![
+                atom(CmpOp::Le, cst(0), var("eq_0")),
+                atom(CmpOp::Le, var("eq_0"), cst(1)),
+                atom(CmpOp::Le, cst(0), meas("len", "a_0")),
+                atom(CmpOp::Le, cst(0), meas("len", "b_0")),
+            ],
+            effect_class: PrimEffectClass::Pure,
+        });
+        self.register(PrimSpec {
+            name: "append_bytes".into(),
+            inputs: vec!["b_0".into(), "s_0".into()],
+            outputs: vec!["b_1".into()],
+            requires: vec![],
+            ensures: vec![
+                atom(CmpOp::Le, cst(0), meas("len", "b_0")),
+                atom(CmpOp::Le, cst(0), meas("len", "s_0")),
+            ],
+            effect_class: PrimEffectClass::Pure,
+        });
+        self.register(PrimSpec {
+            name: "alloc_buf".into(),
+            inputs: vec![],
+            outputs: vec!["b_0".into()],
+            requires: vec![],
+            ensures: vec![atom(CmpOp::Le, cst(0), meas("len", "b_0"))],
+            effect_class: PrimEffectClass::Pure,
+        });
+        self.register(PrimSpec {
+            name: "freeze_buf".into(),
+            inputs: vec!["b_0".into()],
+            outputs: vec!["s_0".into()],
+            requires: vec![],
+            ensures: vec![
+                atom(CmpOp::Eq, meas("len", "s_0"), meas("len", "b_0")),
+                atom(CmpOp::Le, cst(0), meas("len", "b_0")),
+            ],
+            effect_class: PrimEffectClass::EffectRoot,
+        });
     }
 }
 
@@ -1378,6 +1457,55 @@ impl ProcVerifyWalker<'_, '_> {
         psi: &mut OctDomain,
     ) {
         match op {
+            "const_bytes" if inputs.len() == 1 && outputs.len() == 1 => {
+                let len_out = format!("len({})", outputs[0].name);
+                psi.forget_var(&len_out);
+                if let LpvmVal::Bytes(lit) = &inputs[0] {
+                    let k = i128::try_from(lit.len()).unwrap_or(i128::from(i64::MAX));
+                    psi.add_var_eq(&len_out, k);
+                } else {
+                    psi.add_var_ge(&len_out, 0);
+                }
+                return;
+            }
+            "alloc_buf" if outputs.len() == 1 => {
+                let len_out = format!("len({})", outputs[0].name);
+                psi.forget_var(&len_out);
+                match inputs.len() {
+                    0 => {
+                        psi.add_var_eq(&len_out, 0);
+                        return;
+                    }
+                    1 => {
+                        psi.add_var_eq(&len_out, 1);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            "append_bytes" if inputs.len() == 2 && outputs.len() == 1 => {
+                let len_b1 = format!("len({})", outputs[0].name);
+                psi.forget_var(&len_b1);
+                match (&inputs[0], &inputs[1]) {
+                    (LpvmVal::Reg(b_in), LpvmVal::Reg(s_in)) => {
+                        let len_b0 = format!("len({})", b_in);
+                        let len_s0 = format!("len({})", s_in);
+                        psi.add_var_ge(&len_b0, 0);
+                        psi.add_var_ge(&len_s0, 0);
+                        psi.assign_add_vars(&len_b1, &len_b0, &len_s0);
+                    }
+                    (LpvmVal::Reg(b_in), LpvmVal::Bytes(lit)) => {
+                        let len_b0 = format!("len({})", b_in);
+                        let k = i128::try_from(lit.len()).unwrap_or(i128::from(i64::MAX));
+                        psi.add_var_ge(&len_b0, 0);
+                        psi.add_diff_eq(&len_b1, &len_b0, k);
+                    }
+                    _ => {
+                        psi.add_var_ge(&len_b1, 0);
+                    }
+                }
+                return;
+            }
             "add_int" if inputs.len() == 2 && outputs.len() == 1 => {
                 let z = &outputs[0].name;
                 match (&inputs[0], &inputs[1]) {
@@ -1426,12 +1554,14 @@ impl ProcVerifyWalker<'_, '_> {
                         LpvmVal::Reg(x) => psi.add_diff_eq(q, x, 0),
                         LpvmVal::IntLit(c) => psi.add_var_eq(q, i128::from(*c)),
                         LpvmVal::BoolLit(b) => psi.add_var_eq(q, i128::from(*b)),
+                        LpvmVal::Bytes(_) => {}
                     }
                 } else if ld == Some(-1) && ud == Some(-1) {
                     match &inputs[0] {
                         LpvmVal::Reg(x) => psi.add_sum_eq(q, x, 0),
                         LpvmVal::IntLit(c) => psi.add_var_eq(q, -i128::from(*c)),
                         LpvmVal::BoolLit(b) => psi.add_var_eq(q, -i128::from(*b)),
+                        LpvmVal::Bytes(_) => {}
                     }
                 } else if lx.is_some_and(|l| l >= 0) && ld.is_some_and(|l| l >= 1) {
                     psi.add_var_ge(q, 0);
@@ -1439,6 +1569,7 @@ impl ProcVerifyWalker<'_, '_> {
                         LpvmVal::Reg(x) => psi.add_diff_le(q, x, 0),
                         LpvmVal::IntLit(c) => psi.add_var_le(q, i128::from(*c)),
                         LpvmVal::BoolLit(b) => psi.add_var_le(q, i128::from(*b)),
+                        LpvmVal::Bytes(_) => {}
                     }
                     if let (Some(u_num), Some(l_den)) = (ux, ld) {
                         if l_den >= 1 {
@@ -1483,6 +1614,54 @@ impl ProcVerifyWalker<'_, '_> {
         }
     }
 
+    fn apply_prim_backward_refinement(
+        op: &str,
+        inputs: &[LpvmVal],
+        outputs: &[TypedReg],
+        err: &mut OctDomain,
+    ) {
+        if op == "add_int" && inputs.len() == 2 && outputs.len() == 1 {
+            let z = &outputs[0].name;
+            if let (LpvmVal::Reg(x), LpvmVal::Reg(y)) = (&inputs[0], &inputs[1]) {
+                let (lz, uz) = err.var_bounds(z);
+                if lz.is_some() && lz == uz {
+                    err.add_sum_eq(x, y, lz.unwrap_or(0));
+                }
+            }
+        } else if op == "sub_int" && inputs.len() == 2 && outputs.len() == 1 {
+            let z = &outputs[0].name;
+            if let (LpvmVal::Reg(x), LpvmVal::Reg(y)) = (&inputs[0], &inputs[1]) {
+                let (lz, uz) = err.var_bounds(z);
+                if lz.is_some() && lz == uz {
+                    err.add_diff_eq(x, y, lz.unwrap_or(0));
+                }
+            }
+        } else if op == "append_bytes" && inputs.len() == 2 && outputs.len() == 1 {
+            let len_b1 = format!("len({})", outputs[0].name);
+            let (lb1, ub1) = err.var_bounds(&len_b1);
+            if let (LpvmVal::Reg(b_in), LpvmVal::Reg(s_in)) = (&inputs[0], &inputs[1]) {
+                let len_b0 = format!("len({})", b_in);
+                let len_s0 = format!("len({})", s_in);
+                if lb1.is_some() || ub1.is_some() {
+                    err.add_var_ge(&len_b0, 0);
+                    err.add_var_ge(&len_s0, 0);
+                }
+                if let (Some(l), Some(u)) = (lb1, ub1) {
+                    if l == u {
+                        err.add_sum_eq(&len_b0, &len_s0, l);
+                    } else {
+                        err.add_neg_sum_le(&len_b0, &len_s0, -l);
+                        err.add_sum_le(&len_b0, &len_s0, u);
+                    }
+                } else if let Some(l) = lb1 {
+                    err.add_neg_sum_le(&len_b0, &len_s0, -l);
+                } else if let Some(u) = ub1 {
+                    err.add_sum_le(&len_b0, &len_s0, u);
+                }
+            }
+        }
+    }
+
     fn apply_goal_backward_rel(
         &self,
         goal: &LpvmGoal,
@@ -1495,24 +1674,7 @@ impl ProcVerifyWalker<'_, '_> {
                 inputs,
                 outputs,
             } => {
-                // Backward exact arithmetic refinement when `err` or `pre_state` fixes an operand!
-                if op == "add_int" && inputs.len() == 2 && outputs.len() == 1 {
-                    let z = &outputs[0].name;
-                    if let (LpvmVal::Reg(x), LpvmVal::Reg(y)) = (&inputs[0], &inputs[1]) {
-                        let (lz, uz) = err.var_bounds(z);
-                        if lz.is_some() && lz == uz {
-                            err.add_sum_eq(x, y, lz.unwrap_or(0));
-                        }
-                    }
-                } else if op == "sub_int" && inputs.len() == 2 && outputs.len() == 1 {
-                    let z = &outputs[0].name;
-                    if let (LpvmVal::Reg(x), LpvmVal::Reg(y)) = (&inputs[0], &inputs[1]) {
-                        let (lz, uz) = err.var_bounds(z);
-                        if lz.is_some() && lz == uz {
-                            err.add_diff_eq(x, y, lz.unwrap_or(0));
-                        }
-                    }
-                }
+                Self::apply_prim_backward_refinement(op, inputs, outputs, err);
                 let mut rel = pre_state.clone();
                 self.apply_prim_post(op, inputs, outputs, &mut rel);
                 *err = err.meet(&rel);
@@ -1526,6 +1688,7 @@ impl ProcVerifyWalker<'_, '_> {
                 if let Some(&callee_idx) = self.mctx.name_to_idx.get(callee.as_str()) {
                     self.apply_proc_call_post(callee_idx, inputs, outputs, &mut rel);
                 } else {
+                    Self::apply_prim_backward_refinement(callee, inputs, outputs, err);
                     self.apply_prim_post(callee, inputs, outputs, &mut rel);
                 }
                 *err = err.meet(&rel);
@@ -1695,6 +1858,7 @@ fn eval_val_in_state(val: &LpvmVal, state: &OctDomain) -> Option<i64> {
     match val {
         LpvmVal::IntLit(c) => Some(*c),
         LpvmVal::BoolLit(b) => Some(i64::from(*b)),
+        LpvmVal::Bytes(_) => None,
         LpvmVal::Reg(r) => {
             let (lo, hi) = state.var_bounds(r);
             match (lo, hi) {
@@ -1802,21 +1966,33 @@ fn collect_body_measure_uses(body: &LpvmBody, set: &mut BTreeSet<String>) {
     for g in &body.goals {
         match g {
             LpvmGoal::PrimOp { op, inputs, .. } | LpvmGoal::Call { callee: op, inputs, .. } => {
-                if matches!(
-                    op.as_str(),
-                    "len_buf" | "len_list" | "get_buf" | "set_buf" | "append_int" | "unpack_cons"
-                ) {
-                    if let Some(LpvmVal::Reg(r)) = inputs.first() {
-                        set.insert(format!("len({})", r));
-                    }
-                } else if !inputs.is_empty() {
-                    // Calls to procedures may inspect `len` or `depth` on resource arguments.
-                    for inp in inputs {
-                        if let LpvmVal::Reg(r) = inp {
+                match op.as_str() {
+                    "len_buf" | "len_list" | "get_buf" | "set_buf" | "append_int"
+                    | "unpack_cons" | "len_bytes" | "get_byte" | "freeze_buf" => {
+                        if let Some(LpvmVal::Reg(r)) = inputs.first() {
                             set.insert(format!("len({})", r));
-                            set.insert(format!("depth({})", r));
                         }
                     }
+                    "eq_bytes" | "append_bytes" => {
+                        for idx in [0usize, 1usize] {
+                            if let Some(LpvmVal::Reg(r)) = inputs.get(idx) {
+                                set.insert(format!("len({})", r));
+                            }
+                        }
+                    }
+                    "const_int" | "const_bool" | "const_bytes" | "copy_int" | "copy_bool"
+                    | "mov" | "add_int" | "sub_int" | "mul_int" | "div_int" | "alloc_buf"
+                    | "close_handle" | "touch_handle" => {}
+                    _ if !inputs.is_empty() => {
+                        // Calls to procedures may inspect `len` or `depth` on resource arguments.
+                        for inp in inputs {
+                            if let LpvmVal::Reg(r) = inp {
+                                set.insert(format!("len({})", r));
+                                set.insert(format!("depth({})", r));
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             _ => {}
@@ -1845,6 +2021,11 @@ fn seed_reg_axioms(oct: &mut OctDomain, reg: &TypedReg) {
                 oct.add_var_ge(&format!("len({})", reg.name), 0);
             } else if rname == "ZipNth" || rname.starts_with("Zip") {
                 oct.add_var_ge(&format!("depth({})", reg.name), 0);
+            }
+        }
+        PlainType::Shared(inner) => {
+            if matches!(inner.as_ref(), PlainType::Resource(rname) if rname == "Bytes") {
+                oct.add_var_ge(&format!("len({})", reg.name), 0);
             }
         }
         _ => {}
@@ -1902,6 +2083,7 @@ fn val_to_norm(val: &LpvmVal) -> (Option<String>, i128) {
         LpvmVal::Reg(r) => (Some(r.clone()), 0),
         LpvmVal::IntLit(c) => (None, i128::from(*c)),
         LpvmVal::BoolLit(b) => (None, i128::from(*b)),
+        LpvmVal::Bytes(_) => (None, 0),
     }
 }
 
@@ -1909,6 +2091,7 @@ fn val_bounds(val: &LpvmVal, psi: &OctDomain) -> (Option<i128>, Option<i128>) {
     match val {
         LpvmVal::IntLit(c) => (Some(i128::from(*c)), Some(i128::from(*c))),
         LpvmVal::BoolLit(b) => (Some(i128::from(*b)), Some(i128::from(*b))),
+        LpvmVal::Bytes(_) => (None, None),
         LpvmVal::Reg(r) => psi.var_bounds(r),
     }
 }
@@ -1943,6 +2126,7 @@ fn subst_lin_term(
                     LpvmVal::BoolLit(b) => {
                         LinTerm::Base(PosTerm::Const(i64::from(*b).saturating_add(offset)))
                     }
+                    LpvmVal::Bytes(_) => make_var_lin(name.to_string(), offset),
                 };
             }
         }
@@ -1955,33 +2139,25 @@ fn subst_lin_term(
     };
 
     let map_meas = |measure: &str, reg: &str, offset: i64| -> LinTerm {
-        let mapped_reg = if let Some(idx) = formal_in.iter().position(|f| f == reg) {
-            actual_in
-                .get(idx)
-                .and_then(LpvmVal::as_reg)
-                .map(str::to_string)
-                .unwrap_or_else(|| reg.to_string())
+        if let Some(idx) = formal_in.iter().position(|f| f == reg) {
+            if let Some(act) = actual_in.get(idx) {
+                match act {
+                    LpvmVal::Reg(r) => {
+                        return make_meas_lin(measure.to_string(), r.clone(), offset);
+                    }
+                    LpvmVal::Bytes(lit) if measure == "len" => {
+                        let k = i64::try_from(lit.len()).unwrap_or(i64::MAX);
+                        return LinTerm::Base(PosTerm::Const(k.saturating_add(offset)));
+                    }
+                    _ => {}
+                }
+            }
         } else if let Some(idx) = formal_out.iter().position(|f| f == reg) {
-            actual_out
-                .get(idx)
-                .map(|o| o.name.clone())
-                .unwrap_or_else(|| reg.to_string())
-        } else {
-            reg.to_string()
-        };
-
-        if offset == 0 {
-            LinTerm::Base(PosTerm::Measure {
-                measure: measure.to_string(),
-                reg: mapped_reg,
-            })
-        } else {
-            LinTerm::MeasureOffset {
-                measure: measure.to_string(),
-                reg: mapped_reg,
-                offset,
+            if let Some(out) = actual_out.get(idx) {
+                return make_meas_lin(measure.to_string(), out.name.clone(), offset);
             }
         }
+        make_meas_lin(measure.to_string(), reg.to_string(), offset)
     };
 
     match term {
@@ -2002,6 +2178,18 @@ fn make_var_lin(reg: String, offset: i64) -> LinTerm {
         LinTerm::Base(PosTerm::Var(reg))
     } else {
         LinTerm::VarOffset { reg, offset }
+    }
+}
+
+fn make_meas_lin(measure: String, reg: String, offset: i64) -> LinTerm {
+    if offset == 0 {
+        LinTerm::Base(PosTerm::Measure { measure, reg })
+    } else {
+        LinTerm::MeasureOffset {
+            measure,
+            reg,
+            offset,
+        }
     }
 }
 
@@ -2059,6 +2247,13 @@ fn instantiate_proc_summary(
             }
             LpvmVal::BoolLit(b) => {
                 inst.add_var_eq(&formal.name, i128::from(*b));
+                inst.forget_var(&formal.name);
+            }
+            LpvmVal::Bytes(lit) => {
+                let len_formal = format!("len({})", formal.name);
+                let k = i128::try_from(lit.len()).unwrap_or(i128::from(i64::MAX));
+                inst.add_var_eq(&len_formal, k);
+                inst.forget_var(&len_formal);
                 inst.forget_var(&formal.name);
             }
             LpvmVal::Reg(act_reg) => {

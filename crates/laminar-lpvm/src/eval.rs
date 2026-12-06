@@ -586,6 +586,9 @@ impl Frame {
         match val {
             LpvmVal::IntLit(n) => Ok(RtVal::Int(*n)),
             LpvmVal::BoolLit(b) => Ok(RtVal::Bool(*b)),
+            LpvmVal::Bytes(bytes) => Ok(RtVal::shared_bytes(
+                bytes.iter().map(|&b| i64::from(b)).collect::<Vec<_>>(),
+            )),
             LpvmVal::Reg(name) => self.consume_reg(name),
         }
     }
@@ -594,6 +597,10 @@ impl Frame {
         match val {
             LpvmVal::IntLit(n) => Ok(RtVal::Int(*n)),
             LpvmVal::BoolLit(b) => Ok(RtVal::Bool(*b)),
+            LpvmVal::Bytes(_) => Err(EvalError::TypeMismatch {
+                proc_name: self.proc_name.clone(),
+                detail: "scalar guard/assertion operand cannot be a `!Bytes` literal".into(),
+            }),
             LpvmVal::Reg(name) => match self.slots.get(name) {
                 None => Err(EvalError::UnboundRegister {
                     proc_name: self.proc_name.clone(),

@@ -20,6 +20,7 @@ pub enum LpvmVal {
     Reg(String),
     IntLit(i64),
     BoolLit(bool),
+    Bytes(Vec<u8>),
 }
 
 /// Binary scalar comparison operators for factored complementary guard trees (`T02`)
@@ -199,11 +200,24 @@ impl LpvmVal {
         Self::Reg(name.into())
     }
 
+    /// Constructs an immediate immutable byte-slice literal `Bytes(bytes)`.
+    pub fn bytes(b: impl Into<Vec<u8>>) -> Self {
+        Self::Bytes(b.into())
+    }
+
     /// Returns the register name if this operand is `LpvmVal::Reg`.
     pub fn as_reg(&self) -> Option<&str> {
         match self {
             Self::Reg(name) => Some(name.as_str()),
-            Self::IntLit(_) | Self::BoolLit(_) => None,
+            Self::IntLit(_) | Self::BoolLit(_) | Self::Bytes(_) => None,
+        }
+    }
+
+    /// Returns the byte slice if this operand is `LpvmVal::Bytes`.
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Bytes(b) => Some(b.as_slice()),
+            Self::Reg(_) | Self::IntLit(_) | Self::BoolLit(_) => None,
         }
     }
 }
@@ -448,12 +462,42 @@ impl fmt::Display for TypedReg {
     }
 }
 
+fn fmt_byte_literal(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
+    f.write_str("b\"")?;
+    for &b in bytes {
+        match b {
+            b'\n' => f.write_str("\\n")?,
+            b'\r' => f.write_str("\\r")?,
+            b'\t' => f.write_str("\\t")?,
+            b'\0' => f.write_str("\\0")?,
+            b'\\' => f.write_str("\\\\")?,
+            b'"' => f.write_str("\\\"")?,
+            0x20..=0x7E => write!(f, "{}", b as char)?,
+            other => write!(f, "\\x{:02x}", other)?,
+        }
+    }
+    f.write_str("\"")
+}
+
+/// Formats an immutable byte-slice payload in Laminar's canonical deterministic
+/// `b"..."` spelling (`specs/006-byte-literals.md` §3.1).
+pub fn format_byte_literal(bytes: &[u8]) -> String {
+    struct ByteLitFmt<'a>(&'a [u8]);
+    impl fmt::Display for ByteLitFmt<'_> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt_byte_literal(f, self.0)
+        }
+    }
+    ByteLitFmt(bytes).to_string()
+}
+
 impl fmt::Display for LpvmVal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Reg(name) => f.write_str(name),
             Self::IntLit(n) => write!(f, "{}", n),
             Self::BoolLit(b) => write!(f, "{}", b),
+            Self::Bytes(bytes) => fmt_byte_literal(f, bytes),
         }
     }
 }
@@ -969,5 +1013,48 @@ mod tests {
             noop_proc.to_string(),
             "noop(h_0 : Handle ; h_0 : Handle) <- ε."
         );
+    }
+
+    #[test]
+    fn bytes_lpvm_val_canonical_display_and_register_queries() {
+        use super::format_byte_literal;
+
+        let empty = LpvmVal::bytes([]);
+        assert_eq!(empty.to_string(), "b\"\"");
+        assert_eq!(empty.as_reg(), None);
+        assert_eq!(empty.as_bytes(), Some(&[][..]));
+
+        let lam_magic = LpvmVal::bytes(b"LAM\x01".as_slice());
+        assert_eq!(lam_magic.to_string(), "b\"LAM\\x01\"");
+        assert_eq!(lam_magic.as_reg(), None);
+        assert_eq!(lam_magic.as_bytes(), Some(b"LAM\x01".as_slice()));
+
+        let png_sig = LpvmVal::bytes(b"\x89PNG\r\n\x1a\n".as_slice());
+        assert_eq!(png_sig.to_string(), "b\"\\x89PNG\\r\\n\\x1a\\n\"");
+
+        let escapes = LpvmVal::bytes([b'\\', b'"', b'\0', b'\t', b' ', b'~', 0x7F, 0xFF]);
+        assert_eq!(escapes.to_string(), "b\"\\\\\\\"\\0\\t ~\\x7f\\xff\"");
+        assert_eq!(
+            format_byte_literal(&[b'\\', b'"', b'\0', b'\t', b' ', b'~', 0x7F, 0xFF]),
+            "b\"\\\\\\\"\\0\\t ~\\x7f\\xff\""
+        );
+
+        let reg_v = LpvmVal::reg("hdr_0");
+        assert_eq!(reg_v.as_bytes(), None);
+        assert_eq!(LpvmVal::IntLit(4).as_bytes(), None);
+        assert_eq!(LpvmVal::BoolLit(true).as_bytes(), None);
+
+        let shared_bytes = PlainType::shared(PlainType::resource("Bytes"));
+        let const_goal = LpvmGoal::PrimOp {
+            op: "const_bytes".into(),
+            inputs: vec![lam_magic],
+            outputs: vec![TypedReg::new("hdr_0", shared_bytes)],
+        };
+        assert_eq!(
+            const_goal.to_string(),
+            "const_bytes(b\"LAM\\x01\" ; hdr_0 : !Bytes)"
+        );
+        assert!(const_goal.input_regs().is_empty());
+        assert_eq!(const_goal.defined_regs().len(), 1);
     }
 }

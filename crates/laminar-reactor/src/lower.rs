@@ -8,14 +8,14 @@ use laminar_core::{CmpOp, LpvmBody, LpvmGoal, LpvmModule, LpvmProc, LpvmVal, Pla
 
 use crate::causality::CausalitySchedule;
 use crate::model::{
-    ActionDecl, ActionNodeId, FlattenedHierarchy, InstanceId, PortDirection, PortNodeId, PortRef,
-    ReactionBlock, ReactionEnd, ReactionInstance, ReactionNodeId, ReactionOp, SpacingPolicy, Tag,
-    TriggerRef,
+    ActionDecl, ActionNodeId, ActionOrigin, FlattenedHierarchy, InstanceId, PortDirection,
+    PortNodeId, PortRef, ReactionBlock, ReactionEnd, ReactionInstance, ReactionNodeId, ReactionOp,
+    SpacingPolicy, Tag, TriggerRef, DEFAULT_PHYSICAL_CAPACITY,
 };
 use crate::ownership::OwnershipSummary;
 
 // ============================================================================
-// Superdense Runtime Event Queue (`Q_E`, `specs/002` §3.3 & `POS-03`)
+// Superdense Runtime Event Queue (`Q_E`, `specs/002` §3.3 & `specs/007` §4.1–§4.2)
 // ============================================================================
 
 /// Result of scheduling an event onto [`EventQueue`].
@@ -30,23 +30,70 @@ pub enum ScheduleOutcome<V> {
     Replaced { tag: Tag, displaced: V },
 }
 
+/// Non-dropping outcome of pushing an external payload `T` onto a bounded `physical action`
+/// (`Tag ⊕ T` linear sum; `specs/002-reactor-ownership.md` §3.3 & `specs/007-host-ffi.md` §4.1).
+#[must_use]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PushOutcome<T> {
+    /// Accepted into [`EventQueue`] (`Q_E`) at resolved superdense tag `g` (`inl(g)`).
+    Scheduled(Tag),
+    /// Pending unexecuted tags for this physical action have reached `capacity`;
+    /// ownership of `returned` transfers intact back to the host caller (`inr(returned)`).
+    Full { capacity: usize, returned: T },
+    /// Queue ingress has been sealed for `shutdown`; ownership of `returned`
+    /// transfers intact back to the host caller (`inr(returned)`).
+    Closed { returned: T },
+    /// `Unrestricted` physical action configured with [`SpacingPolicy::Drop`] discarded the arrival
+    /// due to a `min_spacing` / same-tag collision (statically unreachable for linear
+    /// payloads `¬Unrestricted(T)` by `E-REACTOR-LINEAR-DROP-POLICY`).
+    Dropped { conflict_tag: Tag, returned: T },
+}
+
+/// Clamps a physical host timestamp `t_phys` to a monotonic superdense floor tag `g_floor`
+/// (`specs/007-host-ffi.md` §4.2):
+/// - `(0, 1)` when `last_tag.is_none() && has_startup && t_phys == 0` (preserving `Tag::ORIGIN = (0, 0)` for `startup`),
+/// - `(t_phys, 0)` when `last_tag.is_none()` otherwise, or when `t_phys > prev.t`,
+/// - `(prev.t, prev.m + 1)` when `t_phys <= prev.t` (same-tick burst or clock skew).
+pub const fn clamp_physical_floor(t_phys: u64, last_tag: Option<Tag>, has_startup: bool) -> Tag {
+    match last_tag {
+        None => {
+            if has_startup && t_phys == 0 {
+                Tag::new(0, 1)
+            } else {
+                Tag::new(t_phys, 0)
+            }
+        }
+        Some(prev) => {
+            if t_phys > prev.t {
+                Tag::new(t_phys, 0)
+            } else {
+                Tag::new(prev.t, prev.m.saturating_add(1))
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ActionRuntimeState {
+    origin: ActionOrigin,
     min_delay: u64,
     min_spacing: u64,
     policy: SpacingPolicy,
+    capacity: Option<usize>,
     /// Largest tag `g_last(a)` scheduled or fired so far for this action.
     last_tag: Option<Tag>,
 }
 
-/// Deterministic superdense logical event queue `Q_E` (`specs/002-reactor-ownership.md` §3.3).
+/// Deterministic superdense logical event queue `Q_E` (`specs/002-reactor-ownership.md` §3.3
+/// & `specs/007-host-ffi.md` §4.1–§4.3).
 ///
-/// Enforces `Tag::advance` (`d == 0 => (t, m + 1)`, `d > 0 => (t + d, 0)`) and deterministic
-/// collision/spacing resolution (`Defer`, `Drop`, `Replace`).
+/// Enforces `Tag::advance` (`d == 0 => (t, m + 1)`, `d > 0 => (t + d, 0)`), bounded physical
+/// ingress backpressure, and deterministic collision/spacing resolution (`Defer`, `Drop`, `Replace`).
 #[derive(Clone, Debug)]
 pub struct EventQueue<V> {
     actions: BTreeMap<String, ActionRuntimeState>,
     queue: BTreeMap<Tag, BTreeMap<String, V>>,
+    closed: bool,
 }
 
 impl<V> Default for EventQueue<V> {
@@ -61,17 +108,20 @@ impl<V> EventQueue<V> {
         Self {
             actions: BTreeMap::new(),
             queue: BTreeMap::new(),
+            closed: false,
         }
     }
 
-    /// Registers an action configuration `(min_delay, min_spacing, policy)` with `Q_E`.
+    /// Registers an action configuration `(origin, min_delay, min_spacing, policy, capacity)` with `Q_E`.
     pub fn register_action(&mut self, name: impl Into<String>, decl: &ActionDecl) {
         self.actions.insert(
             name.into(),
             ActionRuntimeState {
+                origin: decl.origin,
                 min_delay: decl.min_delay,
                 min_spacing: decl.min_spacing,
                 policy: decl.policy,
+                capacity: decl.effective_capacity(),
                 last_tag: None,
             },
         );
@@ -84,6 +134,36 @@ impl<V> EventQueue<V> {
             q.register_action(a.qualified_name.clone(), &a.decl);
         }
         q
+    }
+
+    /// Seals external physical ingress (`shutdown`); subsequent [`Self::push_physical`] calls
+    /// return [`PushOutcome::Closed`] with ownership of the payload intact.
+    pub fn close(&mut self) {
+        self.closed = true;
+    }
+
+    /// Returns `true` iff external physical ingress has been sealed via [`Self::close`]
+    /// or [`Self::drain_for_shutdown`].
+    pub const fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Returns the number of distinct pending tags currently queued for `action`.
+    pub fn pending_for_action(&self, action: &str) -> usize {
+        self.queue
+            .values()
+            .filter(|m| m.contains_key(action))
+            .count()
+    }
+
+    /// Returns the registered effective capacity for `action`, if registered and bounded.
+    pub fn action_capacity(&self, action: &str) -> Option<usize> {
+        self.actions.get(action).and_then(|st| st.capacity)
+    }
+
+    /// Returns the registered [`ActionOrigin`] for `action`, if registered.
+    pub fn action_origin(&self, action: &str) -> Option<ActionOrigin> {
+        self.actions.get(action).map(|st| st.origin)
     }
 
     /// Returns the total number of pending events across all future tags.
@@ -115,9 +195,11 @@ impl<V> EventQueue<V> {
             .actions
             .entry(action.to_string())
             .or_insert(ActionRuntimeState {
+                origin: ActionOrigin::Logical,
                 min_delay: 0,
                 min_spacing: 0,
                 policy: SpacingPolicy::Defer,
+                capacity: None,
                 last_tag: None,
             });
 
@@ -191,9 +273,17 @@ impl<V> EventQueue<V> {
         ScheduleOutcome::Scheduled(g_nom)
     }
 
-    /// Non-dropping bounded ingress push for linear `physical action`s (`specs/002` §3.3):
-    /// returns `Err(payload)` back to the host caller if pending events for `action` have
-    /// reached `max_pending`, preventing silent linear resource drops.
+    /// Pushes an external host payload onto bounded `physical action` `action` at clamped
+    /// floor tag `stamped_tag`, enforcing the action's registered `capacity` (defaulting to
+    /// [`DEFAULT_PHYSICAL_CAPACITY`]) and spacing `policy` (`Defer`, `Drop`, `Replace`)
+    /// per `specs/007-host-ffi.md` §4.1–§4.2.
+    pub fn push_physical(&mut self, action: &str, stamped_tag: Tag, payload: V) -> PushOutcome<V> {
+        self.push_physical_inner(action, stamped_tag, None, payload)
+    }
+
+    /// Non-dropping bounded ingress push for `physical action`s with an explicit `max_pending`
+    /// override (`specs/002` §3.3): returns `Err(payload)` back to the host caller when rejected
+    /// (`Full`, `Closed`, or `Dropped`), preventing silent linear resource drops.
     pub fn try_push_physical(
         &mut self,
         action: &str,
@@ -201,48 +291,138 @@ impl<V> EventQueue<V> {
         max_pending: usize,
         payload: V,
     ) -> Result<Tag, V> {
-        let pending_for_action = self
-            .queue
-            .values()
-            .filter(|m| m.contains_key(action))
-            .count();
-        if pending_for_action >= max_pending {
-            return Err(payload);
+        match self.push_physical_inner(action, stamped_tag, Some(max_pending), payload) {
+            PushOutcome::Scheduled(tag) => Ok(tag),
+            PushOutcome::Full { returned, .. }
+            | PushOutcome::Closed { returned }
+            | PushOutcome::Dropped { returned, .. } => Err(returned),
         }
-        let state = self
-            .actions
-            .entry(action.to_string())
-            .or_insert(ActionRuntimeState {
-                min_delay: 0,
-                min_spacing: 0,
-                policy: SpacingPolicy::Defer,
-                last_tag: None,
-            });
+    }
 
-        let base_tag = if state.min_delay > 0 {
-            Tag::new(stamped_tag.t.saturating_add(state.min_delay), 0)
+    fn push_physical_inner(
+        &mut self,
+        action: &str,
+        stamped_tag: Tag,
+        capacity_override: Option<usize>,
+        payload: V,
+    ) -> PushOutcome<V> {
+        if self.closed {
+            return PushOutcome::Closed { returned: payload };
+        }
+
+        let (min_delay, min_spacing, policy, reg_cap, g_last_opt) =
+            if let Some(st) = self.actions.get(action) {
+                (
+                    st.min_delay,
+                    st.min_spacing,
+                    st.policy,
+                    st.capacity,
+                    st.last_tag,
+                )
+            } else {
+                (
+                    0,
+                    0,
+                    SpacingPolicy::Defer,
+                    Some(DEFAULT_PHYSICAL_CAPACITY),
+                    None,
+                )
+            };
+
+        let cap_eff = capacity_override
+            .or(reg_cap)
+            .unwrap_or(DEFAULT_PHYSICAL_CAPACITY);
+
+        let base_tag = if min_delay > 0 {
+            Tag::new(stamped_tag.t.saturating_add(min_delay), 0)
         } else {
             stamped_tag
         };
 
-        let g_act = if let Some(g_last) = state.last_tag {
-            if state.min_spacing > 0 && base_tag.t < g_last.t.saturating_add(state.min_spacing) {
-                Tag::new(g_last.t.saturating_add(state.min_spacing), 0)
-            } else if base_tag <= g_last {
-                Tag::new(g_last.t, g_last.m.saturating_add(1))
-            } else {
-                base_tag
-            }
-        } else {
-            base_tag
-        };
+        let viol_space = g_last_opt.is_some_and(|g_last| {
+            min_spacing > 0 && base_tag.t < g_last.t.saturating_add(min_spacing)
+        });
+        let viol_coll = g_last_opt.is_some_and(|g_last| base_tag <= g_last);
+        let has_conflict = viol_space || viol_coll;
 
+        // `specs/007` §4.2: in-place `Replace` on a pending `g_last` does not increase `pending(p)`.
+        let replace_in_place = policy == SpacingPolicy::Replace
+            && has_conflict
+            && g_last_opt.is_some_and(|g_last| {
+                self.queue
+                    .get(&g_last)
+                    .is_some_and(|m| m.contains_key(action))
+            });
+
+        let pending_count = self.pending_for_action(action);
+        if !replace_in_place && pending_count >= cap_eff {
+            return PushOutcome::Full {
+                capacity: cap_eff,
+                returned: payload,
+            };
+        }
+
+        if replace_in_place {
+            let g_last = g_last_opt.expect("checked Some");
+            self.queue
+                .get_mut(&g_last)
+                .expect("checked pending")
+                .insert(action.to_string(), payload);
+            return PushOutcome::Scheduled(g_last);
+        }
+
+        if has_conflict {
+            let g_last = g_last_opt.expect("conflict implies Some(g_last)");
+            match policy {
+                SpacingPolicy::Defer => {
+                    let g_act = if viol_space {
+                        Tag::new(g_last.t.saturating_add(min_spacing), 0)
+                    } else {
+                        Tag::new(g_last.t, g_last.m.saturating_add(1))
+                    };
+                    self.record_scheduled_physical(action, g_act, payload);
+                    return PushOutcome::Scheduled(g_act);
+                }
+                SpacingPolicy::Drop => {
+                    return PushOutcome::Dropped {
+                        conflict_tag: g_last,
+                        returned: payload,
+                    };
+                }
+                SpacingPolicy::Replace => {
+                    // `g_last` already fired: schedule past `min_spacing` / collision.
+                    let g_act = if viol_space {
+                        std::cmp::max(base_tag, Tag::new(g_last.t.saturating_add(min_spacing), 0))
+                    } else {
+                        Tag::new(g_last.t, g_last.m.saturating_add(1))
+                    };
+                    self.record_scheduled_physical(action, g_act, payload);
+                    return PushOutcome::Scheduled(g_act);
+                }
+            }
+        }
+
+        self.record_scheduled_physical(action, base_tag, payload);
+        PushOutcome::Scheduled(base_tag)
+    }
+
+    fn record_scheduled_physical(&mut self, action: &str, g_act: Tag, payload: V) {
+        let state = self
+            .actions
+            .entry(action.to_string())
+            .or_insert(ActionRuntimeState {
+                origin: ActionOrigin::Physical,
+                min_delay: 0,
+                min_spacing: 0,
+                policy: SpacingPolicy::Defer,
+                capacity: Some(DEFAULT_PHYSICAL_CAPACITY),
+                last_tag: None,
+            });
         state.last_tag = Some(g_act);
         self.queue
             .entry(g_act)
             .or_default()
             .insert(action.to_string(), payload);
-        Ok(g_act)
     }
 
     /// Pops the earliest superdense tag `g_next` and all action payloads scheduled at `g_next`.
@@ -258,9 +438,10 @@ impl<V> EventQueue<V> {
         Some((tag, events))
     }
 
-    /// Drains all remaining queued events in strict `(Tag, action_name)` order for
-    /// deterministic shutdown finalization (`OQ-002-1`).
+    /// Seals ingress and drains all remaining queued events in strict `(Tag, action_name)` order
+    /// for deterministic shutdown finalization (`OQ-002-1`, `specs/007` §4.3).
     pub fn drain_for_shutdown(&mut self) -> Vec<(Tag, String, V)> {
+        self.closed = true;
         let mut drained = Vec::new();
         while let Some((tag, map)) = self.queue.pop_first() {
             for (act, payload) in map {
@@ -448,7 +629,9 @@ impl<'a> TagLowerer<'a> {
             }
             for ab in &r.decl.actions {
                 if let Some(&aid) = inst.actions.get(&ab.action) {
-                    scheduled_actions.insert(aid);
+                    if hierarchy.actions[aid.0].decl.origin == ActionOrigin::Logical {
+                        scheduled_actions.insert(aid);
+                    }
                 }
             }
         }

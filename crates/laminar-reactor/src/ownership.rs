@@ -7,9 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use laminar_core::{Diagnostic, FlowType, PlainType, Span};
 
 use crate::model::{
-    AccessKind, FlattenedHierarchy, PortDirection, PortNodeId, PortRef, Priority, ReactionBlock,
-    ReactionEnd, ReactionInstance, ReactionNodeId, ReactionOp, ReactionTarget, ReactorInstance,
-    SpacingPolicy, TriggerRef,
+    AccessKind, ActionDecl, ActionOrigin, FlattenedHierarchy, PortDirection, PortNodeId, PortRef,
+    Priority, ReactionBlock, ReactionEnd, ReactionInstance, ReactionNodeId, ReactionOp,
+    ReactionTarget, ReactorInstance, SpacingPolicy, TriggerRef, DEFAULT_PHYSICAL_CAPACITY,
 };
 
 /// Canonical error codes for `Reactor⁰` static ownership and scope verification.
@@ -25,7 +25,11 @@ pub mod codes {
     pub const LINEAR_OVERWRITE: &str = "E-REACTOR-LINEAR-OVERWRITE";
     pub const CLOSURE_ESCAPE: &str = "E-REACTOR-CLOSURE-ESCAPE";
     pub const UNDECLARED_ACCESS: &str = "E-REACTOR-UNDECLARED-ACCESS";
+    pub const INVALID_CAPACITY: &str = "E-REACTOR-INVALID-CAPACITY";
+    pub const PHYSICAL_SCHEDULE: &str = "E-REACTOR-PHYSICAL-SCHEDULE";
 }
+
+const PHYSICAL_SCHEDULE_BLIND_SPOT: &str = "Separates external bounded ingress (`A_P`) from internal logical scheduling (`A_L`); does not bound Zeno microstep loops on zero-delay logical actions (`T03`).";
 
 /// How a downstream endpoint consumes a port value at tag `g`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -461,11 +465,75 @@ fn check_instance_actions(
 ) {
     for &aid in inst.actions.values() {
         let act = &hierarchy.actions[aid.0];
+        let action_label = if inst.path.is_empty() {
+            format!("{}.{}", inst.decl_name, act.decl.name)
+        } else {
+            format!("{} (`{}.{}`)", act.qualified_name, inst.decl_name, act.decl.name)
+        };
+
+        // `specs/007-host-ffi.md` §3.2 (`E-REACTOR-INVALID-CAPACITY`):
+        // - `Cap-Physical-Pos`: `physical action` with `capacity: Some(0)` is invalid (`k >= 1`).
+        // - `Cap-Logical-Forbidden`: `logical action` with `capacity: Some(k)` is forbidden.
+        match (act.decl.origin, act.decl.capacity) {
+            (ActionOrigin::Physical, Some(0)) => {
+                diags.push(
+                    Diagnostic::new(
+                        codes::INVALID_CAPACITY,
+                        act.decl.span.clone(),
+                        format!(
+                            "Physical action `{}` declares `capacity: 0`; bounded physical ingress queues require `capacity >= 1` so external events can be accepted.",
+                            action_label
+                        ),
+                    )
+                    .with_repair(format!(
+                        "Set a positive capacity such as `[capacity: {}]` on `{}`, or omit `capacity` to use the default (`{}`)",
+                        DEFAULT_PHYSICAL_CAPACITY, act.decl.name, DEFAULT_PHYSICAL_CAPACITY
+                    )),
+                );
+            }
+            (ActionOrigin::Logical, Some(k)) => {
+                diags.push(
+                    Diagnostic::new(
+                        codes::INVALID_CAPACITY,
+                        act.decl.span.clone(),
+                        format!(
+                            "Logical action `{}` declares `capacity: {}`; `capacity` is valid only on `physical action` declarations (`logical action` queues are governed by deterministic tag progression rather than external ingress buffers).",
+                            action_label, k
+                        ),
+                    )
+                    .with_repairs([
+                        format!("Remove `capacity: {}` from `logical action {}`", k, act.decl.name),
+                        format!(
+                            "change `logical action {}` to `physical action {}` if driven asynchronously from the host",
+                            act.decl.name, act.decl.name
+                        ),
+                    ]),
+                );
+            }
+            _ => {}
+        }
+
         if !act.decl.payload_ty.is_linear() {
             continue;
         }
 
         if act.decl.policy != SpacingPolicy::Defer {
+            let defer_repair = match act.decl.origin {
+                ActionOrigin::Physical => {
+                    let cap = act
+                        .decl
+                        .effective_capacity()
+                        .unwrap_or(DEFAULT_PHYSICAL_CAPACITY);
+                    format!(
+                        "Change `policy: {}` to `policy: Defer` (backpressure at `capacity: {}` will still return excess `{}` payloads losslessly via `PushOutcome::Full`)",
+                        act.decl.policy, cap, act.decl.payload_ty
+                    )
+                }
+                ActionOrigin::Logical => format!(
+                    "Change `policy: {}` to `policy: Defer` so colliding linear events are deferred to subsequent tags without loss",
+                    act.decl.policy
+                ),
+            };
             diags.push(
                 Diagnostic::new(
                     codes::LINEAR_DROP_POLICY,
@@ -479,10 +547,7 @@ fn check_instance_actions(
                     ),
                 )
                 .with_repairs([
-                    format!(
-                        "Change `policy: {}` to `policy: Defer` so colliding linear events are deferred to subsequent tags without loss",
-                        act.decl.policy
-                    ),
+                    defer_repair,
                     format!(
                         "change payload type `{}` to an `Unrestricted` type such as `!Bytes`",
                         act.decl.payload_ty
@@ -575,6 +640,7 @@ struct ReactionCheckCtx<'a> {
     declared_actions: BTreeSet<String>,
     linear_effects: BTreeSet<PortRef>,
     reported_overwrite: BTreeSet<PortRef>,
+    reported_physical_schedule: BTreeSet<String>,
 }
 
 fn check_reaction_scope_and_body(
@@ -696,8 +762,9 @@ fn check_reaction_scope_and_body(
     }
 
     let mut declared_actions = BTreeSet::new();
+    let mut reported_physical_schedule = BTreeSet::new();
     for ab in &reaction.decl.actions {
-        if !inst.actions.contains_key(&ab.action) {
+        let Some(&aid) = inst.actions.get(&ab.action) else {
             diags.push(
                 Diagnostic::new(
                     codes::UNDECLARED_ACCESS,
@@ -712,8 +779,14 @@ fn check_reaction_scope_and_body(
                     ab.action, inst.decl_name
                 )),
             );
-        } else {
-            declared_actions.insert(ab.action.clone());
+            continue;
+        };
+        declared_actions.insert(ab.action.clone());
+        let act = &hierarchy.actions[aid.0];
+        if act.decl.origin == ActionOrigin::Physical
+            && reported_physical_schedule.insert(ab.action.clone())
+        {
+            emit_physical_schedule(inst, reaction, &act.decl, true, &ab.span, diags);
         }
     }
 
@@ -732,6 +805,7 @@ fn check_reaction_scope_and_body(
         declared_actions,
         linear_effects,
         reported_overwrite: BTreeSet::new(),
+        reported_physical_schedule,
     };
 
     let final_lin_map = check_block(&mut ctx, &reaction.decl.body.block, init_lin_map, diags);
@@ -914,9 +988,7 @@ fn check_block(
                 }
             }
             ReactionOp::ScheduleAction { action, span, .. } => {
-                if !ctx.declared_actions.contains(action) {
-                    emit_undeclared_action_access(ctx, action, AccessKind::Schedule, span, diags);
-                }
+                check_action_schedule_op(ctx, action, span, diags);
             }
             ReactionOp::AccessSymbol { target, kind, span } => {
                 match target {
@@ -940,16 +1012,18 @@ fn check_block(
                         }
                     }
                     ReactionTarget::Action(action) => {
-                        let ok = match kind {
+                        match kind {
                             AccessKind::Read => {
-                                ctx.declared_triggers.contains(&TriggerRef::Action(action.clone()))
+                                if !ctx
+                                    .declared_triggers
+                                    .contains(&TriggerRef::Action(action.clone()))
+                                {
+                                    emit_undeclared_action_access(ctx, action, *kind, span, diags);
+                                }
                             }
                             AccessKind::Write | AccessKind::Schedule => {
-                                ctx.declared_actions.contains(action)
+                                check_action_schedule_op(ctx, action, span, diags);
                             }
-                        };
-                        if !ok {
-                            emit_undeclared_action_access(ctx, action, *kind, span, diags);
                         }
                     }
                 }
@@ -1208,6 +1282,86 @@ fn emit_undeclared_port_access(
             )),
         );
     }
+}
+
+fn check_action_schedule_op(
+    ctx: &mut ReactionCheckCtx<'_>,
+    action: &str,
+    span: &Span,
+    diags: &mut Vec<Diagnostic>,
+) {
+    if let Some(&aid) = ctx.inst.actions.get(action) {
+        let act = &ctx.hierarchy.actions[aid.0];
+        if act.decl.origin == ActionOrigin::Physical {
+            if ctx.reported_physical_schedule.insert(action.to_string()) {
+                emit_physical_schedule(ctx.inst, ctx.reaction, &act.decl, false, span, diags);
+            }
+            return;
+        }
+    }
+    if !ctx.declared_actions.contains(action) {
+        emit_undeclared_action_access(ctx, action, AccessKind::Schedule, span, diags);
+    }
+}
+
+fn emit_physical_schedule(
+    inst: &ReactorInstance,
+    reaction: &ReactionInstance,
+    act_decl: &ActionDecl,
+    from_header: bool,
+    span: &Span,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let rxn_display = if inst.path.is_empty() {
+        format!("{}.{}", inst.decl_name, reaction.decl.name)
+    } else {
+        reaction.qualified_name.clone()
+    };
+    let mut attr_parts = Vec::new();
+    if act_decl.min_delay > 0 {
+        attr_parts.push(format!("min_delay: {}", act_decl.min_delay));
+    }
+    if act_decl.min_spacing > 0 {
+        attr_parts.push(format!("min_spacing: {}", act_decl.min_spacing));
+    }
+    attr_parts.push(format!("policy: {}", act_decl.policy));
+    let attrs_str = format!(" [{}]", attr_parts.join(", "));
+    let alt_name = match act_decl.name.strip_prefix("rx_") {
+        Some(rest) if !rest.is_empty() => format!("retry_{rest}"),
+        _ => format!("retry_{}", act_decl.name),
+    };
+
+    let violation = if from_header {
+        format!(
+            "Reaction `{}` binds `{} : ActCap({})`, but `{}` is declared as a `physical action` (`ActionOrigin::Physical`). Physical actions belong to `A_P` and may only be pushed from the host boundary via `try_push_physical` and observed in `triggers`.",
+            rxn_display, act_decl.name, act_decl.payload_ty, act_decl.name
+        )
+    } else {
+        format!(
+            "Reaction `{}` calls `schedule(~{}, ...)`, but `{}` is declared as a `physical action` (`ActionOrigin::Physical`). Physical actions belong to `A_P` and may only be pushed from the host boundary via `try_push_physical` and observed in `triggers`.",
+            rxn_display, act_decl.name, act_decl.name
+        )
+    };
+
+    diags.push(
+        Diagnostic::new(codes::PHYSICAL_SCHEDULE, span.clone(), violation)
+            .with_repairs([
+                format!(
+                    "Change `physical action {name}` to `logical action {name} : {ty}{attrs};` if `{name}` is scheduled internally",
+                    name = act_decl.name,
+                    ty = act_decl.payload_ty,
+                    attrs = attrs_str
+                ),
+                format!(
+                    "keep `physical action {name}` for host ingress and declare a separate `logical action {alt} : {ty}{attrs};` for intra-reactor `schedule(~{alt}, ...)`",
+                    name = act_decl.name,
+                    alt = alt_name,
+                    ty = act_decl.payload_ty,
+                    attrs = attrs_str
+                ),
+            ])
+            .with_blind_spot(PHYSICAL_SCHEDULE_BLIND_SPOT),
+    );
 }
 
 fn emit_undeclared_action_access(

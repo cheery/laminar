@@ -90,6 +90,10 @@ impl fmt::Display for SpacingPolicy {
     }
 }
 
+/// Default pending-event bound (`64` distinct tags) for a `physical action`
+/// when `[capacity: k]` is omitted (`specs/007-host-ffi.md` §3.1).
+pub const DEFAULT_PHYSICAL_CAPACITY: usize = 64;
+
 /// Private logical or physical action declaration on a reactor.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ActionDecl {
@@ -99,6 +103,7 @@ pub struct ActionDecl {
     pub min_delay: u64,
     pub min_spacing: u64,
     pub policy: SpacingPolicy,
+    pub capacity: Option<usize>,
     pub span: Span,
 }
 
@@ -112,11 +117,13 @@ impl ActionDecl {
             min_delay: 0,
             min_spacing: 0,
             policy: SpacingPolicy::Defer,
+            capacity: None,
             span,
         }
     }
 
-    /// Constructs a `physical` action with default `min_delay: 0`, `min_spacing: 0`, and `Defer` policy.
+    /// Constructs a `physical` action with default `min_delay: 0`, `min_spacing: 0`,
+    /// `Defer` policy, and default capacity (`None` => [`DEFAULT_PHYSICAL_CAPACITY`]).
     pub fn physical(name: impl Into<String>, payload_ty: PlainType, span: Span) -> Self {
         Self {
             name: name.into(),
@@ -125,6 +132,7 @@ impl ActionDecl {
             min_delay: 0,
             min_spacing: 0,
             policy: SpacingPolicy::Defer,
+            capacity: None,
             span,
         }
     }
@@ -145,6 +153,22 @@ impl ActionDecl {
     pub fn with_policy(mut self, policy: SpacingPolicy) -> Self {
         self.policy = policy;
         self
+    }
+
+    /// Sets explicit bounded queue `capacity` (`specs/007-host-ffi.md` §3.1).
+    pub fn with_capacity(mut self, capacity: usize) -> Self {
+        self.capacity = Some(capacity);
+        self
+    }
+
+    /// Returns the effective pending-event capacity `cap_eff(a)` (`specs/007-host-ffi.md` §3.1):
+    /// `Some(self.capacity.unwrap_or(DEFAULT_PHYSICAL_CAPACITY))` for [`ActionOrigin::Physical`],
+    /// and `self.capacity` (`None` on well-formed logical actions) for [`ActionOrigin::Logical`].
+    pub fn effective_capacity(&self) -> Option<usize> {
+        match self.origin {
+            ActionOrigin::Physical => Some(self.capacity.unwrap_or(DEFAULT_PHYSICAL_CAPACITY)),
+            ActionOrigin::Logical => self.capacity,
+        }
     }
 }
 

@@ -1400,7 +1400,9 @@ impl<'a> ReactionBodyRewriter<'a> {
     ) -> Result<Expr, Vec<Diagnostic>> {
         let sp = expr.span.clone();
         match &expr.kind {
-            ExprKind::Unit | ExprKind::Int(_) | ExprKind::Bool(_) => Ok(expr.clone()),
+            ExprKind::Unit | ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Bytes(_) => {
+                Ok(expr.clone())
+            }
 
             ExprKind::Var(name) => {
                 if locals.contains(name) {

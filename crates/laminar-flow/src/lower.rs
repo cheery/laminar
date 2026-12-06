@@ -1461,6 +1461,17 @@ impl<'m, 'a> ProcLowerer<'m, 'a> {
             TypedExprKind::Unit => Operand::Unit,
             TypedExprKind::Int(v) => Operand::Val(LpvmVal::IntLit(*v), PlainType::int()),
             TypedExprKind::Bool(b) => Operand::Val(LpvmVal::BoolLit(*b), PlainType::bool_ty()),
+            TypedExprKind::Bytes(bytes) => {
+                let out_reg = self
+                    .reg_gen
+                    .fresh_reg(hint.unwrap_or("bytes"), expr.ty.clone());
+                goals.push(LpvmGoal::PrimOp {
+                    op: "const_bytes".to_string(),
+                    inputs: vec![LpvmVal::Bytes(bytes.clone())],
+                    outputs: vec![out_reg.clone()],
+                });
+                Operand::Val(LpvmVal::reg(out_reg.name), expr.ty.clone())
+            }
 
             TypedExprKind::Var { name, consumed } => {
                 if expr.ty.is_unit_erased() {
@@ -4044,7 +4055,10 @@ fn collect_used_vars_expr(
     out: &mut BTreeSet<String>,
 ) {
     match &expr.kind {
-        TypedExprKind::Unit | TypedExprKind::Int(_) | TypedExprKind::Bool(_) => {}
+        TypedExprKind::Unit
+        | TypedExprKind::Int(_)
+        | TypedExprKind::Bool(_)
+        | TypedExprKind::Bytes(_) => {}
         TypedExprKind::Var { name, .. } => {
             if !bound.contains(name) {
                 out.insert(name.clone());
@@ -4236,6 +4250,7 @@ fn collect_assigned_vars_expr(
         TypedExprKind::Unit
         | TypedExprKind::Int(_)
         | TypedExprKind::Bool(_)
+        | TypedExprKind::Bytes(_)
         | TypedExprKind::Var { .. } => {}
         TypedExprKind::BinOp { lhs, rhs, .. } | TypedExprKind::Pair(lhs, rhs) => {
             collect_assigned_vars_expr(lhs, bound, out);

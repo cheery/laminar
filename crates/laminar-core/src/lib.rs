@@ -16,8 +16,8 @@ pub mod types;
 
 pub use diag::Diagnostic;
 pub use lpvm::{
-    lower_proc_signature, CmpOp, LinTerm, LpvmBody, LpvmEnd, LpvmGoal, LpvmModule, LpvmProc,
-    LpvmVal, PosTerm, ProcContracts, RelAtom, TypedReg, VarExpr,
+    format_byte_literal, lower_proc_signature, CmpOp, LinTerm, LpvmBody, LpvmEnd, LpvmGoal,
+    LpvmModule, LpvmProc, LpvmVal, PosTerm, ProcContracts, RelAtom, TypedReg, VarExpr,
 };
 pub use span::Span;
 pub use types::{FlowType, ParamType, PlainType, RetType, ScalarType};

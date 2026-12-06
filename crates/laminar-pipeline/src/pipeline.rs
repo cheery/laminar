@@ -7,12 +7,12 @@ use laminar_core::{
     lower_proc_signature, Diagnostic, LpvmModule, PlainType, ProcContracts, RetType, Span,
 };
 use laminar_flow::{ExternProcDecl, FlowModule, FlowProcDecl};
-use laminar_lpvm::{ExternSig, E_LPVM_REDEF};
+use laminar_lpvm::{ExternSig, HostPurity, HostRegistry, E_LPVM_REDEF};
 use laminar_reactor::{ReactorModule, VerifiedReactorModule};
 
 use crate::bridge::{
-    build_pipeline_prim_registry, canonicalize_flow_lpvm, canonicalize_reactor_lpvm,
-    is_intrinsic_flow_extern, resolve_contracts_for_proc,
+    build_pipeline_prim_registry_with_purities, canonicalize_flow_lpvm,
+    canonicalize_verified_reactor_lpvm, is_intrinsic_flow_extern, resolve_contracts_for_proc,
 };
 
 /// Diagnostic code emitted when `ProgramUnit::proc_contracts` names an
@@ -90,34 +90,58 @@ impl ProgramUnit {
 }
 
 /// Configuration flags controlling [`compile_and_verify`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CompileOptions {
     /// Enables Stage 5 (`Oct_≠` relational safety & termination verification,
     /// verified `assert_cmp` erasure, and 2-phase neededness DCE). Defaults to `true`.
     pub verify_horn: bool,
+    /// Explicit opt-in Stage-4 DCE purity overrides for non-builtin `extern proc`
+    /// declarations (`specs/007-host-ffi.md` §1.2 `Extern-Effect-Default`).
+    /// Every non-builtin `extern proc` omitted here defaults to [`HostPurity::EffectRoot`].
+    pub host_purities: BTreeMap<String, HostPurity>,
 }
 
 impl Default for CompileOptions {
     fn default() -> Self {
-        Self { verify_horn: true }
+        Self::new()
     }
 }
 
 impl CompileOptions {
     /// Default options with full Horn safety verification and DCE enabled.
     pub const fn new() -> Self {
-        Self { verify_horn: true }
+        Self {
+            verify_horn: true,
+            host_purities: BTreeMap::new(),
+        }
     }
 
     /// Disables Stage 5 (`Oct_≠` + DCE), running Flow/Reactor elaboration and
     /// `laminar-lpvm` linear single-consumer verification only.
     pub const fn without_horn_verify() -> Self {
-        Self { verify_horn: false }
+        Self {
+            verify_horn: false,
+            host_purities: BTreeMap::new(),
+        }
+    }
+
+    /// Declares an explicit Stage-4 DCE [`HostPurity`] override for custom `extern proc` `name`.
+    pub fn with_host_purity(mut self, name: impl Into<String>, purity: HostPurity) -> Self {
+        self.host_purities.insert(name.into(), purity);
+        self
+    }
+
+    /// Imports all declared [`HostPurity`] classifications registered in `host`.
+    pub fn with_host_registry_purities(mut self, host: &HostRegistry) -> Self {
+        for (name, _sig, purity) in host.iter_specs() {
+            self.host_purities.insert(name.to_string(), purity);
+        }
+        self
     }
 }
 
 /// Verified, translation-validated compilation output ready for deterministic
-/// execution via [`crate::run_proc`] or [`crate::ReactorSim`].
+/// execution via [`crate::run_proc`], [`crate::run_proc_with_host`], or [`crate::ReactorSim`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompiledArtifact {
     /// Final verified (and DCE-optimized when `verify_horn` is enabled) `LPVM_L` module.
@@ -126,11 +150,31 @@ pub struct CompiledArtifact {
     pub pre_opt_lpvm: LpvmModule,
     /// Erased plain-type external procedure signatures linked against `lpvm`.
     pub extern_sigs: Vec<ExternSig>,
+    /// Source declaration spans for external procedures (used by [`validate_host_bindings`]).
+    pub extern_spans: BTreeMap<String, Span>,
     /// Verified static reactor hierarchy, ownership summary, and `γ_N` causality
     /// schedule when `ProgramUnit::reactors` is `Some`.
     pub verified_reactors: Option<VerifiedReactorModule>,
     /// Canonical whole-tag entry procedure `step_tag_<root>` when `reactors` is `Some`.
     pub step_proc_name: Option<String>,
+}
+
+/// Stage 5.5 pre-execution host link verifier (`specs/007-host-ffi.md` §1.2 & §2.1).
+///
+/// Verifies that every non-builtin `extern proc` in `artifact.extern_sigs` has a
+/// bound callback in `host` (`E-FFI-UNBOUND-EXTERN`) with an identical unit-erased
+/// `(inputs ; outputs)` signature (`E-FFI-SIG-MISMATCH`).
+pub fn validate_host_bindings(
+    artifact: &CompiledArtifact,
+    host: &HostRegistry,
+) -> Result<(), Vec<Diagnostic>> {
+    host.validate_externs(&artifact.extern_sigs, |name| {
+        artifact
+            .extern_spans
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| Span::synthetic(name.to_string()))
+    })
 }
 
 /// Output format for [`render_diagnostics`].
@@ -219,8 +263,8 @@ pub fn compile_and_verify(
     let mut flow_lpvm = flow_res.expect("checked Ok");
     canonicalize_flow_lpvm(&unit.flow, &mut flow_lpvm);
 
-    // Build lowered external signatures (`ExternSig`) from `unit.flow.externs`.
-    let (extern_sigs, raw_extern_tuples) = lower_flow_externs(&unit.flow.externs)?;
+    // Build lowered external signatures (`ExternSig`) and spans from `unit.flow.externs`.
+    let (extern_sigs, extern_spans, raw_extern_tuples) = lower_flow_externs(&unit.flow.externs)?;
 
     // Preserve any explicitly contracted or rooted `react_*` / `join_*` procedures.
     let mut preserved_reactor_procs: BTreeSet<String> =
@@ -235,7 +279,7 @@ pub fn compile_and_verify(
                 .find(|p| p.name.starts_with("step_tag_"))
                 .map(|p| p.name.clone())
                 .unwrap_or_else(|| format!("step_tag_{}", verified.hierarchy.root_decl_name));
-            canonicalize_reactor_lpvm(&mut r_lpvm, &preserved_reactor_procs);
+            canonicalize_verified_reactor_lpvm(&verified, &mut r_lpvm, &preserved_reactor_procs);
             (Some(verified), Some(step_name), r_lpvm.procs)
         }
         Some(Err(_)) => unreachable!("checked above"),
@@ -257,12 +301,13 @@ pub fn compile_and_verify(
 
     // Stage 5: Horn Safety Verification (`Oct_≠`), Assertion Erasure & 2-Phase DCE.
     let final_lpvm = if opts.verify_horn {
-        let prim_registry = build_pipeline_prim_registry(
+        let prim_registry = build_pipeline_prim_registry_with_purities(
             &raw_extern_tuples,
             &unit.flow.externs,
             &unit.proc_contracts,
+            &opts.host_purities,
         );
-        let effective_roots = compute_effective_roots(unit, step_proc_name.as_deref());
+        let effective_roots = compute_effective_roots(unit, step_proc_name.as_deref(), &merged);
         let root_refs: Vec<&str> = effective_roots.iter().map(String::as_str).collect();
         let optimized = laminar_verify::verify_and_optimize_with_registry(
             &merged,
@@ -281,6 +326,7 @@ pub fn compile_and_verify(
         lpvm: final_lpvm,
         pre_opt_lpvm,
         extern_sigs,
+        extern_spans,
         verified_reactors,
         step_proc_name,
     })
@@ -288,11 +334,13 @@ pub fn compile_and_verify(
 
 type LoweredExternList = (
     Vec<ExternSig>,
+    BTreeMap<String, Span>,
     Vec<(String, Vec<PlainType>, Vec<PlainType>)>,
 );
 
 fn lower_flow_externs(externs: &[ExternProcDecl]) -> Result<LoweredExternList, Vec<Diagnostic>> {
     let mut sigs = Vec::new();
+    let mut spans = BTreeMap::new();
     let mut tuples = Vec::new();
     let mut diags = Vec::new();
 
@@ -305,6 +353,7 @@ fn lower_flow_externs(externs: &[ExternProcDecl]) -> Result<LoweredExternList, V
                 let param_tys: Vec<_> = ext.params.iter().map(|p| p.ty.clone()).collect();
                 let (ins, outs) = lower_proc_signature(&param_tys, ret_ty);
                 sigs.push(ExternSig::new(ext.name.clone(), ins.clone(), outs.clone()));
+                spans.insert(ext.name.clone(), ext.span.clone());
                 tuples.push((ext.name.clone(), ins, outs));
             }
             RetType::Flow(_) => {
@@ -333,7 +382,7 @@ fn lower_flow_externs(externs: &[ExternProcDecl]) -> Result<LoweredExternList, V
     }
 
     if diags.is_empty() {
-        Ok((sigs, tuples))
+        Ok((sigs, spans, tuples))
     } else {
         Err(diags)
     }
@@ -470,7 +519,11 @@ fn attach_proc_contracts(
     }
 }
 
-fn compute_effective_roots(unit: &ProgramUnit, step_proc_name: Option<&str>) -> Vec<String> {
+fn compute_effective_roots(
+    unit: &ProgramUnit,
+    step_proc_name: Option<&str>,
+    merged: &LpvmModule,
+) -> Vec<String> {
     let lens_flow_names: BTreeSet<&str> = unit
         .flow
         .procs
@@ -495,6 +548,11 @@ fn compute_effective_roots(unit: &ProgramUnit, step_proc_name: Option<&str>) -> 
                 push_unique(r.clone());
             }
         }
+        for p in &merged.procs {
+            if p.name.starts_with("_lifecycle_") {
+                push_unique(p.name.clone());
+            }
+        }
         return roots;
     }
 
@@ -508,6 +566,11 @@ fn compute_effective_roots(unit: &ProgramUnit, step_proc_name: Option<&str>) -> 
     }
     if let Some(step_name) = step_proc_name {
         push_unique(step_name.to_string());
+    }
+    for p in &merged.procs {
+        if p.name.starts_with("_lifecycle_") {
+            push_unique(p.name.clone());
+        }
     }
     roots
 }

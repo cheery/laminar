@@ -17,8 +17,9 @@ use laminar_reactor::{
 
 use crate::lexer::{lex, Keyword, Token, TokenKind};
 use crate::surface::{
-    EffectMode, SurfaceActionCap, SurfaceEffect, SurfaceInvariant, SurfaceProgram,
-    SurfaceReactionDecl, SurfaceReactorDecl, SurfaceStateDecl, SurfaceTrigger,
+    EffectMode, SurfaceActionCap, SurfaceEffect, SurfaceExposeItem, SurfaceImportDecl,
+    SurfaceInvariant, SurfaceProgram, SurfaceReactionDecl, SurfaceReactorDecl, SurfaceStateDecl,
+    SurfaceTopDeclMeta, SurfaceTrigger, TopDeclKind,
 };
 use crate::{E_PARSE_CURRIED_FN, E_PARSE_MISSING_TILDE, E_PARSE_UNEXPECTED_TOKEN};
 
@@ -51,6 +52,7 @@ struct Parser<'a> {
     tokens: Vec<Token>,
     pos: usize,
     needed_assert_ops: BTreeMap<String, Span>,
+    needed_div_op: Option<Span>,
 }
 
 impl<'a> Parser<'a> {
@@ -60,6 +62,7 @@ impl<'a> Parser<'a> {
             tokens,
             pos: 0,
             needed_assert_ops: BTreeMap::new(),
+            needed_div_op: None,
         }
     }
 
@@ -224,38 +227,77 @@ impl<'a> Parser<'a> {
     // =========================================================================
 
     fn parse_program(&mut self) -> ParseResult<SurfaceProgram> {
+        let mut imports = Vec::new();
+        while self.peek() == &TokenKind::Kw(Keyword::Import) {
+            imports.push(self.parse_import_decl()?);
+        }
+
         let mut externs = Vec::new();
         let mut procs = Vec::new();
         let mut proc_contracts: BTreeMap<String, ProcContracts> = BTreeMap::new();
         let mut reactors = Vec::new();
+        let mut top_decls = Vec::new();
 
         while self.peek() != &TokenKind::Eof {
             if self.peek() == &TokenKind::Kw(Keyword::Reactor) {
-                reactors.push(self.parse_reactor_decl()?);
+                let (r_decl, r_name_span) = self.parse_reactor_decl()?;
+                top_decls.push(SurfaceTopDeclMeta {
+                    kind: TopDeclKind::Reactor,
+                    name: r_decl.name.clone(),
+                    name_span: r_name_span,
+                    decl_span: r_decl.span.clone(),
+                });
+                reactors.push(r_decl);
                 continue;
             }
 
             let leading_raw = self.parse_raw_contract_clauses()?;
 
             match self.peek() {
+                TokenKind::Kw(Keyword::Import) => {
+                    let imp_tok = self.cur().clone();
+                    return Err(Box::new(
+                        Diagnostic::new(
+                            E_PARSE_UNEXPECTED_TOKEN,
+                            imp_tok.span,
+                            "`import` declarations are only permitted in the file header before any top-level declarations.".to_string(),
+                        )
+                        .with_repair(
+                            "Move `import \"...\" exposing (...);` to the file header above all `extern proc`, `proc`, and `reactor` declarations",
+                        )
+                        .with_blind_spot(UNEXPECTED_TOKEN_BLIND_SPOT),
+                    ));
+                }
                 TokenKind::Kw(Keyword::Extern) => {
-                    let (ext, contracts) = self.parse_extern_decl(leading_raw)?;
+                    let (ext, ext_name_span, contracts) = self.parse_extern_decl(leading_raw)?;
                     if !contracts.requires.is_empty()
                         || !contracts.ensures.is_empty()
                         || contracts.decreases.is_some()
                     {
                         proc_contracts.insert(ext.name.clone(), contracts);
                     }
+                    top_decls.push(SurfaceTopDeclMeta {
+                        kind: TopDeclKind::ExternProc,
+                        name: ext.name.clone(),
+                        name_span: ext_name_span,
+                        decl_span: ext.span.clone(),
+                    });
                     externs.push(ext);
                 }
                 TokenKind::Kw(Keyword::Proc) => {
-                    let (decl, contracts) = self.parse_proc_decl(leading_raw)?;
+                    let (decl, proc_name_span, contracts) = self.parse_proc_decl(leading_raw)?;
                     if !contracts.requires.is_empty()
                         || !contracts.ensures.is_empty()
                         || contracts.decreases.is_some()
                     {
                         proc_contracts.insert(decl.name.clone(), contracts);
                     }
+                    top_decls.push(SurfaceTopDeclMeta {
+                        kind: TopDeclKind::Proc,
+                        name: decl.name.clone(),
+                        name_span: proc_name_span,
+                        decl_span: decl.span.clone(),
+                    });
                     procs.push(decl);
                 }
                 _ => {
@@ -274,7 +316,7 @@ impl<'a> Parser<'a> {
             }
         }
 
-        // Synthesize any `assert_<op>` intrinsics not already declared by the user.
+        // Synthesize any `assert_<op>` or `div_int` intrinsics not already declared by the user.
         let declared_names: BTreeSet<&str> = externs
             .iter()
             .map(|e| e.name.as_str())
@@ -294,23 +336,95 @@ impl<'a> Parser<'a> {
                 ));
             }
         }
+        if let Some(ref sp) = self.needed_div_op {
+            if !declared_names.contains("div_int") {
+                synthesized_asserts.push(ExternProcDecl::plain(
+                    "div_int",
+                    vec![
+                        ProcParam::value("lhs", PlainType::int(), sp.clone()),
+                        ProcParam::value("rhs", PlainType::int(), sp.clone()),
+                    ],
+                    PlainType::int(),
+                    sp.clone(),
+                ));
+            }
+        }
 
         Ok(SurfaceProgram {
+            imports,
             externs,
             procs,
             proc_contracts,
             reactors,
+            top_decls,
             synthesized_asserts,
+        })
+    }
+
+    fn parse_import_decl(&mut self) -> ParseResult<SurfaceImportDecl> {
+        let imp_tok = self.expect_kw(Keyword::Import)?;
+        let (path, path_span) = match self.peek().clone() {
+            TokenKind::ImportPathLit(p) => {
+                let tok = self.advance();
+                (p, tok.span)
+            }
+            _ => {
+                return Err(self.unexpected(
+                    "quoted module path `\"path.lam\"` after `import`",
+                    ["Write `import \"module.lam\" exposing (sym_1, sym_2);`".to_string()],
+                ));
+            }
+        };
+        let _ = self.expect_kw(Keyword::Exposing)?;
+        let _ = self.expect(&TokenKind::LParen, "`(` after `exposing`")?;
+
+        let mut exposing = Vec::new();
+        loop {
+            if self.peek() == &TokenKind::Star {
+                let star_tok = self.advance();
+                return Err(Box::new(
+                    Diagnostic::new(
+                        E_PARSE_UNEXPECTED_TOKEN,
+                        star_tok.span,
+                        "Wildcard glob `exposing (*)` is forbidden in `.lam` (`specs/005` §1.2)."
+                            .to_string(),
+                    )
+                    .with_repair(format!(
+                        "List each imported symbol explicitly in `import \"{path}\" exposing (sym_1, sym_2);`"
+                    ))
+                    .with_blind_spot(UNEXPECTED_TOKEN_BLIND_SPOT),
+                ));
+            }
+            if !exposing.is_empty() && self.peek() == &TokenKind::RParen {
+                break;
+            }
+            let (sym_name, sym_span) = self.expect_ident("exposed symbol name in `exposing (...)`")?;
+            exposing.push(SurfaceExposeItem {
+                name: sym_name,
+                span: sym_span,
+            });
+            if self.eat(&TokenKind::Comma).is_none() {
+                break;
+            }
+        }
+
+        let _ = self.expect(&TokenKind::RParen, "`)` closing `exposing (...)`")?;
+        let semi = self.expect(&TokenKind::Semi, "`;` after `import` declaration")?;
+        Ok(SurfaceImportDecl {
+            path,
+            path_span,
+            exposing,
+            span: imp_tok.span.merge(&semi.span),
         })
     }
 
     fn parse_extern_decl(
         &mut self,
         mut raw_clauses: Vec<RawContractClause>,
-    ) -> ParseResult<(ExternProcDecl, ProcContracts)> {
+    ) -> ParseResult<(ExternProcDecl, Span, ProcContracts)> {
         let ext_tok = self.expect_kw(Keyword::Extern)?;
         let _ = self.expect_kw(Keyword::Proc)?;
-        let (name, _) = self.expect_ident("external procedure name")?;
+        let (name, name_span) = self.expect_ident("external procedure name")?;
         let _ = self.expect(&TokenKind::LParen, "`(`")?;
         let params = self.parse_param_list()?;
         let _ = self.expect(&TokenKind::RParen, "`)`")?;
@@ -346,15 +460,15 @@ impl<'a> Parser<'a> {
             ret,
             span,
         };
-        Ok((decl, contracts))
+        Ok((decl, name_span, contracts))
     }
 
     fn parse_proc_decl(
         &mut self,
         mut raw_clauses: Vec<RawContractClause>,
-    ) -> ParseResult<(FlowProcDecl, ProcContracts)> {
+    ) -> ParseResult<(FlowProcDecl, Span, ProcContracts)> {
         let proc_tok = self.expect_kw(Keyword::Proc)?;
-        let (name, _) = self.expect_ident("procedure name")?;
+        let (name, name_span) = self.expect_ident("procedure name")?;
         let _ = self.expect(&TokenKind::LParen, "`(`")?;
         let params = self.parse_param_list()?;
         let _ = self.expect(&TokenKind::RParen, "`)`")?;
@@ -400,7 +514,7 @@ impl<'a> Parser<'a> {
             body,
             span,
         };
-        Ok((decl, contracts))
+        Ok((decl, name_span, contracts))
     }
 
     fn parse_param_list(&mut self) -> ParseResult<Vec<ProcParam>> {
@@ -1411,10 +1525,25 @@ impl<'a> Parser<'a> {
 
     fn parse_mul_expr(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<Expr> {
         let mut lhs = self.parse_prefix_expr(local_vars)?;
-        while self.eat(&TokenKind::Star).is_some() {
-            let rhs = self.parse_prefix_expr(local_vars)?;
-            let sp = lhs.span.merge(&rhs.span);
-            lhs = Expr::bin_op(BinOp::Mul, lhs, rhs, sp);
+        loop {
+            if self.eat(&TokenKind::Star).is_some() {
+                let rhs = self.parse_prefix_expr(local_vars)?;
+                let sp = lhs.span.merge(&rhs.span);
+                lhs = Expr::bin_op(BinOp::Mul, lhs, rhs, sp);
+            } else if self.eat(&TokenKind::Slash).is_some() {
+                let rhs = self.parse_prefix_expr(local_vars)?;
+                let sp = lhs.span.merge(&rhs.span);
+                if self.needed_div_op.is_none() {
+                    self.needed_div_op = Some(sp.clone());
+                }
+                lhs = Expr::call(
+                    "div_int",
+                    vec![CallArg::Val(lhs), CallArg::Val(rhs)],
+                    sp,
+                );
+            } else {
+                break;
+            }
         }
         Ok(lhs)
     }
@@ -1537,6 +1666,26 @@ impl<'a> Parser<'a> {
             TokenKind::BoolLit(b) => {
                 let tok = self.advance();
                 Ok(Expr::bool_lit(b, tok.span))
+            }
+
+            TokenKind::ByteLit(bytes) => {
+                let tok = self.advance();
+                Ok(Expr::bytes(bytes, tok.span))
+            }
+
+            TokenKind::ImportPathLit(raw) => {
+                let tok = self.advance();
+                Err(Box::new(
+                    Diagnostic::new(
+                        E_PARSE_UNEXPECTED_TOKEN,
+                        tok.span,
+                        format!(
+                            "Unprefixed string literal `\"{raw}\"` is reserved for `import \"...\"` module paths and cannot be used as a value expression."
+                        ),
+                    )
+                    .with_repair("Prefix the literal with b to form an immutable !Bytes slice: b\"...\"")
+                    .with_blind_spot(UNEXPECTED_TOKEN_BLIND_SPOT),
+                ))
             }
 
             TokenKind::Kw(Keyword::If) => self.parse_if_expr(local_vars),
@@ -2040,9 +2189,9 @@ impl<'a> Parser<'a> {
     // §3.5 Reactor & Reaction Declarations (`Reactor⁰`)
     // =========================================================================
 
-    fn parse_reactor_decl(&mut self) -> ParseResult<SurfaceReactorDecl> {
+    fn parse_reactor_decl(&mut self) -> ParseResult<(SurfaceReactorDecl, Span)> {
         let r_tok = self.expect_kw(Keyword::Reactor)?;
-        let (name, _) = self.expect_ident("reactor name")?;
+        let (name, name_span) = self.expect_ident("reactor name")?;
         let _ = self.expect(&TokenKind::LBrace, "`{`")?;
 
         let mut state: Option<SurfaceStateDecl> = None;
@@ -2114,23 +2263,64 @@ impl<'a> Parser<'a> {
                     let mut min_delay = 0u64;
                     let mut min_spacing = 0u64;
                     let mut policy = SpacingPolicy::Defer;
+                    let mut capacity: Option<usize> = None;
+                    let mut seen_min_delay = false;
+                    let mut seen_min_spacing = false;
+                    let mut seen_policy = false;
+                    let mut seen_capacity = false;
 
                     if self.eat(&TokenKind::LBracket).is_some() {
                         while self.peek() != &TokenKind::RBracket && self.peek() != &TokenKind::Eof
                         {
                             match self.peek() {
                                 TokenKind::Kw(Keyword::MinDelay) => {
-                                    let _ = self.advance();
+                                    let attr_tok = self.advance();
+                                    if seen_min_delay {
+                                        return Err(Box::new(
+                                            Diagnostic::new(
+                                                E_PARSE_UNEXPECTED_TOKEN,
+                                                attr_tok.span,
+                                                format!("Duplicate `min_delay` attribute on action `{a_name}`."),
+                                            )
+                                            .with_repair("Specify `min_delay` at most once inside `[ ... ]`")
+                                            .with_blind_spot(UNEXPECTED_TOKEN_BLIND_SPOT),
+                                        ));
+                                    }
+                                    seen_min_delay = true;
                                     let _ = self.expect(&TokenKind::Colon, "`:`")?;
                                     min_delay = self.expect_int_u64("`min_delay`")?.0;
                                 }
                                 TokenKind::Kw(Keyword::MinSpacing) => {
-                                    let _ = self.advance();
+                                    let attr_tok = self.advance();
+                                    if seen_min_spacing {
+                                        return Err(Box::new(
+                                            Diagnostic::new(
+                                                E_PARSE_UNEXPECTED_TOKEN,
+                                                attr_tok.span,
+                                                format!("Duplicate `min_spacing` attribute on action `{a_name}`."),
+                                            )
+                                            .with_repair("Specify `min_spacing` at most once inside `[ ... ]`")
+                                            .with_blind_spot(UNEXPECTED_TOKEN_BLIND_SPOT),
+                                        ));
+                                    }
+                                    seen_min_spacing = true;
                                     let _ = self.expect(&TokenKind::Colon, "`:`")?;
                                     min_spacing = self.expect_int_u64("`min_spacing`")?.0;
                                 }
                                 TokenKind::Kw(Keyword::Policy) => {
-                                    let _ = self.advance();
+                                    let attr_tok = self.advance();
+                                    if seen_policy {
+                                        return Err(Box::new(
+                                            Diagnostic::new(
+                                                E_PARSE_UNEXPECTED_TOKEN,
+                                                attr_tok.span,
+                                                format!("Duplicate `policy` attribute on action `{a_name}`."),
+                                            )
+                                            .with_repair("Specify `policy` at most once inside `[ ... ]`")
+                                            .with_blind_spot(UNEXPECTED_TOKEN_BLIND_SPOT),
+                                        ));
+                                    }
+                                    seen_policy = true;
                                     let _ = self.expect(&TokenKind::Colon, "`:`")?;
                                     policy = match self.peek() {
                                         TokenKind::Kw(Keyword::Defer) => {
@@ -2153,10 +2343,39 @@ impl<'a> Parser<'a> {
                                         }
                                     };
                                 }
+                                TokenKind::Ident(s) if s == "capacity" => {
+                                    let attr_tok = self.advance();
+                                    if seen_capacity {
+                                        return Err(Box::new(
+                                            Diagnostic::new(
+                                                E_PARSE_UNEXPECTED_TOKEN,
+                                                attr_tok.span,
+                                                format!("Duplicate `capacity` attribute on action `{a_name}`."),
+                                            )
+                                            .with_repair("Specify `capacity` at most once inside `[ ... ]`")
+                                            .with_blind_spot(UNEXPECTED_TOKEN_BLIND_SPOT),
+                                        ));
+                                    }
+                                    seen_capacity = true;
+                                    let _ = self.expect(&TokenKind::Colon, "`:`")?;
+                                    let (raw_cap, cap_sp) = self.expect_int_u64("`capacity`")?;
+                                    let cap_usize = usize::try_from(raw_cap).map_err(|_| {
+                                        Box::new(
+                                            Diagnostic::new(
+                                                E_PARSE_UNEXPECTED_TOKEN,
+                                                cap_sp,
+                                                format!("Action capacity `{raw_cap}` exceeds platform `usize` range."),
+                                            )
+                                            .with_repair("Specify a bounded positive queue capacity such as `capacity: 64`")
+                                            .with_blind_spot(UNEXPECTED_TOKEN_BLIND_SPOT),
+                                        )
+                                    })?;
+                                    capacity = Some(cap_usize);
+                                }
                                 _ => {
                                     return Err(self.unexpected(
-                                        "action attribute (`min_delay`, `min_spacing`, or `policy`)",
-                                        ["Use `[min_delay: 0, min_spacing: 0, policy: Defer]`".to_string()],
+                                        "action attribute (`min_delay`, `min_spacing`, `policy`, or `capacity`)",
+                                        ["Use `[min_delay: 0, min_spacing: 0, policy: Defer, capacity: 64]`".to_string()],
                                     ));
                                 }
                             }
@@ -2169,7 +2388,7 @@ impl<'a> Parser<'a> {
 
                     let semi = self.expect(&TokenKind::Semi, "`;`")?;
                     let sp = orig_tok.span.merge(&semi.span);
-                    let decl = if is_logical {
+                    let mut decl = if is_logical {
                         ActionDecl::logical(a_name, a_ty, sp)
                     } else {
                         ActionDecl::physical(a_name, a_ty, sp)
@@ -2177,6 +2396,9 @@ impl<'a> Parser<'a> {
                     .with_min_delay(min_delay)
                     .with_min_spacing(min_spacing)
                     .with_policy(policy);
+                    if let Some(cap) = capacity {
+                        decl = decl.with_capacity(cap);
+                    }
                     actions.push(decl);
                 }
                 TokenKind::Kw(Keyword::Child) => {
@@ -2225,18 +2447,21 @@ impl<'a> Parser<'a> {
         }
 
         let rb = self.expect(&TokenKind::RBrace, "`}`")?;
-        Ok(SurfaceReactorDecl {
-            name,
-            state,
-            inputs,
-            outputs,
-            actions,
-            children,
-            connections,
-            invariants,
-            reactions,
-            span: r_tok.span.merge(&rb.span),
-        })
+        Ok((
+            SurfaceReactorDecl {
+                name,
+                state,
+                inputs,
+                outputs,
+                actions,
+                children,
+                connections,
+                invariants,
+                reactions,
+                span: r_tok.span.merge(&rb.span),
+            },
+            name_span,
+        ))
     }
 
     fn parse_port_ref(&mut self) -> ParseResult<(PortRef, Span)> {

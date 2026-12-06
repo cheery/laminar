@@ -1,5 +1,6 @@
-//! Intermediate `.lam` surface AST nodes bridging `LL(1)` parsing (`parser`)
-//! and unified `ProgramUnit` / `ReactionBody` elaboration (`elaborate`).
+//! Intermediate `.lam` surface AST nodes bridging `LL(1)` parsing (`parser`),
+//! multi-file `G_mod` linking (`loader`), and unified `ProgramUnit` / `ReactionBody`
+//! elaboration (`elaborate`).
 
 use std::collections::BTreeMap;
 
@@ -9,14 +10,51 @@ use laminar_reactor::{
     ActionDecl, ChildDecl, Connection, PortDecl, PortRef, Priority, SourceBinding,
 };
 
+/// Single identifier listed in `exposing (sym_1, sym_2)` (`specs/005-module-imports.md` §1.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SurfaceExposeItem {
+    pub name: String,
+    pub span: Span,
+}
+
+/// Header-only `import "path.lam" exposing (sym_1, ...);` declaration (`specs/005-module-imports.md` §1.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SurfaceImportDecl {
+    pub path: String,
+    pub path_span: Span,
+    pub exposing: Vec<SurfaceExposeItem>,
+    pub span: Span,
+}
+
+/// Category of a top-level `.lam` declaration in `TopDecl*` (`specs/005-module-imports.md` §4.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TopDeclKind {
+    ExternProc,
+    Proc,
+    Reactor,
+}
+
+/// Source-order metadata for a top-level declaration in a `.lam` file, recording
+/// both its identifier `name_span` (for `E-IMPORT-COLLISION`) and `decl_span`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SurfaceTopDeclMeta {
+    pub kind: TopDeclKind,
+    pub name: String,
+    pub name_span: Span,
+    pub decl_span: Span,
+}
+
 /// Complete parsed `.lam` surface program prior to reaction-body lowering.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SurfaceProgram {
+    pub imports: Vec<SurfaceImportDecl>,
     pub externs: Vec<ExternProcDecl>,
     pub procs: Vec<FlowProcDecl>,
     pub proc_contracts: BTreeMap<String, ProcContracts>,
     pub reactors: Vec<SurfaceReactorDecl>,
-    /// Auto-synthesized `assert_*` intrinsic extern declarations referenced in `procs` / reactions.
+    /// Source-order top-level declaration metadata (`extern proc`, `proc`, `reactor`).
+    pub top_decls: Vec<SurfaceTopDeclMeta>,
+    /// Auto-synthesized `assert_*` / `div_int` intrinsic extern declarations referenced in `procs` / reactions.
     pub synthesized_asserts: Vec<ExternProcDecl>,
 }
 

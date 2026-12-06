@@ -1,11 +1,13 @@
-//! `.lam` UTF-8 lexer, zero-backtracking `LL(1)` recursive-descent parser, and
-//! unified `ProgramUnit` elaborator (`specs/004-surface-and-pipeline.md`).
+//! `.lam` UTF-8 lexer, zero-backtracking `LL(1)` recursive-descent parser,
+//! multi-file `G_mod` package loader, and unified `ProgramUnit` elaborator
+//! (`specs/004`–`specs/007`).
 
 #![forbid(unsafe_code)]
 #![deny(missing_debug_implementations)]
 
 pub mod elaborate;
 pub mod lexer;
+pub mod loader;
 pub mod parser;
 pub mod surface;
 
@@ -13,11 +15,16 @@ use laminar_core::{Diagnostic, LpvmModule};
 use laminar_pipeline::{compile_and_verify, CompileOptions, CompiledArtifact, ProgramUnit};
 
 pub use elaborate::{elaborate_surface_program, ParsedSurfaceProgram};
-pub use lexer::{lex, Keyword, Token, TokenKind};
+pub use lexer::{decode_byte_literal_str, lex, Keyword, Token, TokenKind};
+pub use loader::{
+    compile_package, load_and_elaborate_package, mangle_module_stem_slug, sort_diagnostics,
+    FsSourceLoader, InMemoryLoader, LoadedSource, SourceLoadError, SourceLoader,
+};
 pub use parser::parse_surface_program;
 pub use surface::{
-    EffectMode, SurfaceActionCap, SurfaceEffect, SurfaceInvariant, SurfaceProgram,
-    SurfaceReactionDecl, SurfaceReactorDecl, SurfaceStateDecl, SurfaceTrigger,
+    EffectMode, SurfaceActionCap, SurfaceEffect, SurfaceExposeItem, SurfaceImportDecl,
+    SurfaceInvariant, SurfaceProgram, SurfaceReactionDecl, SurfaceReactorDecl, SurfaceStateDecl,
+    SurfaceTopDeclMeta, SurfaceTrigger, TopDeclKind,
 };
 
 /// Diagnostic code emitted when `~` is omitted on a lens assignment (`:=`),
@@ -31,10 +38,51 @@ pub const E_PARSE_CURRIED_FN: &str = "E-PARSE-CURRIED-FN";
 /// Diagnostic code emitted on any `LL(1)` lexical or syntactic token mismatch.
 pub const E_PARSE_UNEXPECTED_TOKEN: &str = "E-PARSE-UNEXPECTED-TOKEN";
 
+/// Diagnostic code emitted when a `b"..."` byte literal reaches a raw newline or EOF
+/// before its closing `"` (`specs/006-byte-literals.md` §1.3).
+pub const E_LEX_UNTERMINATED_BYTES: &str = "E-LEX-UNTERMINATED-BYTES";
+
+/// Diagnostic code emitted when a `b"..."` byte literal contains a non-ASCII scalar
+/// (`ch > U+007F`) or raw ASCII control character (`specs/006-byte-literals.md` §1.3).
+pub const E_LEX_NON_ASCII_BYTES: &str = "E-LEX-NON-ASCII-BYTES";
+
+/// Diagnostic code emitted when a `b"..."` byte literal contains an unknown `\` escape
+/// or malformed `\xHH` sequence (`specs/006-byte-literals.md` §1.3).
+pub const E_LEX_INVALID_BYTE_ESCAPE: &str = "E-LEX-INVALID-BYTE-ESCAPE";
+
+/// Diagnostic code emitted when an `import "..."` path violates POSIX `ValidImportPath`
+/// grammar or escapes `package_root` (`specs/005-module-imports.md` §2.2).
+pub const E_IMPORT_INVALID_PATH: &str = "E-IMPORT-INVALID-PATH";
+
+/// Diagnostic code emitted when a valid `package_root`-confined import path does not
+/// resolve to an existing `.lam` file (`specs/005-module-imports.md` §2.2).
+pub const E_IMPORT_NOT_FOUND: &str = "E-IMPORT-NOT-FOUND";
+
+/// Diagnostic code emitted when 3-color DFS detects a cycle in `G_mod`
+/// (`specs/005-module-imports.md` §3.2).
+pub const E_IMPORT_CYCLE: &str = "E-IMPORT-CYCLE";
+
+/// Diagnostic code emitted when an `exposing (...)` symbol is not defined directly in
+/// the target module's own `TopDecl*` (`specs/005-module-imports.md` §4.1).
+pub const E_IMPORT_UNKNOWN_SYMBOL: &str = "E-IMPORT-UNKNOWN-SYMBOL";
+
+/// Diagnostic code emitted when top-level bindings in `Env_top(u)` collide across
+/// `ExposeList`, multiple `ImportDecl`s, or local `TopDecl`s (`specs/005-module-imports.md` §4.2).
+pub const E_IMPORT_COLLISION: &str = "E-IMPORT-COLLISION";
+
+/// Diagnostic code emitted when two modules declare `extern proc f` with non-α-equivalent
+/// signatures or `requires`/`ensures` contracts (`specs/005-module-imports.md` §4.3).
+pub const E_IMPORT_EXTERN_MISMATCH: &str = "E-IMPORT-EXTERN-MISMATCH";
+
 /// Lexes, parses, and elaborates a UTF-8 `.lam` source file into a
 /// [`ParsedSurfaceProgram`].
 pub fn parse_program(file: &str, source: &str) -> Result<ParsedSurfaceProgram, Vec<Diagnostic>> {
     let surface = parse_surface_program(file, source)?;
+    if !surface.imports.is_empty() {
+        let entry_id = loader::normalize_single_file_id(file);
+        let single_loader = InMemoryLoader::from_files([(entry_id.clone(), source.to_string())]);
+        return load_and_elaborate_package(&entry_id, &single_loader, None);
+    }
     elaborate_surface_program(surface, None)
 }
 
@@ -54,6 +102,11 @@ pub fn compile_source(
     explicit_reactor: Option<&str>,
 ) -> Result<(ParsedSurfaceProgram, CompiledArtifact), Vec<Diagnostic>> {
     let surface = parse_surface_program(file, source)?;
+    if !surface.imports.is_empty() {
+        let entry_id = loader::normalize_single_file_id(file);
+        let single_loader = InMemoryLoader::from_files([(entry_id.clone(), source.to_string())]);
+        return compile_package(&entry_id, &single_loader, opts, explicit_reactor);
+    }
     let parsed = elaborate_surface_program(surface, explicit_reactor)?;
     let artifact = compile_and_verify(&parsed.unit, opts)?;
     if opts.verify_horn && !parsed.initiation_diagnostics.is_empty() {
@@ -559,5 +612,1014 @@ proc test_pair_lens(p: Buf * Int / Buf * Int) -> 1 {
         let errs_ext =
             parse_program("bad_ext.lam", bad_ext).expect_err("decreases on extern must fail");
         assert_eq!(errs_ext[0].code, E_PARSE_UNEXPECTED_TOKEN);
+    }
+
+    // =========================================================================
+    // Specification 005 (`G_mod` Multi-File Imports & Canonical Linker) Tests
+    // =========================================================================
+
+    #[derive(Debug)]
+    struct CountingLoader {
+        inner: super::InMemoryLoader,
+        counts: std::cell::RefCell< std::collections::BTreeMap<String, usize>>,
+    }
+
+    impl CountingLoader {
+        fn new(inner: super::InMemoryLoader) -> Self {
+            Self {
+                inner,
+                counts: std::cell::RefCell::new(std::collections::BTreeMap::new()),
+            }
+        }
+
+        fn count_for(&self, id: &str) -> usize {
+            self.counts.borrow().get(id).copied().unwrap_or(0)
+        }
+    }
+
+    impl super::SourceLoader for CountingLoader {
+        fn load_module(
+            &self,
+            normalized_rel_path: &str,
+        ) -> Result<super::LoadedSource, super::SourceLoadError> {
+            *self
+                .counts
+                .borrow_mut()
+                .entry(normalized_rel_path.to_string())
+                .or_default() += 1;
+            self.inner.load_module(normalized_rel_path)
+        }
+    }
+
+    #[test]
+    fn spec_005_pos_01_multifile_buf_codec_and_dce_pure_observer() {
+        let codec_src = "\
+extern proc len_buf(b: Buf / Buf) -> Int;
+extern proc set_buf(b: Buf / Buf, idx: Int, val: Int) -> 1;
+extern proc append_int(b: Buf / Buf, x: Int) -> 1;
+extern proc freeze_buf(b: Buf) -> !Bytes;
+
+requires 1 <= len(b)
+ensures  1 <= len(post(b))
+proc write_magic(b: Buf / Buf, magic: Int) -> 1 {
+  let n = len_buf(~b);
+  assert 0 < n;
+  set_buf(~b, 0, magic);
+}
+
+requires 1 <= len(b)
+ensures  len(b) >= 1
+proc seal_frame(b: Buf, ver: Int) -> !Bytes {
+  append_int(~b, ver);
+  freeze_buf(b)
+}
+";
+        let main_src = "\
+import \"codec.lam\" exposing (write_magic, seal_frame);
+
+requires 1 <= len(pkt)
+proc build_packet(pkt: Buf, ver: Int) -> !Bytes {
+  write_magic(~pkt, 77);
+  seal_frame(pkt, ver)
+}
+";
+        let loader = super::InMemoryLoader::from_files([
+            ("codec.lam", codec_src),
+            ("main.lam", main_src),
+        ]);
+        let (parsed, artifact) =
+            super::compile_package("main.lam", &loader, &CompileOptions::new(), None)
+                .expect("specs/005 POS-01 package must verify and link");
+
+        assert_eq!(parsed.entry_module_id, "main.lam");
+        assert_eq!(parsed.resolve_entry_proc("build_packet"), Some("build_packet"));
+        assert_eq!(
+            parsed.resolve_entry_proc("write_magic"),
+            Some("codec__write_magic")
+        );
+        assert_eq!(
+            parsed.resolve_entry_proc("seal_frame"),
+            Some("codec__seal_frame")
+        );
+
+        let rendered = format_lpvm_module(&artifact.lpvm);
+        assert!(rendered.contains("codec__write_magic("));
+        assert!(rendered.contains("codec__seal_frame("));
+        assert!(rendered.contains("build_packet("));
+        assert!(!rendered.contains("len_buf("));
+        assert!(!rendered.contains("assert_cmp"));
+
+        let (outs, trace) = run_proc(
+            &artifact,
+            "build_packet",
+            vec![RtVal::buf(9, vec![0, 11]), RtVal::Int(3)],
+            DEFAULT_STEP_BUDGET,
+        )
+        .expect("build_packet must run");
+        assert_eq!(outs, vec![RtVal::shared_bytes(vec![77, 11, 3])]);
+        assert!(trace.live_bufs.is_empty());
+        assert_eq!(trace.frozen_bufs, vec![9]);
+    }
+
+    #[test]
+    fn spec_005_pos_02_diamond_dag_memoization_private_clamp_isolation_and_invariant() {
+        let protocol_src = "\
+ensures result == 1
+proc step_credit() -> Int {
+  1
+}
+";
+        let producer_src = "\
+import \"protocol.lam\" exposing (step_credit);
+
+proc clamp(x: Int) -> Int {
+  if x < 0 { 0 } else { x }
+}
+
+reactor Producer {
+  state  sent : Int = 0;
+  input  tick : 1;
+  output xfer : Int;
+
+  reaction emit priority 1 (
+    state:    sent : Int / Int,
+    triggers: (tick),
+    effects:  (xfer : OutShare(Int))
+  ) -> 1 {
+    let delta = step_credit();
+    ~sent := sent + delta;
+    set(~xfer, delta);
+  }
+}
+";
+        let consumer_src = "\
+import \"protocol.lam\" exposing (step_credit);
+
+proc clamp(x: Int, hi: Int) -> Int {
+  if x > hi { hi } else { x }
+}
+
+reactor Consumer {
+  state rcvd : Int = 0;
+  input xfer : Int;
+
+  reaction ingest priority 1 (
+    state:    rcvd : Int / Int,
+    triggers: (v : xfer)
+  ) -> 1 {
+    let _ = step_credit();
+    ~rcvd := rcvd + v;
+  }
+}
+";
+        let main_src = "\
+import \"producer.lam\" exposing (Producer);
+import \"consumer.lam\" exposing (Consumer);
+
+reactor Conservation {
+  input tick : 1;
+  child snd = Producer;
+  child rcv = Consumer;
+  connect tick -> snd.tick;
+  connect snd.xfer -> rcv.xfer;
+  invariant snd.sent - rcv.rcvd == 0;
+}
+";
+        let counting = CountingLoader::new(super::InMemoryLoader::from_files([
+            ("protocol.lam", protocol_src),
+            ("producer.lam", producer_src),
+            ("consumer.lam", consumer_src),
+            ("main.lam", main_src),
+        ]));
+
+        let (parsed, artifact) =
+            super::compile_package("main.lam", &counting, &CompileOptions::new(), None)
+                .expect("specs/005 POS-02 diamond package must prove Conservation invariant");
+
+        // `protocol.lam` must be loaded/lexed/parsed at most once across the diamond!
+        assert_eq!(counting.count_for("protocol.lam"), 1);
+        assert_eq!(verified_summary_counts(&parsed, &artifact), (4, 3));
+
+        // Both private `clamp` helpers exist in `pre_opt_lpvm` with distinct mangled names
+        // and are stripped by Stage-4b DCE from `artifact.lpvm`.
+        assert!(artifact
+            .pre_opt_lpvm
+            .procs
+            .iter()
+            .any(|p| p.name == "producer__clamp" && p.inputs.len() == 1));
+        assert!(artifact
+            .pre_opt_lpvm
+            .procs
+            .iter()
+            .any(|p| p.name == "consumer__clamp" && p.inputs.len() == 2));
+        assert!(!artifact
+            .lpvm
+            .procs
+            .iter()
+            .any(|p| p.name.ends_with("__clamp")));
+
+        // Re-rooting onto imported `Producer` via `with_root_reactor("Producer")` works cleanly:
+        let rerooted = parsed
+            .with_root_reactor("Producer")
+            .expect("imported Producer must resolve in Env_top(v_0)");
+        assert_eq!(
+            rerooted.unit.reactors.as_ref().unwrap().root,
+            "producer__Producer"
+        );
+    }
+
+    #[test]
+    fn spec_005_pos_03_fs_source_loader_package_root_subdirectories_and_spans() {
+        let pid = std::process::id();
+        let tmp_ws = std::env::temp_dir().join(format!("laminar_c020_pos03_{pid}"));
+        let _ = std::fs::remove_dir_all(&tmp_ws);
+        std::fs::create_dir_all(tmp_ws.join("pkg")).expect("mkdir pkg");
+        std::fs::create_dir_all(tmp_ws.join("cmd")).expect("mkdir cmd");
+
+        let math_src = "\
+requires 0 < d
+proc safe_div(n: Int, d: Int) -> Int {
+  n / d
+}
+";
+        let app_src = "\
+import \"../pkg/math.lam\" exposing (safe_div);
+
+proc quarter(total: Int) -> Int {
+  safe_div(total, 4)
+}
+";
+        let math_path = tmp_ws.join("pkg").join("math.lam");
+        let app_path = tmp_ws.join("cmd").join("app.lam");
+        std::fs::write(&math_path, math_src).expect("write math.lam");
+        std::fs::write(&app_path, app_src).expect("write app.lam");
+
+        let (fs_loader, entry_rel) =
+            super::FsSourceLoader::for_entry(&app_path, Some(&tmp_ws))
+                .expect("FsSourceLoader::for_entry must succeed");
+        assert_eq!(entry_rel, "cmd/app.lam");
+
+        let (parsed, artifact) =
+            super::compile_package(&entry_rel, &fs_loader, &CompileOptions::new(), None)
+                .expect("specs/005 POS-03 must compile and verify");
+        assert_eq!(verified_summary_counts(&parsed, &artifact), (2, 0));
+
+        // Host-independent `Span.file` invariant:
+        for p in &artifact.lpvm.procs {
+            if !p.name.starts_with('_') {
+                assert!(
+                    p.span.file == "cmd/app.lam" || p.span.file == "pkg/math.lam",
+                    "unexpected Span.file `{}`",
+                    p.span.file
+                );
+            }
+        }
+        assert!(artifact
+            .lpvm
+            .procs
+            .iter()
+            .any(|p| p.name == "pkg_smath__safe_div"));
+
+        let (outs, _) = run_proc(&artifact, "quarter", vec![RtVal::Int(100)], DEFAULT_STEP_BUDGET)
+            .expect("quarter(100) must evaluate");
+        assert_eq!(outs, vec![RtVal::Int(25)]);
+
+        // Symlink escaping `package_root` must be rejected with `E-IMPORT-INVALID-PATH`:
+        #[cfg(unix)]
+        {
+            let outside_dir = std::env::temp_dir().join(format!("laminar_c020_outside_{pid}"));
+            let _ = std::fs::remove_dir_all(&outside_dir);
+            std::fs::create_dir_all(&outside_dir).expect("mkdir outside");
+            let secret_file = outside_dir.join("secret.lam");
+            std::fs::write(&secret_file, "proc leak() -> Int { 7 }\n").expect("write secret");
+            let sym_path = tmp_ws.join("cmd").join("escaped_link.lam");
+            std::os::unix::fs::symlink(&secret_file, &sym_path).expect("symlink");
+
+            let bad_sym_app = tmp_ws.join("cmd").join("bad_sym.lam");
+            std::fs::write(
+                &bad_sym_app,
+                "import \"escaped_link.lam\" exposing (leak);\nproc f() -> Int { leak() }\n",
+            )
+            .expect("write bad_sym");
+
+            let errs = super::compile_package(
+                "cmd/bad_sym.lam",
+                &fs_loader,
+                &CompileOptions::without_horn_verify(),
+                None,
+            )
+            .expect_err("symlink outside package_root must fail");
+            assert_eq!(errs[0].code, super::E_IMPORT_INVALID_PATH);
+            let _ = std::fs::remove_dir_all(&outside_dir);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_ws);
+    }
+
+    #[test]
+    fn spec_005_neg_01_02_03_04_import_diagnostics_and_jsonl_cross_file_sorting() {
+        // NEG-01: Cyclic `ping.lam -> pong.lam -> ping.lam` + self-import
+        let cyc_loader = super::InMemoryLoader::from_files([
+            (
+                "ping.lam",
+                "import \"pong.lam\" exposing (pong_step);\nproc ping_step(x: Int) -> Int { pong_step(x) }\n",
+            ),
+            (
+                "pong.lam",
+                "import \"ping.lam\" exposing (ping_step);\nproc pong_step(x: Int) -> Int { ping_step(x) }\n",
+            ),
+        ]);
+        let cyc_errs = super::load_and_elaborate_package("ping.lam", &cyc_loader, None)
+            .expect_err("cycle must fail");
+        assert_eq!(cyc_errs.len(), 1);
+        assert_eq!(cyc_errs[0].code, super::E_IMPORT_CYCLE);
+        assert_eq!(cyc_errs[0].location.to_string(), "pong.lam:1:8");
+        assert!(cyc_errs[0]
+            .violation
+            .contains("`ping.lam -> pong.lam -> ping.lam`"));
+
+        let self_errs = parse_program(
+            "self.lam",
+            "import \"self.lam\" exposing (f);\nproc f() -> Int { 1 }\n",
+        )
+        .expect_err("self-import must fail");
+        assert_eq!(self_errs[0].code, super::E_IMPORT_CYCLE);
+        assert!(self_errs[0].violation.contains("`self.lam -> self.lam`"));
+
+        // NEG-02: Transitive non-re-export & unknown symbol (`E-IMPORT-UNKNOWN-SYMBOL`)
+        let trans_loader = super::InMemoryLoader::from_files([
+            ("base.lam", "proc hash_word(x: Int) -> Int { x * 31 }\n"),
+            (
+                "mid.lam",
+                "import \"base.lam\" exposing (hash_word);\nproc tag_word(x: Int) -> Int { hash_word(x) + 1 }\n",
+            ),
+            (
+                "top.lam",
+                "import \"mid.lam\" exposing (hash_word, tag_wrd);\nproc run_top(x: Int) -> Int { hash_word(x) + tag_wrd(x) }\n",
+            ),
+        ]);
+        let unk_errs = super::load_and_elaborate_package("top.lam", &trans_loader, None)
+            .expect_err("transitive + misspelled expose must fail");
+        assert_eq!(unk_errs.len(), 2);
+        assert_eq!(unk_errs[0].code, super::E_IMPORT_UNKNOWN_SYMBOL);
+        assert_eq!(unk_errs[0].location.to_string(), "top.lam:1:28");
+        assert!(unk_errs[0].repair[0].contains("import \"base.lam\" exposing (hash_word);"));
+        assert_eq!(unk_errs[1].code, super::E_IMPORT_UNKNOWN_SYMBOL);
+        assert_eq!(unk_errs[1].location.to_string(), "top.lam:1:39");
+        assert!(unk_errs[1].violation.contains("`tag_word`"));
+
+        // NEG-03 Case A: `..` escaping `package_root` + Windows backslash separator
+        let esc_errs = parse_program(
+            "/srv/app/escape.lam",
+            "import \"../secrets/keys.lam\" exposing (master_key);\nproc read_key() -> Int { master_key() }\n",
+        )
+        .expect_err("escaping .. must fail");
+        assert_eq!(esc_errs[0].code, super::E_IMPORT_INVALID_PATH);
+        assert_eq!(esc_errs[0].location.to_string(), "escape.lam:1:8");
+
+        let win_errs = parse_program(
+            "main.lam",
+            "import \"net\\codec.lam\" exposing (encode);\nproc f() -> Int { 0 }\n",
+        )
+        .expect_err("backslash in import path must emit E-IMPORT-INVALID-PATH");
+        assert_eq!(win_errs[0].code, super::E_IMPORT_INVALID_PATH);
+
+        // NEG-03 Case B: Local `proc clamp` colliding with imported `clamp` at `collision.lam:3:6`
+        let coll_loader = super::InMemoryLoader::from_files([
+            ("math_a.lam", "proc clamp(x: Int) -> Int { x }\n"),
+            (
+                "collision.lam",
+                "import \"math_a.lam\" exposing (clamp);\n\nproc clamp(x: Int) -> Int {\n  x\n}\n",
+            ),
+        ]);
+        let coll_errs = super::load_and_elaborate_package("collision.lam", &coll_loader, None)
+            .expect_err("shadowing import must fail");
+        assert_eq!(coll_errs.len(), 1);
+        assert_eq!(coll_errs[0].code, super::E_IMPORT_COLLISION);
+        assert_eq!(coll_errs[0].location.to_string(), "collision.lam:3:6");
+
+        // Backward-leakage isolation: `lib.lam` cannot call unimported `root_fn` defined in `main.lam`!
+        let leak_loader = super::InMemoryLoader::from_files([
+            ("lib.lam", "proc bad_lib() -> Int { root_fn() }\n"),
+            (
+                "main.lam",
+                "import \"lib.lam\" exposing (bad_lib);\nproc root_fn() -> Int { 42 }\nproc entry() -> Int { bad_lib() }\n",
+            ),
+        ]);
+        let leak_errs = super::load_and_elaborate_package("main.lam", &leak_loader, None)
+            .expect_err("backward leakage from root into lib must be rejected modularly");
+        assert_eq!(leak_errs[0].code, "E-FLOW-TYPE-MISMATCH");
+        assert_eq!(leak_errs[0].location.file, "lib.lam");
+
+        // Mid-file `import` after `TopDecl` rejected with header-move repair:
+        let mid_imp_errs = parse_program(
+            "mid_imp.lam",
+            "proc first() -> Int { 1 }\nimport \"other.lam\" exposing (x);\n",
+        )
+        .expect_err("mid-file import must fail");
+        assert_eq!(mid_imp_errs[0].code, E_PARSE_UNEXPECTED_TOKEN);
+        assert!(mid_imp_errs[0].repair[0].contains("Move `import \"...\" exposing (...);` to the file header"));
+
+        // NEG-04 Case A: Cross-module `extern proc` contract laundering (`E-IMPORT-EXTERN-MISMATCH`)
+        let launder_loader = super::InMemoryLoader::from_files([
+            (
+                "safe_io.lam",
+                "extern proc set_buf(b: Buf / Buf, idx: Int, val: Int) -> 1\n  requires 0 <= idx && idx < len(b);\nrequires 1 <= len(b)\nproc write_zero(b: Buf / Buf) -> 1 { set_buf(~b, 0, 42); }\n",
+            ),
+            (
+                "raw_io.lam",
+                "extern proc set_buf(b: Buf / Buf, idx: Int, val: Int) -> 1;\nproc unchecked_write(b: Buf / Buf, idx: Int) -> 1 { set_buf(~b, idx, 99); }\n",
+            ),
+            (
+                "main.lam",
+                "import \"safe_io.lam\" exposing (write_zero);\nimport \"raw_io.lam\" exposing (unchecked_write);\nproc run_both(b: Buf / Buf) -> 1 { unchecked_write(~b, 5); }\n",
+            ),
+        ]);
+        let ext_errs = super::compile_package(
+            "main.lam",
+            &launder_loader,
+            &CompileOptions::new(),
+            None,
+        )
+        .expect_err("contract laundering across extern proc must fail");
+        assert_eq!(ext_errs.len(), 1);
+        assert_eq!(ext_errs[0].code, super::E_IMPORT_EXTERN_MISMATCH);
+        assert_eq!(ext_errs[0].location.to_string(), "raw_io.lam:1:1");
+        assert!(ext_errs[0]
+            .violation
+            .contains("expected `requires` contract `0 <= $p_1 && $p_1 < len($p_0)`, found `true` (0 clauses)"));
+
+        // Positive α-equivalence check with renamed parameters (`buf_a, slot` vs `buf_b, pos`):
+        let alpha_ok_loader = super::InMemoryLoader::from_files([
+            (
+                "a.lam",
+                "extern proc get_buf(buf_a: Buf / Buf, slot: Int) -> Int requires 0 <= slot && slot < len(buf_a);\nproc fa(b: Buf / Buf) -> Int requires 1 <= len(b) { get_buf(~b, 0) }\n",
+            ),
+            (
+                "b.lam",
+                "import \"a.lam\" exposing (fa);\nextern proc get_buf(buf_b: Buf / Buf, pos: Int) -> Int requires 0 <= pos && pos < len(buf_b);\nproc fb(b: Buf / Buf) -> Int requires 1 <= len(b) { let _ = fa(~b); get_buf(~b, 0) }\n",
+            ),
+        ]);
+        super::compile_package("b.lam", &alpha_ok_loader, &CompileOptions::new(), None)
+            .expect("positionally alpha-equivalent extern proc declarations must deduplicate cleanly");
+
+        // NEG-04 Case B: Cross-file verification diagnostics sorted lexicographically in JSONL
+        let sort_loader = super::InMemoryLoader::from_files([
+            (
+                "pkg/codec.lam",
+                "extern proc len_buf(b: Buf / Buf) -> Int;\nextern proc set_buf(b: Buf / Buf, idx: Int, val: Int) -> 1;\n\nrequires 1 <= len(b)\nproc write_magic(b: Buf / Buf, magic: Int) -> 1 {\n  set_buf(~b, 0, magic);\n}\n\nproc buggy_helper(x: Int) -> Int {\n  assert 0 <= x;\n  x\n}\n",
+            ),
+            (
+                "cmd/app.lam",
+                "import \"../pkg/codec.lam\" exposing (write_magic);\n\nproc bad_caller(b: Buf) -> Buf {\n  write_magic(~b, 77);\n  b\n}\n",
+            ),
+        ]);
+        let sort_errs =
+            super::compile_package("cmd/app.lam", &sort_loader, &CompileOptions::new(), None)
+                .expect_err("cross-file verification errors must be reported and sorted");
+        assert_eq!(sort_errs.len(), 2);
+        assert_eq!(sort_errs[0].code, "E-VERIFY-PRECOND-UNMET");
+        assert_eq!(sort_errs[0].location.file, "cmd/app.lam");
+        assert_eq!(sort_errs[1].code, "E-VERIFY-UNPROVEN-ASSERT");
+        assert_eq!(sort_errs[1].location.file, "pkg/codec.lam");
+        let jsonl = render_diagnostics(&sort_errs, DiagnosticFormat::JsonLines);
+        let lines: Vec<&str> = jsonl.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("\"file\":\"cmd/app.lam\""));
+        assert!(lines[1].contains("\"file\":\"pkg/codec.lam\""));
+    }
+
+    // =========================================================================
+    // Specification 006 (`b"..." : !Bytes` Literals & `Oct_≠` Length Axioms) Tests
+    // =========================================================================
+
+    #[test]
+    fn spec_006_pos_01_02_03_04_byte_literals_verifier_and_outshare_multicast() {
+        // POS-01: `magic_parser.lam`
+        let pos_01 = "\
+extern proc len_bytes(s: !Bytes) -> Int;
+extern proc get_byte(s: !Bytes, idx: Int) -> Int;
+
+ensures 0 <= result && result <= 255
+proc parse_lam_v1_flags(pkt: !Bytes) -> Int {
+  let magic = b\"LAM\\x01\";
+  assert len_bytes(magic) == 4;
+  if len_bytes(pkt) < 5 {
+    0
+  } else {
+    let m0 = get_byte(magic, 0);
+    let p0 = get_byte(pkt, 0);
+    let ver = get_byte(pkt, 3);
+    if p0 == m0 && ver == get_byte(magic, 3) {
+      get_byte(pkt, 4)
+    } else {
+      0
+    }
+  }
+}
+";
+        let (_, art_01) = compile_source("magic_parser.lam", pos_01, &CompileOptions::new(), None)
+            .expect("specs/006 POS-01 must compile and verify");
+        let ir_01 = format_lpvm_module(&art_01.lpvm);
+        assert!(!ir_01.contains("assert_cmp"));
+        assert!(!ir_01.contains("len_bytes(magic_0"));
+
+        let arg_bytes = super::decode_byte_literal_str("b\"LAM\\x01\\x2a\"")
+            .expect("decode_byte_literal_str must decode b\"LAM\\x01\\x2a\"");
+        assert_eq!(arg_bytes, vec![b'L', b'A', b'M', 0x01, 0x2A]);
+        let rt_pkt =
+            RtVal::shared_bytes(arg_bytes.iter().map(|&b| i64::from(b)).collect::<Vec<_>>());
+        let (outs_01, trace_01) = run_proc(
+            &art_01,
+            "parse_lam_v1_flags",
+            vec![rt_pkt],
+            DEFAULT_STEP_BUDGET,
+        )
+        .expect("parse_lam_v1_flags must execute");
+        assert_eq!(outs_01, vec![RtVal::Int(42)]);
+        assert!(trace_01.live_bufs.is_empty());
+        assert!(trace_01.frozen_bufs.is_empty());
+
+        // POS-02: `frame_packet.lam`
+        let pos_02 = "\
+extern proc alloc_buf() -> Buf;
+extern proc append_bytes(b: Buf / Buf, s: !Bytes) -> 1;
+extern proc append_int(b: Buf / Buf, x: Int) -> 1;
+extern proc freeze_buf(b: Buf) -> !Bytes;
+
+requires 0 <= tag && tag <= 255
+ensures  len(result) == 5
+proc frame_v1_tag(tag: Int) -> !Bytes {
+  let b = alloc_buf();
+  append_bytes(~b, b\"LAM\\x01\");
+  append_int(~b, tag);
+  freeze_buf(b)
+}
+";
+        let (_, art_02) = compile_source("frame_packet.lam", pos_02, &CompileOptions::new(), None)
+            .expect("specs/006 POS-02 must prove len(result) == 5");
+        let (outs_02, trace_02) = run_proc(
+            &art_02,
+            "frame_v1_tag",
+            vec![RtVal::Int(127)],
+            DEFAULT_STEP_BUDGET,
+        )
+        .expect("frame_v1_tag must execute");
+        assert_eq!(outs_02, vec![RtVal::shared_bytes(vec![76, 65, 77, 1, 127])]);
+        assert_eq!(trace_02.frozen_bufs.len(), 1);
+        assert!(trace_02.live_bufs.is_empty());
+
+        // POS-03: `png_sig.lam` — 20-char `Span` vs `len == 8` octets
+        let pos_03 = "\
+extern proc len_bytes(s: !Bytes) -> Int;
+extern proc get_byte(s: !Bytes, idx: Int) -> Int;
+
+ensures result == 8
+proc verify_png_signature() -> Int {
+  let sig = b\"\\x89PNG\\r\\n\\x1a\\n\";
+  let first = get_byte(sig, 0);
+  let dos_eof = get_byte(sig, 6);
+  assert first >= 0;
+  assert dos_eof <= 255;
+  len_bytes(sig)
+}
+";
+        let toks_03 = super::lex("png_sig.lam", pos_03).expect("png_sig.lam must lex");
+        let byte_tok = toks_03
+            .iter()
+            .find(|t| matches!(t.kind, super::TokenKind::ByteLit(_)))
+            .expect("must contain ByteLit token");
+        assert_eq!(byte_tok.span.start_line, 6);
+        assert_eq!(byte_tok.span.start_col, 13);
+        assert_eq!(byte_tok.span.end_col, 33);
+        assert_eq!(byte_tok.span.end_col - byte_tok.span.start_col, 20);
+        assert_eq!(
+            byte_tok.kind,
+            super::TokenKind::ByteLit(vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        );
+
+        let (_, art_03) = compile_source("png_sig.lam", pos_03, &CompileOptions::new(), None)
+            .expect("specs/006 POS-03 must prove result == 8");
+        let ir_03 = format_lpvm_module(&art_03.lpvm);
+        assert!(!ir_03.contains("get_byte("));
+
+        // POS-04: `heartbeat.lam` — `state banner : !Bytes = b"IDLE";` + `OutShare(!Bytes)` multicast
+        let pos_04 = "\
+extern proc len_bytes(s: !Bytes) -> Int;
+
+reactor Broadcaster {
+  state  banner : !Bytes = b\"IDLE\";
+  input  tick   : 1;
+  output frame  : !Bytes;
+
+  reaction on_tick priority 1 (
+    state:    banner : !Bytes / !Bytes,
+    triggers: (tick),
+    effects:  (frame : OutShare(!Bytes))
+  ) -> 1 {
+    ~banner := b\"PING\\r\\n\";
+    set(~frame, banner);
+  }
+}
+
+reactor Sink {
+  state bytes_seen : Int = 0;
+  input frame      : !Bytes;
+
+  reaction ingest priority 1 (
+    state:    bytes_seen : Int / Int,
+    triggers: (pkt : frame)
+  ) -> 1 {
+    ~bytes_seen := bytes_seen + len_bytes(pkt);
+  }
+}
+
+reactor HeartbeatCluster {
+  input tick : 1;
+  child src  = Broadcaster;
+  child s1   = Sink;
+  child s2   = Sink;
+  connect tick -> src.tick;
+  connect src.frame -> s1.frame;
+  connect src.frame -> s2.frame;
+  invariant s1.bytes_seen - s2.bytes_seen == 0;
+}
+";
+        let (parsed_04, art_04) =
+            compile_source("heartbeat.lam", pos_04, &CompileOptions::new(), None)
+                .expect("specs/006 POS-04 must prove s1.bytes_seen - s2.bytes_seen == 0");
+        let init_04 = parsed_04.initial_states_for(&art_04);
+        assert_eq!(
+            init_04,
+            vec![
+                RtVal::shared_bytes(vec![73, 68, 76, 69]),
+                RtVal::Int(0),
+                RtVal::Int(0),
+            ]
+        );
+        let mut sim_04 =
+            ReactorSim::new(&art_04, init_04, DEFAULT_STEP_BUDGET).expect("HeartbeatCluster sim");
+        let trace_04 = sim_04
+            .run_timed(vec![(Tag::ORIGIN, vec![port_present(RtVal::Int(0))])])
+            .expect("HeartbeatCluster step");
+        assert_eq!(
+            trace_04.final_state,
+            vec![
+                RtVal::shared_bytes(vec![80, 73, 78, 71, 13, 10]),
+                RtVal::Int(6),
+                RtVal::Int(6),
+            ]
+        );
+
+        // Non-vacuity on POS-04: breaking consecution (`+ len_bytes(pkt) + 1` on one Sink) fails!
+        let bad_hb = "\
+extern proc len_bytes(s: !Bytes) -> Int;
+reactor Broadcaster {
+  state banner : !Bytes = b\"IDLE\";
+  input tick : 1;
+  output frame : !Bytes;
+  reaction on_tick priority 1 (state: banner : !Bytes / !Bytes, triggers: (tick), effects: (frame : OutShare(!Bytes))) -> 1 {
+    ~banner := b\"PING\\r\\n\";
+    set(~frame, banner);
+  }
+}
+reactor SinkA {
+  state bytes_seen : Int = 0;
+  input frame : !Bytes;
+  reaction ingest priority 1 (state: bytes_seen : Int / Int, triggers: (pkt : frame)) -> 1 {
+    ~bytes_seen := bytes_seen + len_bytes(pkt);
+  }
+}
+reactor SinkB {
+  state bytes_seen : Int = 0;
+  input frame : !Bytes;
+  reaction ingest priority 1 (state: bytes_seen : Int / Int, triggers: (pkt : frame)) -> 1 {
+    ~bytes_seen := bytes_seen + len_bytes(pkt) + 1;
+  }
+}
+reactor BadHeartbeat {
+  input tick : 1;
+  child src = Broadcaster;
+  child s1 = SinkA;
+  child s2 = SinkB;
+  connect tick -> src.tick;
+  connect src.frame -> s1.frame;
+  connect src.frame -> s2.frame;
+  invariant s1.bytes_seen - s2.bytes_seen == 0;
+}
+";
+        let hb_errs = compile_source("bad_hb.lam", bad_hb, &CompileOptions::new(), None)
+            .expect_err("asymmetric Sink increment must fail Heartbeat invariant");
+        assert!(hb_errs.iter().any(|d| d.code == "E-VERIFY-POSTCOND-UNMET"));
+    }
+
+    #[test]
+    fn spec_005_006_edge_cases_disambiguator_mixed_lib_and_escape_matrix() {
+        // 1. Numeric mangling disambiguator `lib_0__foo` when `v_0` declares local `lib__foo`:
+        let disamb_loader = super::InMemoryLoader::from_files([
+            ("lib.lam", "proc foo() -> Int { 7 }\n"),
+            (
+                "main.lam",
+                "import \"lib.lam\" exposing (foo);\nproc lib__foo() -> Int { 99 }\nproc sum_both() -> Int { foo() + lib__foo() }\n",
+            ),
+        ]);
+        let (_, disamb_art) =
+            super::compile_package("main.lam", &disamb_loader, &CompileOptions::new(), None)
+                .expect("v_0 local `lib__foo` must disambiguate imported `lib.lam::foo` to `lib_0__foo`");
+        assert!(disamb_art
+            .lpvm
+            .procs
+            .iter()
+            .any(|p| p.name == "lib_0__foo"));
+        let (outs_dis, _) =
+            run_proc(&disamb_art, "sum_both", vec![], DEFAULT_STEP_BUDGET).expect("sum_both");
+        assert_eq!(outs_dis, vec![RtVal::Int(106)]);
+
+        // 2. Pure-Flow `v_0` importing from a mixed library with a `reactor` leaves `unit.reactors = None`:
+        let mixed_loader = super::InMemoryLoader::from_files([
+            (
+                "mixed_lib.lam",
+                "proc calc(x: Int) -> Int { x + 5 }\nreactor UnusedReactor { state s : Int = 0; input i : Int; reaction r priority 1 (state: s : Int / Int, triggers: (v : i)) -> 1 { ~s := s + v; } }\n",
+            ),
+            (
+                "app.lam",
+                "import \"mixed_lib.lam\" exposing (calc);\nproc run_app(x: Int) -> Int { calc(x) }\n",
+            ),
+        ]);
+        let (mixed_parsed, mixed_art) =
+            super::compile_package("app.lam", &mixed_loader, &CompileOptions::new(), None)
+                .expect("pure-Flow entry importing mixed library must succeed");
+        assert!(mixed_parsed.unit.reactors.is_none());
+        assert!(mixed_art.verified_reactors.is_none());
+        assert!(!format_lpvm_module(&mixed_art.lpvm).contains("step_tag_"));
+        assert_eq!(verified_summary_counts(&mixed_parsed, &mixed_art), (2, 0));
+
+        // 3. Duplicate `ExposeList` & cross-import `E-IMPORT-COLLISION`:
+        let dup_exp_loader = super::InMemoryLoader::from_files([
+            ("a.lam", "proc f() -> Int { 1 }\n"),
+            ("b.lam", "proc f() -> Int { 2 }\n"),
+            ("dup1.lam", "import \"a.lam\" exposing (f, f);\nproc g() -> Int { f() }\n"),
+            (
+                "dup2.lam",
+                "import \"a.lam\" exposing (f);\nimport \"b.lam\" exposing (f);\nproc g() -> Int { f() }\n",
+            ),
+        ]);
+        let e1 = super::load_and_elaborate_package("dup1.lam", &dup_exp_loader, None).unwrap_err();
+        assert_eq!(e1[0].code, super::E_IMPORT_COLLISION);
+        let e2 = super::load_and_elaborate_package("dup2.lam", &dup_exp_loader, None).unwrap_err();
+        assert_eq!(e2[0].code, super::E_IMPORT_COLLISION);
+
+        // 4. Full `ByteLit` escape matrix (`b""`, `\n`, `\r`, `\t`, `\0`, `\\`, `\"`, `\xAF`) + `b` as `Ident`:
+        let esc_src = "\
+extern proc len_bytes(b: !Bytes) -> Int;
+ensures result == 7
+proc check_escapes(b: Int) -> Int {
+  let empty = b\"\";
+  let full = b\"\\n\\r\\t\\0\\\\\\\"\\xAF\";
+  assert len_bytes(empty) == 0;
+  len_bytes(full) + b - b
+}
+";
+        let (_, esc_art) = compile_source("escapes.lam", esc_src, &CompileOptions::new(), None)
+            .expect("all 7 byte escapes + empty b\"\" + parameter `b` must verify");
+        let (esc_outs, _) =
+            run_proc(&esc_art, "check_escapes", vec![RtVal::Int(9)], DEFAULT_STEP_BUDGET)
+                .expect("check_escapes must run");
+        assert_eq!(esc_outs, vec![RtVal::Int(7)]);
+
+        // Uppercase `B"..."` lexes as `Ident("B")` + `ImportPathLit`, not `ByteLit`:
+        let b_upper_toks = super::lex("upper.lam", "B\"abc\"").expect("B\"abc\" lexes");
+        assert_eq!(b_upper_toks[0].kind, super::TokenKind::Ident("B".to_string()));
+        assert_eq!(
+            b_upper_toks[1].kind,
+            super::TokenKind::ImportPathLit("abc".to_string())
+        );
+    }
+
+    #[test]
+    fn spec_006_neg_01_02_03_04_byte_literal_lex_flow_and_verify_diagnostics() {
+        // NEG-01 A: Non-ASCII `b"λ"` (`E-LEX-NON-ASCII-BYTES` at 2:5) + raw tab control char
+        let neg_01a = "proc greek_magic() -> !Bytes {\n  b\"λ\"\n}\n";
+        let errs_01a = parse_program("non_ascii_byte.lam", neg_01a)
+            .expect_err("non-ASCII char in byte lit must fail");
+        assert_eq!(errs_01a.len(), 1);
+        assert_eq!(errs_01a[0].code, super::E_LEX_NON_ASCII_BYTES);
+        assert_eq!(errs_01a[0].location.to_string(), "non_ascii_byte.lam:2:5");
+        assert!(errs_01a[0].repair[0].contains("b\"\\xce\\xbb\""));
+
+        let errs_ctrl =
+            parse_program("ctrl.lam", "proc f() -> !Bytes { b\"a\tb\" }\n").expect_err("raw tab");
+        assert_eq!(errs_ctrl[0].code, super::E_LEX_NON_ASCII_BYTES);
+
+        // NEG-01 B: Invalid hex escape `b"LAM\x0G"` (`E-LEX-INVALID-BYTE-ESCAPE` at 2:8) + `\q` + `\x4`
+        let neg_01b = "proc bad_escape() -> !Bytes {\n  b\"LAM\\x0G\"\n}\n";
+        let errs_01b = parse_program("bad_hex_escape.lam", neg_01b)
+            .expect_err("bad hex escape must fail");
+        assert_eq!(errs_01b.len(), 1);
+        assert_eq!(errs_01b[0].code, super::E_LEX_INVALID_BYTE_ESCAPE);
+        assert_eq!(errs_01b[0].location.to_string(), "bad_hex_escape.lam:2:8");
+
+        let errs_trunc = parse_program("trunc.lam", "proc f() -> !Bytes { b\"\\x4\" }\n")
+            .expect_err("truncated \\x4 must fail without eating closing quote");
+        assert_eq!(errs_trunc.len(), 1);
+        assert_eq!(errs_trunc[0].code, super::E_LEX_INVALID_BYTE_ESCAPE);
+
+        // NEG-01 C: Multiline `b"HTTP/1.1\n  "` (`E-LEX-UNTERMINATED-BYTES` at 2:3, zero cascading)
+        let neg_01c = "proc raw_newline() -> !Bytes {\n  b\"HTTP/1.1\n  \"\n}\n";
+        let errs_01c = parse_program("multiline_bytes.lam", neg_01c)
+            .expect_err("multiline byte literal must fail");
+        assert_eq!(errs_01c.len(), 1);
+        assert_eq!(errs_01c[0].code, super::E_LEX_UNTERMINATED_BYTES);
+        assert_eq!(errs_01c[0].location.to_string(), "multiline_bytes.lam:2:3");
+
+        // Unprefixed `"..."` in value expression -> `E-PARSE-UNEXPECTED-TOKEN` with `b"..."` repair
+        let errs_unpref = parse_program("unpref.lam", "proc f() -> !Bytes { \"PING\" }\n")
+            .expect_err("unprefixed string literal in value position must fail");
+        assert_eq!(errs_unpref[0].code, E_PARSE_UNEXPECTED_TOKEN);
+        assert!(errs_unpref[0].repair[0].contains("Prefix the literal with b to form an immutable !Bytes slice: b\"...\""));
+
+        // `decode_byte_literal_str` negative checks:
+        assert!(super::decode_byte_literal_str("\"no_b\"").is_err());
+        assert!(super::decode_byte_literal_str("b\"unterminated").is_err());
+        assert!(super::decode_byte_literal_str("b\"ok\"extra").is_err());
+        assert!(super::decode_byte_literal_str("b\"\\xZZ\"").is_err());
+
+        // NEG-02: Off-by-one constant index on `b"LAM\x01"` (`E-VERIFY-PRECOND-UNMET`)
+        let neg_02 = "\
+extern proc get_byte(s: !Bytes, idx: Int) -> Int;
+proc read_past_magic() -> Int {
+  let hdr = b\"LAM\\x01\";
+  get_byte(hdr, 4)
+}
+";
+        let errs_02 = compile_source("hdr_off_by_one.lam", neg_02, &CompileOptions::new(), None)
+            .expect_err("index 4 on 4-byte literal must fail Oct_!= bounds check");
+        assert_eq!(errs_02[0].code, "E-VERIFY-PRECOND-UNMET");
+
+        // NEG-03: Mutating `!Bytes` via `Buf / Buf` lens (`E-FLOW-TYPE-MISMATCH`)
+        let neg_03 = "\
+extern proc set_buf(b: Buf / Buf, idx: Int, val: Int) -> 1;
+proc overwrite_literal() -> !Bytes {
+  let hdr = b\"LAM\\x01\";
+  set_buf(~hdr, 0, 88);
+  hdr
+}
+";
+        let errs_03 = compile_source(
+            "mutate_bytes.lam",
+            neg_03,
+            &CompileOptions::without_horn_verify(),
+            None,
+        )
+        .expect_err("mutating !Bytes via Buf / Buf must fail Stage 2");
+        assert_eq!(errs_03[0].code, "E-FLOW-TYPE-MISMATCH");
+
+        // NEG-04: Dynamic slice index without `idx < len(pkt)` (`E-VERIFY-PRECOND-UNMET`)
+        let neg_04 = "\
+extern proc get_byte(s: !Bytes, idx: Int) -> Int;
+requires 0 <= idx
+proc read_dynamic_octet(pkt: !Bytes, idx: Int) -> Int {
+  get_byte(pkt, idx)
+}
+";
+        let errs_04 =
+            compile_source("unchecked_pkt_idx.lam", neg_04, &CompileOptions::new(), None)
+                .expect_err("dynamic index without upper bound must fail");
+        assert_eq!(errs_04[0].code, "E-VERIFY-PRECOND-UNMET");
+        assert!(errs_04[0]
+            .violation
+            .contains("idx_0 = 0, len(pkt_0) = 0"));
+    }
+
+    // =========================================================================
+    // Specification 007 (§3.1 Contextual `capacity: IntLit` & Physical Actions) Tests
+    // =========================================================================
+
+    #[test]
+    fn spec_007_pos_02_neg_03_neg_04_contextual_action_capacity_and_physical_rules() {
+        // POS-02: `nic_driver.lam` (`capacity: 2` inside `[ ... ]` + local `let capacity = 1500;`)
+        let nic_src = "\
+extern proc len_buf(b: Buf / Buf) -> Int;
+extern proc checksum_and_free(b: Buf) -> Int;
+
+proc capacity(capacity: Int) -> Int {
+  capacity
+}
+
+reactor NicIngress {
+  state total_sum : Int = 0;
+  output last_mtu_ok : Bool;
+  physical action rx_pkt : Buf [min_delay: 1, min_spacing: 5, policy: Defer, capacity: 2];
+
+  reaction on_packet priority 1 (
+    state:    total_sum : Int / Int,
+    triggers: (pkt : rx_pkt),
+    effects:  (last_mtu_ok : OutShare(Bool))
+  ) -> 1 {
+    let capacity = 1500;
+    let n = len_buf(~pkt);
+    let c = checksum_and_free(pkt);
+    ~total_sum := total_sum + c;
+    set(~last_mtu_ok, n <= capacity);
+  }
+}
+";
+        let (parsed_nic, art_nic) =
+            compile_source("nic_driver.lam", nic_src, &CompileOptions::new(), None)
+                .expect("specs/007 POS-02 nic_driver.lam must compile and verify");
+        let rx_decl = &parsed_nic
+            .unit
+            .reactors
+            .as_ref()
+            .unwrap()
+            .reactors[0]
+            .actions[0];
+        assert_eq!(rx_decl.capacity, Some(2));
+        assert_eq!(rx_decl.effective_capacity(), Some(2));
+        assert!(art_nic.verified_reactors.is_some());
+
+        // Duplicate `capacity` inside `[ ... ]` rejected at parse time:
+        let dup_cap = "\
+reactor DupCap {
+  physical action rx : Int [capacity: 4, capacity: 8];
+  reaction r stateless (triggers: (x : rx)) -> 1 {}
+}
+";
+        let dup_errs = parse_program("dup_cap.lam", dup_cap)
+            .expect_err("duplicate capacity attribute must fail");
+        assert_eq!(dup_errs[0].code, E_PARSE_UNEXPECTED_TOKEN);
+
+        // NEG-03: Scheduling a `physical action` inside a reaction (`E-REACTOR-PHYSICAL-SCHEDULE`)
+        let bad_phys_sched = "\
+extern proc checksum_and_free(b: Buf) -> Int;
+
+reactor BadLoopback {
+  physical action rx_pkt : Buf [min_delay: 1, policy: Defer, capacity: 8];
+
+  reaction bounce stateless (
+    triggers: (pkt : rx_pkt),
+    actions:  (rx_pkt : ActCap(Buf))
+  ) -> 1 {
+    schedule(~rx_pkt, 1, pkt);
+  }
+}
+";
+        let errs_sched = compile_source(
+            "bad_phys_sched.lam",
+            bad_phys_sched,
+            &CompileOptions::without_horn_verify(),
+            None,
+        )
+        .expect_err("scheduling physical action must fail");
+        assert!(errs_sched
+            .iter()
+            .any(|d| d.code == "E-REACTOR-PHYSICAL-SCHEDULE"));
+
+        // NEG-04 Case A: `capacity: 0` on physical action & `capacity: 16` on logical action
+        let bad_capacity = "\
+reactor BadQueues {
+  physical action rx_zero : Int [capacity: 0];
+  logical action  tick    : Int [min_delay: 1, capacity: 16];
+
+  reaction r1 stateless (triggers: (x : rx_zero)) -> 1 {}
+  reaction r2 stateless (triggers: (y : tick)) -> 1 {}
+}
+";
+        let errs_cap = compile_source(
+            "bad_capacity.lam",
+            bad_capacity,
+            &CompileOptions::without_horn_verify(),
+            None,
+        )
+        .expect_err("capacity: 0 and logical capacity must fail Stage 2");
+        let cap_codes: Vec<&str> = errs_cap
+            .iter()
+            .filter(|d| d.code == "E-REACTOR-INVALID-CAPACITY")
+            .map(|d| d.code.as_str())
+            .collect();
+        assert_eq!(cap_codes.len(), 2);
+
+        // NEG-04 Case B: `policy: Drop` on linear `Buf` physical action (`E-REACTOR-LINEAR-DROP-POLICY`)
+        let bad_phys_drop = "\
+extern proc checksum_and_free(b: Buf) -> Int;
+
+reactor LeakyNic {
+  physical action rx_pkt : Buf [min_spacing: 5, policy: Drop, capacity: 16];
+
+  reaction drain stateless (triggers: (pkt : rx_pkt)) -> 1 {
+    let _ = checksum_and_free(pkt);
+  }
+}
+";
+        let errs_drop = compile_source(
+            "bad_phys_drop.lam",
+            bad_phys_drop,
+            &CompileOptions::without_horn_verify(),
+            None,
+        )
+        .expect_err("Drop policy on linear Buf physical action must fail");
+        assert!(errs_drop
+            .iter()
+            .any(|d| d.code == "E-REACTOR-LINEAR-DROP-POLICY"));
     }
 }

@@ -1,17 +1,25 @@
-//! Deterministic `LPVM_L` procedure runner and multi-tag superdense `ReactorSim`
-//! execution engine (`specs/001-flow-to-lpvm.md` §2 & `specs/002-reactor-ownership.md` §3–§4).
+//! Deterministic `LPVM_L` procedure runner, capability-safe host FFI execution,
+//! bounded `physical action` ingress, and multi-tag superdense `ReactorSim`
+//! engine (`specs/001-flow-to-lpvm.md` §2, `specs/002-reactor-ownership.md` §3–§4,
+//! and `specs/007-host-ffi.md` §2 & §4).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use laminar_core::{PlainType, ScalarType};
-use laminar_lpvm::{eval_proc, EvalError, ExecTrace, RtVal, ZipVal};
+use laminar_core::{Diagnostic, PlainType, ScalarType, Span};
+use laminar_lpvm::{
+    eval_proc, eval_proc_in_state, eval_proc_with_host, extract_capabilities, val_matches_type,
+    EvalError, ExecState, ExecTrace, HostRegistry, ResTag, RtVal, ZipVal, E_FFI_INVALID_INGRESS,
+};
 use laminar_reactor::{
-    ActionNodeId, EventQueue, InstanceId, PortNodeId, ScheduleOutcome, Tag, TriggerRef,
-    VerifiedReactorModule,
+    clamp_physical_floor, ActionNodeId, ActionOrigin, EventQueue, InstanceId, PortNodeId,
+    ScheduleOutcome, Tag, TriggerRef, VerifiedReactorModule,
 };
 
-use crate::pipeline::CompiledArtifact;
+pub use laminar_reactor::PushOutcome;
+
+use crate::bridge::lifecycle_proc_name;
+use crate::pipeline::{validate_host_bindings, CompiledArtifact};
 
 /// Default intra-procedure goal/guard step budget per invocation or tag.
 pub const DEFAULT_STEP_BUDGET: usize = 10_000;
@@ -20,7 +28,8 @@ pub const DEFAULT_STEP_BUDGET: usize = 10_000;
 pub const DEFAULT_MAX_TAG_STEPS: usize = 1_024;
 
 /// Evaluates `entry(args)` deterministically in `artifact.lpvm` with zero
-/// backtracking, bounded by `step_budget` goal/guard steps.
+/// backtracking and no external host callbacks, bounded by `step_budget`
+/// goal/guard steps.
 pub fn run_proc(
     artifact: &CompiledArtifact,
     entry: &str,
@@ -28,6 +37,18 @@ pub fn run_proc(
     step_budget: usize,
 ) -> Result<(Vec<RtVal>, ExecTrace), EvalError> {
     eval_proc(&artifact.lpvm, entry, args, step_budget)
+}
+
+/// Evaluates `entry(args)` deterministically in `artifact.lpvm` with capability-safe
+/// host `extern proc` bindings from `host` (`specs/007-host-ffi.md` §2).
+pub fn run_proc_with_host(
+    artifact: &CompiledArtifact,
+    entry: &str,
+    args: Vec<RtVal>,
+    step_budget: usize,
+    host: &mut HostRegistry,
+) -> Result<(Vec<RtVal>, ExecTrace), EvalError> {
+    eval_proc_with_host(&artifact.lpvm, entry, args, step_budget, host)
 }
 
 /// Constructs an `Absent` port stimulus (`inl(()) : 1 ⊕ A`).
@@ -44,6 +65,182 @@ pub const fn port_present_unit() -> RtVal {
 pub fn port_present(payload: RtVal) -> RtVal {
     RtVal::Inr(Some(Box::new(payload)))
 }
+
+/// Classification of an invalid external `physical action` ingress attempt
+/// (`specs/007-host-ffi.md` §4.1, `E-FFI-INVALID-INGRESS`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IngressErrorKind {
+    /// `action` does not match any instantiated action in `verified.hierarchy`.
+    UnknownAction { action: String },
+    /// `action` is declared as a `logical action` (`ActionOrigin::Logical`), which
+    /// may only be scheduled inside reactions via `schedule(~a, ...)`.
+    LogicalActionNotPushable { action: String },
+    /// `payload` does not inhabit the declared ground `PlainType` of `action`.
+    PayloadTypeMismatch { action: String, expected: PlainType },
+    /// `payload` duplicates a linear capability ID internally or aliases a capability
+    /// already held in reactor state, `EventQueue`, or finalized resource ledgers.
+    AliasedCapability { id: u64 },
+}
+
+impl fmt::Display for IngressErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownAction { action } => {
+                write!(
+                    f,
+                    "unknown action `{action}` in reactor hierarchy"
+                )
+            }
+            Self::LogicalActionNotPushable { action } => {
+                write!(
+                    f,
+                    "action `{action}` is a `logical action` (`ActionOrigin::Logical`) and cannot be pushed from the host via `try_push_physical`"
+                )
+            }
+            Self::PayloadTypeMismatch { action, expected } => {
+                write!(
+                    f,
+                    "payload for physical action `{action}` does not match declared ground type `{expected}`"
+                )
+            }
+            Self::AliasedCapability { id } => {
+                write!(
+                    f,
+                    "linear capability #{id} in ingress payload is duplicated, already owned by the reactor/queue, or already finalized"
+                )
+            }
+        }
+    }
+}
+
+/// Non-dropping error returned by [`ReactorSim::try_push_physical`] when target,
+/// ground-type, or linear-aliasing preconditions fail (`specs/007-host-ffi.md` §4.1).
+///
+/// Ownership of `returned` is handed back intact to the caller so zero linear
+/// capabilities are silently leaked on failed ingress.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IngressError<T> {
+    /// Canonical diagnostic code (`"E-FFI-INVALID-INGRESS"`).
+    pub code: &'static str,
+    /// Specific validation failure reason.
+    pub kind: IngressErrorKind,
+    /// Unconsumed payload returned intact to the host caller.
+    pub returned: T,
+}
+
+impl<T> IngressError<T> {
+    /// Constructs a canonical `E-FFI-INVALID-INGRESS` error returning `returned`.
+    pub const fn new(kind: IngressErrorKind, returned: T) -> Self {
+        Self {
+            code: E_FFI_INVALID_INGRESS,
+            kind,
+            returned,
+        }
+    }
+
+    /// Converts this ingress rejection into a structured [`Diagnostic`] at `span`.
+    pub fn to_diagnostic(&self, span: Span) -> Diagnostic {
+        match &self.kind {
+            IngressErrorKind::UnknownAction { action } => Diagnostic::new(
+                self.code,
+                span,
+                format!(
+                    "`try_push_physical` targeted unknown action `{action}`, which does not match any action in the instantiated reactor hierarchy."
+                ),
+            )
+            .with_repairs([
+                format!(
+                    "Declare `physical action {action} : <Type>;` on the target reactor"
+                ),
+                "pass a valid qualified action name (e.g., `child.rx_pkt`) or root physical action name".to_string(),
+            ])
+            .with_blind_spot(
+                "Validates action existence, `ActionOrigin::Physical`, ground type, and linear capability disjointness at host ingress.",
+            ),
+            IngressErrorKind::LogicalActionNotPushable { action } => Diagnostic::new(
+                self.code,
+                span,
+                format!(
+                    "`try_push_physical` targeted `{action}`, which is declared as a `logical action` (`ActionOrigin::Logical`). Logical actions belong to `A_L` and may only be scheduled synchronously inside reactions via `schedule(~{action}, ...)`."
+                ),
+            )
+            .with_repairs([
+                format!(
+                    "Change `logical action {action}` to `physical action {action}` in `.lam` if `{action}` is driven externally from the host"
+                ),
+                format!(
+                    "push external arrivals onto a declared `physical action` instead of `{action}`"
+                ),
+            ])
+            .with_blind_spot(
+                "Separates external bounded ingress (`A_P`) from internal logical scheduling (`A_L`); does not bound Zeno microstep loops on zero-delay logical actions (`T03`).",
+            ),
+            IngressErrorKind::PayloadTypeMismatch { action, expected } => Diagnostic::new(
+                self.code,
+                span,
+                format!(
+                    "`try_push_physical` supplied an ill-typed payload for physical action `{action}`: expected ground type `{expected}`."
+                ),
+            )
+            .with_repair(format!(
+                "Supply an `RtVal` inhabiting `{expected}` (e.g., via `sim.alloc_host_buf(...)` for `Buf` or `sim.alloc_host_handle(...)` for `Handle`)"
+            )),
+            IngressErrorKind::AliasedCapability { id } => Diagnostic::new(
+                self.code,
+                span,
+                format!(
+                    "`try_push_physical` rejected aliased or stale linear capability `#{id}` (`T02` single-consumer invariant)."
+                ),
+            )
+            .with_repair(
+                "Allocate a fresh host capability via `sim.alloc_host_buf` / `sim.alloc_host_handle` for each distinct physical ingress event.",
+            ),
+        }
+    }
+}
+
+impl<T> fmt::Display for IngressError<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[{}] {}", self.code, self.kind)
+    }
+}
+
+impl<T: fmt::Debug> std::error::Error for IngressError<T> {}
+
+/// Deterministic shutdown policy for [`ReactorSim::shutdown_and_finalize`]
+/// (`specs/007-host-ffi.md` §4.3, `OQ-002-1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ShutdownMode {
+    /// Step all remaining queued events in `EventQueue` to quiescence (bounded
+    /// by `max_tag_steps`), then execute the terminal `shutdown` tag `g_end`.
+    DrainToQuiescence,
+    /// Stop stepping regular future tags immediately: execute the terminal
+    /// `shutdown` tag `g_end` (including destructive `S_r / 1` state cleanup),
+    /// then drain all remaining `EventQueue` entries in strict `(Tag, action_name)`
+    /// order and finalize every linear capability.
+    ImmediateDrain,
+}
+
+/// Deterministic lifecycle and linear-resource summary returned by
+/// [`ReactorSim::shutdown_and_finalize`] (`specs/007-host-ffi.md` §4.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShutdownReport {
+    /// Superdense tag `g_end` at which `shutdown` reactions ran (`None` if no
+    /// reactor in the hierarchy declares a `shutdown` trigger).
+    pub shutdown_tag: Option<Tag>,
+    /// Ordered sequence of tag steps executed during [`ReactorSim::shutdown_and_finalize`].
+    pub steps_executed: Vec<TagStepRecord>,
+    /// Count of unexecuted future events drained from `EventQueue` at shutdown.
+    pub drained_events: usize,
+    /// Cumulative sorted IDs of all linear `Buf` capabilities freed across the simulation.
+    pub freed_bufs: Vec<u64>,
+    /// Cumulative sorted IDs of all linear `Handle` capabilities closed across the simulation.
+    pub closed_handles: Vec<u64>,
+}
+
+/// Unexecuted `(tag, qualified_action_name, payload)` entry drained from `EventQueue`
+/// during manual shutdown reclamation.
+pub type PendingQueueEntry = (Tag, String, RtVal);
 
 /// Runtime error returned by [`ReactorSim`] when a simulation configuration or
 /// superdense execution invariant fails.
@@ -64,7 +261,7 @@ pub enum ReactorSimError {
     NonMonotonicTag { previous: Tag, attempted: Tag },
     /// Exceeded `max_tag_steps` (guards against Zeno `delay = 0` microstep loops, `T03`).
     TagBudgetExceeded { max_tag_steps: usize },
-    /// Underlying `LPVM_L` evaluation fault during `step_tag_<root>`.
+    /// Underlying `LPVM_L` evaluation fault during `step_tag_<root>` or lifecycle reaction.
     Eval { tag: Tag, source: EvalError },
     /// Malformed scheduled action accumulator returned from `step_tag_<root>`.
     MalformedActionSchedule { tag: Tag, detail: String },
@@ -124,7 +321,7 @@ pub struct TagStepRecord {
     pub exec_trace: ExecTrace,
 }
 
-/// Complete trace of a multi-tag [`ReactorSim::run_timed`] execution.
+/// Complete trace of a multi-tag [`ReactorSim`] execution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReactorSimTrace {
     /// Ordered sequence of executed superdense tag snapshots (`g_0 < g_1 < ...`).
@@ -144,11 +341,28 @@ impl ReactorSimTrace {
 }
 
 #[derive(Clone, Debug)]
+struct LifecycleReactionAbi {
+    proc_name: String,
+    state_slot: Option<usize>,
+    takes_state_in: bool,
+    produces_state_out: bool,
+    num_sources: usize,
+    num_multi_writer_effect_ins: usize,
+    effect_root_out_indices: Vec<Option<usize>>,
+    scheduled_actions: Vec<ActionNodeId>,
+}
+
+#[derive(Clone, Debug)]
 struct StepTagAbi {
     step_proc_name: String,
     stateful_instances: Vec<InstanceId>,
+    constructed_at_startup: BTreeSet<InstanceId>,
+    constructive_startups: Vec<LifecycleReactionAbi>,
+    destructive_shutdowns: Vec<LifecycleReactionAbi>,
     uses_startup_trig: bool,
     uses_shutdown_trig: bool,
+    has_any_startup: bool,
+    has_any_shutdown: bool,
     triggered_actions: Vec<ActionNodeId>,
     scheduled_actions: Vec<ActionNodeId>,
     root_inputs: Vec<PortNodeId>,
@@ -158,32 +372,119 @@ struct StepTagAbi {
 impl StepTagAbi {
     fn from_verified(verified: &VerifiedReactorModule, step_proc_name: String) -> Self {
         let hierarchy = &verified.hierarchy;
-        let regular_order: Vec<_> = verified
-            .schedule
-            .topological_order
-            .iter()
-            .copied()
-            .filter(|&rid| {
-                let r = &hierarchy.reactions[rid.0];
-                let pure_startup = r.decl.triggers.len() == 1
-                    && r.decl.triggers[0].trigger == TriggerRef::Startup;
-                let pure_shutdown = r.decl.triggers.len() == 1
-                    && r.decl.triggers[0].trigger == TriggerRef::Shutdown;
-                let carrier_changing = r
-                    .decl
-                    .state_flow
-                    .as_ref()
-                    .is_some_and(|f| f.before != f.after);
-                !((pure_startup || pure_shutdown) && carrier_changing)
-            })
-            .collect();
+
+        let mut canonical_port = Vec::with_capacity(hierarchy.ports.len());
+        for pid_idx in 0..hierarchy.ports.len() {
+            let mut cur = PortNodeId(pid_idx);
+            let mut hops = 0;
+            while let Some(&src) = verified.ownership.wire_driver.get(&cur) {
+                cur = src;
+                hops += 1;
+                if hops > hierarchy.ports.len() {
+                    break;
+                }
+            }
+            canonical_port.push(cur);
+        }
 
         let mut stateful_instances = Vec::new();
+        let mut slot_by_instance = BTreeMap::new();
         for inst in &hierarchy.instances {
             if let Some(st) = &inst.state {
                 if !st.ty.is_unit_erased() {
+                    let slot = stateful_instances.len();
                     stateful_instances.push(inst.id);
+                    slot_by_instance.insert(inst.id, slot);
                 }
+            }
+        }
+
+        let root_inst = &hierarchy.instances[hierarchy.root_id.0];
+        let root_inputs: Vec<PortNodeId> = root_inst.inputs.values().copied().collect();
+        let root_outputs: Vec<PortNodeId> = root_inst.outputs.values().copied().collect();
+
+        let mut regular_order = Vec::new();
+        let mut constructed_at_startup = BTreeSet::new();
+        let mut constructive_startups = Vec::new();
+        let mut destructive_shutdowns = Vec::new();
+        let mut has_any_startup = false;
+        let mut has_any_shutdown = false;
+
+        for &rid in &verified.schedule.topological_order {
+            let r = &hierarchy.reactions[rid.0];
+            let inst = &hierarchy.instances[r.owner.0];
+            for tb in &r.decl.triggers {
+                match tb.trigger {
+                    TriggerRef::Startup => has_any_startup = true,
+                    TriggerRef::Shutdown => has_any_shutdown = true,
+                    TriggerRef::Port(_) | TriggerRef::Action(_) => {}
+                }
+            }
+
+            let pure_startup =
+                r.decl.triggers.len() == 1 && r.decl.triggers[0].trigger == TriggerRef::Startup;
+            let pure_shutdown =
+                r.decl.triggers.len() == 1 && r.decl.triggers[0].trigger == TriggerRef::Shutdown;
+            let carrier_changing = r
+                .decl
+                .state_flow
+                .as_ref()
+                .is_some_and(|f| f.before != f.after);
+
+            if (pure_startup || pure_shutdown) && carrier_changing {
+                let flow = r.decl.state_flow.as_ref().expect("carrier_changing");
+                let takes_state_in = !flow.before.is_unit_erased();
+                let produces_state_out = !flow.after.is_unit_erased();
+                if pure_startup && !takes_state_in && produces_state_out {
+                    constructed_at_startup.insert(r.owner);
+                }
+
+                let mut num_multi_writer_effect_ins = 0usize;
+                let mut effect_root_out_indices = Vec::with_capacity(r.decl.effects.len());
+                for eb in &r.decl.effects {
+                    let pid = hierarchy
+                        .resolve_port_ref(r.owner, &eb.port)
+                        .expect("verified effect");
+                    let canon = canonical_port[pid.0];
+                    let p = &hierarchy.ports[canon.0];
+                    let writers = verified
+                        .ownership
+                        .reaction_writers
+                        .get(&canon)
+                        .map_or(0, Vec::len);
+                    if p.ty.is_unrestricted() && writers >= 2 {
+                        num_multi_writer_effect_ins += 1;
+                    }
+                    let root_out_idx = root_outputs
+                        .iter()
+                        .position(|&out_pid| canonical_port[out_pid.0] == canon);
+                    effect_root_out_indices.push(root_out_idx);
+                }
+
+                let mut lc_sched_acts = Vec::with_capacity(r.decl.actions.len());
+                for ab in &r.decl.actions {
+                    if let Some(&aid) = inst.actions.get(&ab.action) {
+                        lc_sched_acts.push(aid);
+                    }
+                }
+
+                let lc_abi = LifecycleReactionAbi {
+                    proc_name: lifecycle_proc_name(pure_startup, rid),
+                    state_slot: slot_by_instance.get(&r.owner).copied(),
+                    takes_state_in,
+                    produces_state_out,
+                    num_sources: r.decl.sources.len(),
+                    num_multi_writer_effect_ins,
+                    effect_root_out_indices,
+                    scheduled_actions: lc_sched_acts,
+                };
+                if pure_startup {
+                    constructive_startups.push(lc_abi);
+                } else {
+                    destructive_shutdowns.push(lc_abi);
+                }
+            } else {
+                regular_order.push(rid);
             }
         }
 
@@ -209,20 +510,23 @@ impl StepTagAbi {
             }
             for ab in &r.decl.actions {
                 if let Some(&aid) = inst.actions.get(&ab.action) {
-                    sched_acts.insert(aid);
+                    if hierarchy.actions[aid.0].decl.origin == ActionOrigin::Logical {
+                        sched_acts.insert(aid);
+                    }
                 }
             }
         }
 
-        let root_inst = &hierarchy.instances[hierarchy.root_id.0];
-        let root_inputs = root_inst.inputs.values().copied().collect();
-        let root_outputs = root_inst.outputs.values().copied().collect();
-
         Self {
             step_proc_name,
             stateful_instances,
+            constructed_at_startup,
+            constructive_startups,
+            destructive_shutdowns,
             uses_startup_trig,
             uses_shutdown_trig,
+            has_any_startup,
+            has_any_shutdown,
             triggered_actions: trig_acts.into_iter().collect(),
             scheduled_actions: sched_acts.into_iter().collect(),
             root_inputs,
@@ -233,14 +537,17 @@ impl StepTagAbi {
 
 /// Deterministic superdense multi-tag reactor execution driver uniting
 /// [`VerifiedReactorModule`], [`EventQueue<RtVal>`], persistent reactor states,
-/// and `laminar_lpvm::eval_proc` on `step_tag_<root>`.
+/// capability-safe host FFI, bounded `physical action` ingress, and
+/// `laminar_lpvm` evaluation (`specs/002` & `specs/007`).
 #[derive(Clone, Debug)]
 pub struct ReactorSim<'a> {
     artifact: &'a CompiledArtifact,
     verified: &'a VerifiedReactorModule,
     abi: StepTagAbi,
     event_queue: EventQueue<RtVal>,
-    state: Vec<RtVal>,
+    state_slots: Vec<Option<RtVal>>,
+    cached_state: Vec<RtVal>,
+    exec_state: ExecState,
     last_tag: Option<Tag>,
     step_budget_per_tag: usize,
     max_tag_steps: usize,
@@ -264,24 +571,54 @@ impl<'a> ReactorSim<'a> {
             .ok_or(ReactorSimError::MissingReactorArtifact)?;
         let abi = StepTagAbi::from_verified(verified, step_name);
 
-        if initial_state.len() != abi.stateful_instances.len() {
+        let n_total = abi.stateful_instances.len();
+        let pre_init_indices: Vec<usize> = abi
+            .stateful_instances
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, iid)| (!abi.constructed_at_startup.contains(iid)).then_some(idx))
+            .collect();
+
+        let mut state_slots: Vec<Option<RtVal>> = vec![None; n_total];
+        if initial_state.len() == pre_init_indices.len() {
+            for (slot_idx, val) in pre_init_indices.into_iter().zip(initial_state) {
+                state_slots[slot_idx] = Some(val);
+            }
+        } else if !abi.constructed_at_startup.is_empty() && initial_state.len() == n_total {
+            for (slot_idx, val) in initial_state.into_iter().enumerate() {
+                let iid = abi.stateful_instances[slot_idx];
+                if abi.constructed_at_startup.contains(&iid)
+                    && extract_capabilities(&val).is_empty()
+                {
+                    state_slots[slot_idx] = None;
+                } else {
+                    state_slots[slot_idx] = Some(val);
+                }
+            }
+        } else {
             return Err(ReactorSimError::StateArityMismatch {
-                expected: abi.stateful_instances.len(),
+                expected: pre_init_indices.len(),
                 actual: initial_state.len(),
             });
         }
 
+        let mut exec_state = ExecState::new(step_budget_per_tag);
         let mut next_resource_id = 1u64;
-        for val in &initial_state {
+        for val in state_slots.iter().flatten() {
             observe_max_id(val, &mut next_resource_id);
+            register_sequential_caps_if_needed(val, &mut exec_state);
         }
+
+        let cached_state = state_slots.iter().flatten().cloned().collect();
 
         Ok(Self {
             artifact,
             verified,
             abi,
             event_queue: EventQueue::from_hierarchy(&verified.hierarchy),
-            state: initial_state,
+            state_slots,
+            cached_state,
+            exec_state,
             last_tag: None,
             step_budget_per_tag,
             max_tag_steps: DEFAULT_MAX_TAG_STEPS,
@@ -289,8 +626,10 @@ impl<'a> ReactorSim<'a> {
         })
     }
 
-    /// Creates a [`ReactorSim`] initializing all default-initialized scalar
-    /// states (`Int` -> `0`, `Bool` -> `false`) automatically.
+    /// Creates a [`ReactorSim`] initializing all default-initialized unrestricted
+    /// states (`Int` -> `0`, `Bool` -> `false`, `!Bytes` -> empty `!Bytes`) automatically,
+    /// while leaving `1 / S_r` constructive `startup` states to be initialized at
+    /// `Tag::ORIGIN = (0, 0)`.
     pub fn with_default_states(
         artifact: &'a CompiledArtifact,
         step_budget_per_tag: usize,
@@ -299,13 +638,27 @@ impl<'a> ReactorSim<'a> {
             .verified_reactors
             .as_ref()
             .ok_or(ReactorSimError::MissingReactorArtifact)?;
+        let step_name = artifact
+            .step_proc_name
+            .clone()
+            .ok_or(ReactorSimError::MissingReactorArtifact)?;
+        let abi = StepTagAbi::from_verified(verified, step_name);
+
         let mut defaults = Vec::new();
         for inst in &verified.hierarchy.instances {
             if let Some(st) = &inst.state {
-                if !st.ty.is_unit_erased() && st.has_default_init {
-                    match st.ty {
+                if !st.ty.is_unit_erased()
+                    && st.has_default_init
+                    && !abi.constructed_at_startup.contains(&inst.id)
+                {
+                    match &st.ty {
                         PlainType::Scalar(ScalarType::Int) => defaults.push(RtVal::Int(0)),
                         PlainType::Scalar(ScalarType::Bool) => defaults.push(RtVal::Bool(false)),
+                        PlainType::Shared(inner)
+                            if matches!(inner.as_ref(), PlainType::Resource(r) if r == "Bytes") =>
+                        {
+                            defaults.push(RtVal::shared_bytes(Vec::new()));
+                        }
                         _ => {}
                     }
                 }
@@ -315,15 +668,65 @@ impl<'a> ReactorSim<'a> {
     }
 
     /// Overrides the maximum number of superdense tag steps allowed per
-    /// [`Self::run_timed`] call (`T03` Zeno microstep bound).
+    /// [`Self::run_timed`], [`Self::run_until_quiescent`], or
+    /// [`Self::shutdown_and_finalize`] call (`T03` Zeno microstep bound).
     pub fn with_max_tag_steps(mut self, max_tag_steps: usize) -> Self {
         self.max_tag_steps = max_tag_steps;
         self
     }
 
-    /// Returns a slice of the current persistent reactor states.
+    /// Validates `host` against `artifact.extern_sigs` (`specs/007-host-ffi.md` §2.1).
+    pub fn validate_host(&self, host: &HostRegistry) -> Result<(), Vec<Diagnostic>> {
+        validate_host_bindings(self.artifact, host)
+    }
+
+    /// Mints a fresh tracked linear `Buf` capability in this simulator's [`ExecState`]
+    /// for external host / `physical action` ingress (`specs/007-host-ffi.md` §4).
+    pub fn alloc_host_buf(&mut self, data: impl Into<Vec<i64>>) -> RtVal {
+        let val = self.exec_state.alloc_host_buf(data);
+        observe_max_id(&val, &mut self.next_resource_id);
+        val
+    }
+
+    /// Mints a fresh tracked linear `Handle` capability in this simulator's [`ExecState`]
+    /// for external host / `physical action` ingress (`specs/007-host-ffi.md` §4).
+    pub fn alloc_host_handle(&mut self, label: impl Into<String>) -> RtVal {
+        let val = self.exec_state.alloc_host_handle(label);
+        observe_max_id(&val, &mut self.next_resource_id);
+        val
+    }
+
+    /// Explicitly finalizes all linear capabilities nested in `val` (`Buf` -> `freed_bufs`,
+    /// `Handle` -> `closed_handles`, `Receipt` -> consumed), e.g., when reclaiming a
+    /// rejected [`PushOutcome::Full`] or [`PushOutcome::Closed`] payload on the host.
+    pub fn finalize_host_value(&mut self, val: &RtVal) -> Result<(), EvalError> {
+        self.exec_state.finalize_value_capabilities(val)
+    }
+
+    /// Returns `true` iff physical action ingress has been sealed for `shutdown`.
+    pub const fn is_closed(&self) -> bool {
+        self.event_queue.is_closed()
+    }
+
+    /// Returns `true` iff any reaction in the hierarchy triggers on `startup`.
+    pub const fn has_any_startup(&self) -> bool {
+        self.abi.has_any_startup
+    }
+
+    /// Returns `true` iff any reaction in the hierarchy triggers on `shutdown`.
+    pub const fn has_any_shutdown(&self) -> bool {
+        self.abi.has_any_shutdown
+    }
+
+    /// Returns a cumulative [`ExecTrace`] snapshot across all tags and host allocations
+    /// executed so far on this simulator.
+    pub fn trace_snapshot(&self) -> ExecTrace {
+        self.exec_state.trace_snapshot()
+    }
+
+    /// Returns a slice of the currently live persistent reactor states.
     pub fn state(&self) -> &[RtVal] {
-        &self.state
+        &self.cached_state
     }
 
     /// Returns the most recently executed superdense [`Tag`], if any.
@@ -336,14 +739,299 @@ impl<'a> ReactorSim<'a> {
         &self.event_queue
     }
 
+    /// Pushes an external host `payload` onto bounded `physical action` `action`
+    /// with monotonic superdense clamping (`t_phys` -> `g_floor`) and lossless
+    /// [`PushOutcome`] backpressure (`specs/007-host-ffi.md` §4.1–§4.2).
+    pub fn try_push_physical(
+        &mut self,
+        action: &str,
+        t_phys: u64,
+        payload: RtVal,
+    ) -> Result<PushOutcome<RtVal>, IngressError<RtVal>> {
+        // 1. Resolve `action` in `verified.hierarchy` (exact `qualified_name` or root `decl.name`).
+        let root_id = self.verified.hierarchy.root_id;
+        let Some(act_inst) = self.verified.hierarchy.actions.iter().find(|a| {
+            a.qualified_name == action || (a.owner == root_id && a.decl.name == action)
+        }) else {
+            return Err(IngressError::new(
+                IngressErrorKind::UnknownAction {
+                    action: action.to_string(),
+                },
+                payload,
+            ));
+        };
+
+        // 2. Verify `ActionOrigin::Physical` (`NEG-03` B).
+        if act_inst.decl.origin != ActionOrigin::Physical {
+            return Err(IngressError::new(
+                IngressErrorKind::LogicalActionNotPushable {
+                    action: action.to_string(),
+                },
+                payload,
+            ));
+        }
+
+        // 3. Verify ground payload type agreement.
+        let type_ok = if act_inst.decl.payload_ty.is_unit_erased() {
+            extract_capabilities(&payload).is_empty()
+                && matches!(
+                    payload,
+                    RtVal::Inr(None) | RtVal::Inl(None) | RtVal::Int(0)
+                )
+        } else {
+            val_matches_type(&payload, &act_inst.decl.payload_ty)
+        };
+        if !type_ok {
+            return Err(IngressError::new(
+                IngressErrorKind::PayloadTypeMismatch {
+                    action: action.to_string(),
+                    expected: act_inst.decl.payload_ty.clone(),
+                },
+                payload,
+            ));
+        }
+
+        // 4. Verify unit capability multiplicity within `payload` and disjointness
+        //    from capabilities currently held in `state_slots`, `event_queue`, or finalized sets.
+        let payload_caps = extract_capabilities(&payload);
+        if !payload_caps.is_empty() {
+            let mut seen_in_payload = BTreeSet::new();
+            for &(_res, id) in &payload_caps {
+                if !seen_in_payload.insert(id) {
+                    return Err(IngressError::new(
+                        IngressErrorKind::AliasedCapability { id },
+                        payload,
+                    ));
+                }
+            }
+
+            let mut forbidden_ids = BTreeSet::new();
+            for st_val in self.state_slots.iter().flatten() {
+                for (_res, id) in extract_capabilities(st_val) {
+                    forbidden_ids.insert(id);
+                }
+            }
+            self.collect_queued_cap_ids(&mut forbidden_ids);
+
+            let snap = self.exec_state.trace_snapshot();
+            forbidden_ids.extend(snap.frozen_bufs);
+            forbidden_ids.extend(snap.freed_bufs);
+            forbidden_ids.extend(snap.closed_handles);
+
+            for &(_res, id) in &payload_caps {
+                if forbidden_ids.contains(&id) {
+                    return Err(IngressError::new(
+                        IngressErrorKind::AliasedCapability { id },
+                        payload,
+                    ));
+                }
+            }
+        }
+
+        // 5 & 6. Monotonic floor clamping (`Tag::ORIGIN` reserved when `has_startup && last_tag.is_none()`)
+        //        and bounded `EventQueue::push_physical` insertion.
+        observe_max_id(&payload, &mut self.next_resource_id);
+        let stamped = clamp_physical_floor(t_phys, self.last_tag, self.has_any_startup());
+        let qualified_name = act_inst.qualified_name.clone();
+        let outcome = self
+            .event_queue
+            .push_physical(&qualified_name, stamped, payload);
+        if matches!(outcome, PushOutcome::Scheduled(_)) {
+            // Ensure sequentially constructed external `RtVal::buf(1, ..)` values are tracked in `exec_state`.
+            let mut q_clone = self.event_queue.clone();
+            for (t, a, v) in q_clone.drain_for_shutdown() {
+                if a == qualified_name && t >= stamped {
+                    register_sequential_caps_if_needed(&v, &mut self.exec_state);
+                }
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Steps the next pending superdense tag with capability-safe `host` bindings
+    /// (`specs/007-host-ffi.md` §4.2):
+    /// - Executes `Tag::ORIGIN = (0, 0)` first whenever `has_startup && last_tag.is_none()`,
+    /// - Otherwise pops and executes the earliest pending tag in `EventQueue`, returning
+    ///   `Ok(None)` when the queue is quiescent.
+    pub fn step_next(
+        &mut self,
+        host: &mut HostRegistry,
+    ) -> Result<Option<TagStepRecord>, ReactorSimError> {
+        if self.has_any_startup() && self.last_tag.is_none() {
+            let simultaneous = if self.event_queue.peek_next_tag() == Some(Tag::ORIGIN) {
+                self.event_queue
+                    .pop_next_tag()
+                    .map(|(_, m)| m)
+                    .unwrap_or_default()
+            } else {
+                BTreeMap::new()
+            };
+            let rec = self.execute_single_tag_inner(
+                Tag::ORIGIN,
+                None,
+                simultaneous,
+                Some(host),
+                false,
+            )?;
+            return Ok(Some(rec));
+        }
+
+        let Some((q_tag, popped)) = self.event_queue.pop_next_tag() else {
+            return Ok(None);
+        };
+        let rec = self.execute_single_tag_inner(q_tag, None, popped, Some(host), false)?;
+        Ok(Some(rec))
+    }
+
+    /// Steps [`Self::step_next`] until `EventQueue` reaches quiescence, bounded
+    /// by `max_tag_steps` (`T03`).
+    pub fn run_until_quiescent(
+        &mut self,
+        host: &mut HostRegistry,
+    ) -> Result<ReactorSimTrace, ReactorSimError> {
+        let mut steps = Vec::new();
+        while (self.has_any_startup() && self.last_tag.is_none()) || !self.event_queue.is_empty() {
+            if steps.len() >= self.max_tag_steps {
+                return Err(ReactorSimError::TagBudgetExceeded {
+                    max_tag_steps: self.max_tag_steps,
+                });
+            }
+            let rec = self.step_next(host)?.expect("checked pending step");
+            steps.push(rec);
+        }
+        Ok(ReactorSimTrace {
+            steps,
+            final_state: self.cached_state.clone(),
+        })
+    }
+
+    /// Executes the 4-step deterministic `shutdown` protocol (`specs/007-host-ffi.md` §4.3, `OQ-002-1`):
+    /// 1. Seals physical ingress (`is_closed = true`),
+    /// 2. Completes `(0, 0)` `startup` if unstarted (and drains `EventQueue` if `DrainToQuiescence`),
+    /// 3. Runs terminal `shutdown` reactions (including destructive `S_r / 1` state cleanup) at `g_end`,
+    /// 4. Drains all remaining queued events via `EventQueue::drain_for_shutdown()` and finalizes
+    ///    every linear capability deterministically.
+    pub fn shutdown_and_finalize(
+        &mut self,
+        mode: ShutdownMode,
+        host: &mut HostRegistry,
+    ) -> Result<ShutdownReport, ReactorSimError> {
+        // Step 1: Seal ingress.
+        self.event_queue.close();
+
+        let mut steps_executed = Vec::new();
+
+        // Step 2a: Ensure `(0, 0)` `startup` has constructed any `1 / S_r` state prior to `S_r / 1` teardown.
+        if self.has_any_startup() && self.last_tag.is_none() {
+            if steps_executed.len() >= self.max_tag_steps {
+                return Err(ReactorSimError::TagBudgetExceeded {
+                    max_tag_steps: self.max_tag_steps,
+                });
+            }
+            if let Some(rec) = self.step_next(host)? {
+                steps_executed.push(rec);
+            }
+        }
+
+        // Step 2b: In `DrainToQuiescence`, step remaining queued events up to `max_tag_steps`.
+        if mode == ShutdownMode::DrainToQuiescence {
+            while !self.event_queue.is_empty() {
+                if steps_executed.len() >= self.max_tag_steps {
+                    return Err(ReactorSimError::TagBudgetExceeded {
+                        max_tag_steps: self.max_tag_steps,
+                    });
+                }
+                if let Some(rec) = self.step_next(host)? {
+                    steps_executed.push(rec);
+                }
+            }
+        }
+
+        // Step 3: Terminal `shutdown` reaction step at `g_end`.
+        let shutdown_tag = if self.has_any_shutdown() {
+            let g_end = match self.last_tag {
+                None => Tag::ORIGIN,
+                Some(prev) => Tag::new(prev.t, prev.m.saturating_add(1)),
+            };
+            let rec = self.execute_shutdown_tag(g_end, host)?;
+            steps_executed.push(rec);
+            Some(g_end)
+        } else {
+            None
+        };
+
+        // Step 4: Deterministic `EventQueue::drain_for_shutdown()` capability finalization.
+        let drained = self.event_queue.drain_for_shutdown();
+        let drained_events = drained.len();
+        let err_tag = shutdown_tag.or(self.last_tag).unwrap_or(Tag::ORIGIN);
+        for (_tag, _act, payload) in &drained {
+            self.exec_state
+                .finalize_value_capabilities(payload)
+                .map_err(|source| ReactorSimError::Eval {
+                    tag: err_tag,
+                    source,
+                })?;
+        }
+
+        let final_snap = self.exec_state.trace_snapshot();
+        Ok(ShutdownReport {
+            shutdown_tag,
+            steps_executed,
+            drained_events,
+            freed_bufs: final_snap.freed_bufs,
+            closed_handles: final_snap.closed_handles,
+        })
+    }
+
+    /// Seals ingress, executes `(0, 0)` `startup` if needed and terminal `shutdown`
+    /// reactions at `g_end`, and returns unexecuted `(Tag, action, RtVal)` queue
+    /// entries directly to the caller for manual reclamation (`specs/007-host-ffi.md` §4.3).
+    pub fn shutdown_returning_pending(
+        &mut self,
+        host: &mut HostRegistry,
+    ) -> Result<(Option<Tag>, Vec<PendingQueueEntry>), ReactorSimError> {
+        self.event_queue.close();
+        if self.has_any_startup() && self.last_tag.is_none() {
+            let _ = self.step_next(host)?;
+        }
+        let shutdown_tag = if self.has_any_shutdown() {
+            let g_end = match self.last_tag {
+                None => Tag::ORIGIN,
+                Some(prev) => Tag::new(prev.t, prev.m.saturating_add(1)),
+            };
+            let _ = self.execute_shutdown_tag(g_end, host)?;
+            Some(g_end)
+        } else {
+            None
+        };
+        Ok((shutdown_tag, self.event_queue.drain_for_shutdown()))
+    }
+
     /// Executes a timed sequence of external input stimuli `(Tag, Vec<RtVal>)`,
-    /// interleaving any earlier or simultaneous queued logical action tags in
-    /// strict lexicographic `(t, m)` superdense order.
+    /// interleaving any earlier or simultaneous queued action tags in strict
+    /// lexicographic `(t, m)` superdense order.
     pub fn run_timed(
         &mut self,
         stimuli: Vec<(Tag, Vec<RtVal>)>,
     ) -> Result<ReactorSimTrace, ReactorSimError> {
-        // Validate strict monotonicity of caller-supplied external stimulus tags up front.
+        self.run_timed_internal(stimuli, None)
+    }
+
+    /// Host-enabled counterpart to [`Self::run_timed`], supplying `host` callbacks
+    /// to all `extern proc` calls across reactions.
+    pub fn run_timed_with_host(
+        &mut self,
+        stimuli: Vec<(Tag, Vec<RtVal>)>,
+        host: &mut HostRegistry,
+    ) -> Result<ReactorSimTrace, ReactorSimError> {
+        self.run_timed_internal(stimuli, Some(host))
+    }
+
+    fn run_timed_internal(
+        &mut self,
+        stimuli: Vec<(Tag, Vec<RtVal>)>,
+        mut host: Option<&mut HostRegistry>,
+    ) -> Result<ReactorSimTrace, ReactorSimError> {
         let mut check_prev = self.last_tag;
         for (tag, _) in &stimuli {
             if let Some(prev) = check_prev {
@@ -360,7 +1048,32 @@ impl<'a> ReactorSim<'a> {
         let mut steps = Vec::with_capacity(stimuli.len());
 
         for (ext_tag, ext_inputs) in stimuli {
-            // Drain any pending logical actions strictly earlier than `ext_tag`.
+            // If `startup` exists and `ext_tag > Tag::ORIGIN`, run `Tag::ORIGIN = (0, 0)` first.
+            if self.has_any_startup() && self.last_tag.is_none() && ext_tag > Tag::ORIGIN {
+                if steps.len() >= self.max_tag_steps {
+                    return Err(ReactorSimError::TagBudgetExceeded {
+                        max_tag_steps: self.max_tag_steps,
+                    });
+                }
+                let origin_popped = if self.event_queue.peek_next_tag() == Some(Tag::ORIGIN) {
+                    self.event_queue
+                        .pop_next_tag()
+                        .map(|(_, m)| m)
+                        .unwrap_or_default()
+                } else {
+                    BTreeMap::new()
+                };
+                let rec = self.execute_single_tag_inner(
+                    Tag::ORIGIN,
+                    None,
+                    origin_popped,
+                    host.as_deref_mut(),
+                    false,
+                )?;
+                steps.push(rec);
+            }
+
+            // Drain any pending queued actions strictly earlier than `ext_tag`.
             while let Some(q_tag) = self.event_queue.peek_next_tag() {
                 if q_tag >= ext_tag {
                     break;
@@ -371,7 +1084,8 @@ impl<'a> ReactorSim<'a> {
                     });
                 }
                 let (_, popped) = self.event_queue.pop_next_tag().expect("peeked Some");
-                let rec = self.execute_single_tag(q_tag, None, popped)?;
+                let rec =
+                    self.execute_single_tag_inner(q_tag, None, popped, host.as_deref_mut(), false)?;
                 steps.push(rec);
             }
 
@@ -381,7 +1095,6 @@ impl<'a> ReactorSim<'a> {
                 });
             }
 
-            // Merge simultaneous logical actions scheduled for `ext_tag`, if any.
             let simultaneous_actions = if self.event_queue.peek_next_tag() == Some(ext_tag) {
                 self.event_queue
                     .pop_next_tag()
@@ -391,30 +1104,36 @@ impl<'a> ReactorSim<'a> {
                 BTreeMap::new()
             };
 
-            let rec = self.execute_single_tag(ext_tag, Some(ext_inputs), simultaneous_actions)?;
+            let rec = self.execute_single_tag_inner(
+                ext_tag,
+                Some(ext_inputs),
+                simultaneous_actions,
+                host.as_deref_mut(),
+                false,
+            )?;
             steps.push(rec);
         }
 
-        // Drain any remaining future logical action events scheduled during the run.
+        // Drain any remaining future queued action events.
         while let Some((q_tag, popped)) = self.event_queue.pop_next_tag() {
             if steps.len() >= self.max_tag_steps {
                 return Err(ReactorSimError::TagBudgetExceeded {
                     max_tag_steps: self.max_tag_steps,
                 });
             }
-            let rec = self.execute_single_tag(q_tag, None, popped)?;
+            let rec =
+                self.execute_single_tag_inner(q_tag, None, popped, host.as_deref_mut(), false)?;
             steps.push(rec);
         }
 
         Ok(ReactorSimTrace {
             steps,
-            final_state: self.state.clone(),
+            final_state: self.cached_state.clone(),
         })
     }
 
-    /// Executes a single external stimulus step at `tag` (first stepping any
-    /// strictly earlier queued logical action tags is handled by [`Self::run_timed`];
-    /// `step_tag` steps directly at `tag` when no earlier event is pending).
+    /// Executes a single external stimulus step at `tag` directly when no earlier
+    /// event is pending.
     pub fn step_tag(
         &mut self,
         tag: Tag,
@@ -428,14 +1147,16 @@ impl<'a> ReactorSim<'a> {
         } else {
             BTreeMap::new()
         };
-        self.execute_single_tag(tag, Some(ext_inputs), simultaneous)
+        self.execute_single_tag_inner(tag, Some(ext_inputs), simultaneous, None, false)
     }
 
-    fn execute_single_tag(
+    fn execute_single_tag_inner(
         &mut self,
         tag: Tag,
         ext_inputs: Option<Vec<RtVal>>,
         mut popped_actions: BTreeMap<String, RtVal>,
+        mut host: Option<&mut HostRegistry>,
+        is_shutdown_step: bool,
     ) -> Result<TagStepRecord, ReactorSimError> {
         if let Some(prev) = self.last_tag {
             if tag <= prev {
@@ -447,20 +1168,56 @@ impl<'a> ReactorSim<'a> {
         }
 
         let normalized_ports = self.normalize_root_inputs(tag, ext_inputs)?;
+        let pre_snap = self.exec_state.trace_snapshot();
+        self.exec_state.reset_step_window(self.step_budget_per_tag);
+
+        let is_origin = self.last_tag.is_none() && tag == Tag::ORIGIN;
+        let mut startup_root_outs: Vec<Option<RtVal>> = vec![None; self.abi.root_outputs.len()];
+
+        // If at `(0, 0)` before any tag has run, execute constructive `1 / S_r` `startup` reactions first.
+        if is_origin && !self.abi.constructive_startups.is_empty() {
+            let startups = self.abi.constructive_startups.clone();
+            for lc in &startups {
+                self.run_lifecycle_reaction(
+                    tag,
+                    lc,
+                    host.as_deref_mut(),
+                    &mut startup_root_outs,
+                )?;
+            }
+        }
+
+        // Verify all stateful slots are now populated before calling `step_tag_<root>`.
+        let mut current_states = Vec::with_capacity(self.state_slots.len());
+        for slot in &self.state_slots {
+            match slot {
+                Some(v) => current_states.push(v.clone()),
+                None => {
+                    let actual = self.state_slots.iter().filter(|s| s.is_some()).count();
+                    return Err(ReactorSimError::StateArityMismatch {
+                        expected: self.state_slots.len(),
+                        actual,
+                    });
+                }
+            }
+        }
 
         let mut args = Vec::new();
-        args.extend(self.state.iter().cloned());
+        args.extend(current_states);
 
         if self.abi.uses_startup_trig {
-            let is_origin = self.last_tag.is_none() && tag == Tag::ORIGIN;
-            args.push(if is_origin {
+            args.push(if is_origin && !is_shutdown_step {
                 port_present_unit()
             } else {
                 port_absent()
             });
         }
         if self.abi.uses_shutdown_trig {
-            args.push(port_absent());
+            args.push(if is_shutdown_step {
+                port_present_unit()
+            } else {
+                port_absent()
+            });
         }
 
         for &aid in &self.abi.triggered_actions {
@@ -482,37 +1239,54 @@ impl<'a> ReactorSim<'a> {
 
         args.extend(normalized_ports);
 
-        let mut entry_ids = BTreeSet::new();
         for a in &args {
             observe_max_id(a, &mut self.next_resource_id);
-            collect_resource_ids(a, &mut entry_ids);
+            register_sequential_caps_if_needed(a, &mut self.exec_state);
         }
 
-        let (mut outputs, exec_trace) = eval_proc(
-            &self.artifact.lpvm,
-            &self.abi.step_proc_name,
-            args,
-            self.step_budget_per_tag,
-        )
-        .map_err(|source| ReactorSimError::Eval { tag, source })?;
+        let use_legacy_eval = host.is_none() && has_untracked_caps(&args, &self.exec_state);
 
-        // Ensure any freshly minted resource IDs cannot collide with pending
-        // payloads already buffered inside `self.event_queue`.
-        let mut queued_ids = BTreeSet::new();
-        self.collect_queued_ids(&mut queued_ids);
-        if !queued_ids.is_empty() {
-            for out_val in &mut outputs {
-                retag_colliding_fresh_ids(
-                    out_val,
-                    &entry_ids,
-                    &queued_ids,
-                    &mut self.next_resource_id,
-                );
+        let (mut outputs, exec_trace) = if use_legacy_eval {
+            let mut entry_ids = BTreeSet::new();
+            for a in &args {
+                collect_resource_ids(a, &mut entry_ids);
             }
+            let (mut outs, trace) = eval_proc(
+                &self.artifact.lpvm,
+                &self.abi.step_proc_name,
+                args,
+                self.step_budget_per_tag,
+            )
+            .map_err(|source| ReactorSimError::Eval { tag, source })?;
+            let mut queued_ids = BTreeSet::new();
+            self.collect_queued_cap_ids(&mut queued_ids);
+            if !queued_ids.is_empty() {
+                for out_val in &mut outs {
+                    retag_colliding_fresh_ids(
+                        out_val,
+                        &entry_ids,
+                        &queued_ids,
+                        &mut self.next_resource_id,
+                    );
+                }
+            }
+            (outs, trace)
         } else {
-            for out_val in &outputs {
-                observe_max_id(out_val, &mut self.next_resource_id);
-            }
+            let outs = eval_proc_in_state(
+                &self.artifact.lpvm,
+                &self.abi.step_proc_name,
+                args,
+                &mut self.exec_state,
+                host,
+            )
+            .map_err(|source| ReactorSimError::Eval { tag, source })?;
+            let post_snap = self.exec_state.trace_snapshot();
+            let trace = build_per_tag_trace(&pre_snap, &post_snap, &outs);
+            (outs, trace)
+        };
+
+        for out_val in &outputs {
+            observe_max_id(out_val, &mut self.next_resource_id);
         }
 
         let n_state = self.abi.stateful_instances.len();
@@ -520,13 +1294,199 @@ impl<'a> ReactorSim<'a> {
         let n_out_ports = self.abi.root_outputs.len();
         debug_assert_eq!(outputs.len(), n_state + n_sched + n_out_ports);
 
-        let mut out_iter = outputs.into_iter();
+        let mut out_iter = outputs.drain(..);
         let next_state: Vec<RtVal> = out_iter.by_ref().take(n_state).collect();
         let sched_lists: Vec<RtVal> = out_iter.by_ref().take(n_sched).collect();
-        let root_outputs: Vec<RtVal> = out_iter.collect();
+        let mut root_outputs: Vec<RtVal> = out_iter.collect();
 
-        // Enqueue any scheduled logical actions in causal FIFO order (`pack_cons` prepends).
-        for (&aid, list_val) in self.abi.scheduled_actions.iter().zip(sched_lists) {
+        for (idx, opt_st_out) in startup_root_outs.into_iter().enumerate() {
+            if let Some(val) = opt_st_out {
+                if matches!(root_outputs.get(idx), Some(RtVal::Inl(None))) {
+                    root_outputs[idx] = val;
+                }
+            }
+        }
+
+        let sched_actions = self.abi.scheduled_actions.clone();
+        self.enqueue_scheduled_lists(tag, &sched_actions, sched_lists)?;
+
+        for (slot, val) in self.state_slots.iter_mut().zip(next_state.iter().cloned()) {
+            *slot = Some(val);
+        }
+        self.cached_state = next_state.clone();
+        self.last_tag = Some(tag);
+
+        Ok(TagStepRecord {
+            tag,
+            state_after: next_state,
+            root_outputs,
+            exec_trace,
+        })
+    }
+
+    fn execute_shutdown_tag(
+        &mut self,
+        tag: Tag,
+        host: &mut HostRegistry,
+    ) -> Result<TagStepRecord, ReactorSimError> {
+        if let Some(prev) = self.last_tag {
+            if tag <= prev {
+                return Err(ReactorSimError::NonMonotonicTag {
+                    previous: prev,
+                    attempted: tag,
+                });
+            }
+        }
+
+        let pre_snap = self.exec_state.trace_snapshot();
+        self.exec_state.reset_step_window(self.step_budget_per_tag);
+        let mut root_outputs = vec![port_absent(); self.abi.root_outputs.len()];
+
+        // 1. If any regular reaction uses `shutdown` (`S_r / S_r` or stateless), run `step_tag_<root>`
+        //    with `shutdown_in = Present(())` before destructive `S_r / 1` reactions consume state.
+        if self.abi.uses_shutdown_trig {
+            let mut args = Vec::new();
+            for slot in &self.state_slots {
+                let Some(v) = slot else {
+                    let actual = self.state_slots.iter().filter(|s| s.is_some()).count();
+                    return Err(ReactorSimError::StateArityMismatch {
+                        expected: self.state_slots.len(),
+                        actual,
+                    });
+                };
+                args.push(v.clone());
+            }
+            if self.abi.uses_startup_trig {
+                args.push(port_absent());
+            }
+            args.push(port_present_unit());
+            for _ in &self.abi.triggered_actions {
+                args.push(port_absent());
+            }
+            for _ in &self.abi.scheduled_actions {
+                args.push(RtVal::List(Vec::new()));
+            }
+            args.extend(vec![port_absent(); self.abi.root_inputs.len()]);
+
+            let outs = eval_proc_in_state(
+                &self.artifact.lpvm,
+                &self.abi.step_proc_name,
+                args,
+                &mut self.exec_state,
+                Some(host),
+            )
+            .map_err(|source| ReactorSimError::Eval { tag, source })?;
+
+            let n_state = self.abi.stateful_instances.len();
+            let n_sched = self.abi.scheduled_actions.len();
+            let mut out_iter = outs.into_iter();
+            let next_state: Vec<RtVal> = out_iter.by_ref().take(n_state).collect();
+            let sched_lists: Vec<RtVal> = out_iter.by_ref().take(n_sched).collect();
+            root_outputs = out_iter.collect();
+
+            for (slot, val) in self.state_slots.iter_mut().zip(next_state) {
+                *slot = Some(val);
+            }
+            let sched_actions = self.abi.scheduled_actions.clone();
+            self.enqueue_scheduled_lists(tag, &sched_actions, sched_lists)?;
+        }
+
+        // 2. Run all destructive `S_r / 1` `shutdown` reactions in topological order.
+        let shutdowns = self.abi.destructive_shutdowns.clone();
+        let mut lc_root_outs: Vec<Option<RtVal>> = vec![None; self.abi.root_outputs.len()];
+        for lc in &shutdowns {
+            self.run_lifecycle_reaction(tag, lc, Some(host), &mut lc_root_outs)?;
+        }
+        for (idx, opt_out) in lc_root_outs.into_iter().enumerate() {
+            if let Some(val) = opt_out {
+                root_outputs[idx] = val;
+            }
+        }
+
+        self.cached_state = self.state_slots.iter().flatten().cloned().collect();
+        self.last_tag = Some(tag);
+
+        let post_snap = self.exec_state.trace_snapshot();
+        let mut remaining_live = Vec::with_capacity(self.cached_state.len() + root_outputs.len());
+        remaining_live.extend(self.cached_state.iter().cloned());
+        remaining_live.extend(root_outputs.iter().cloned());
+        let exec_trace = build_per_tag_trace(&pre_snap, &post_snap, &remaining_live);
+
+        Ok(TagStepRecord {
+            tag,
+            state_after: self.cached_state.clone(),
+            root_outputs,
+            exec_trace,
+        })
+    }
+
+    fn run_lifecycle_reaction(
+        &mut self,
+        tag: Tag,
+        lc: &LifecycleReactionAbi,
+        host: Option<&mut HostRegistry>,
+        root_out_overrides: &mut [Option<RtVal>],
+    ) -> Result<(), ReactorSimError> {
+        let mut args = Vec::new();
+        if lc.takes_state_in {
+            let slot_idx = lc.state_slot.expect("state_in implies stateful instance");
+            let st_val = self.state_slots[slot_idx].take().ok_or_else(|| {
+                let actual = self.state_slots.iter().filter(|s| s.is_some()).count();
+                ReactorSimError::StateArityMismatch {
+                    expected: self.state_slots.len(),
+                    actual,
+                }
+            })?;
+            args.push(st_val);
+        }
+        for _ in 0..lc.num_sources {
+            args.push(port_absent());
+        }
+        for _ in 0..lc.num_multi_writer_effect_ins {
+            args.push(port_absent());
+        }
+        for _ in &lc.scheduled_actions {
+            args.push(RtVal::List(Vec::new()));
+        }
+
+        let outs = eval_proc_in_state(
+            &self.artifact.lpvm,
+            &lc.proc_name,
+            args,
+            &mut self.exec_state,
+            host,
+        )
+        .map_err(|source| ReactorSimError::Eval { tag, source })?;
+
+        for out_val in &outs {
+            observe_max_id(out_val, &mut self.next_resource_id);
+        }
+
+        let mut out_iter = outs.into_iter();
+        if lc.produces_state_out {
+            let slot_idx = lc.state_slot.expect("state_out implies stateful instance");
+            let new_st = out_iter.next().expect("verified state_out");
+            self.state_slots[slot_idx] = Some(new_st);
+        }
+        for &opt_root_idx in &lc.effect_root_out_indices {
+            let eff_val = out_iter.next().expect("verified effect_out");
+            if let Some(r_idx) = opt_root_idx {
+                if !matches!(eff_val, RtVal::Inl(None)) {
+                    root_out_overrides[r_idx] = Some(eff_val);
+                }
+            }
+        }
+        let sched_lists: Vec<RtVal> = out_iter.collect();
+        self.enqueue_scheduled_lists(tag, &lc.scheduled_actions, sched_lists)
+    }
+
+    fn enqueue_scheduled_lists(
+        &mut self,
+        tag: Tag,
+        action_ids: &[ActionNodeId],
+        sched_lists: Vec<RtVal>,
+    ) -> Result<(), ReactorSimError> {
+        for (&aid, list_val) in action_ids.iter().zip(sched_lists) {
             let act_inst = &self.verified.hierarchy.actions[aid.0];
             let RtVal::List(items) = list_val else {
                 return Err(ReactorSimError::MalformedActionSchedule {
@@ -579,19 +1539,18 @@ impl<'a> ReactorSim<'a> {
                     delay_u64,
                     payload_val,
                 );
-                let _ = matches!(outcome, ScheduleOutcome::Scheduled(_));
+                // If an unrestricted logical `Drop`/`Replace` action discarded or displaced
+                // a value, finalize any nested capabilities defensively.
+                match outcome {
+                    ScheduleOutcome::Scheduled(_) => {}
+                    ScheduleOutcome::Dropped(v)
+                    | ScheduleOutcome::Replaced { displaced: v, .. } => {
+                        let _ = self.exec_state.finalize_value_capabilities(&v);
+                    }
+                }
             }
         }
-
-        self.state = next_state.clone();
-        self.last_tag = Some(tag);
-
-        Ok(TagStepRecord {
-            tag,
-            state_after: next_state,
-            root_outputs,
-            exec_trace,
-        })
+        Ok(())
     }
 
     fn normalize_root_inputs(
@@ -634,12 +1593,110 @@ impl<'a> ReactorSim<'a> {
         Ok(out)
     }
 
-    fn collect_queued_ids(&self, out: &mut BTreeSet<u64>) {
+    fn collect_queued_cap_ids(&self, out: &mut BTreeSet<u64>) {
         let mut cloned = self.event_queue.clone();
         for (_, _, val) in cloned.drain_for_shutdown() {
             collect_resource_ids(&val, out);
         }
     }
+}
+
+fn build_per_tag_trace(
+    pre: &ExecTrace,
+    post: &ExecTrace,
+    tag_outputs: &[RtVal],
+) -> ExecTrace {
+    let pre_frozen: BTreeSet<u64> = pre.frozen_bufs.iter().copied().collect();
+    let pre_freed: BTreeSet<u64> = pre.freed_bufs.iter().copied().collect();
+    let pre_closed: BTreeSet<u64> = pre.closed_handles.iter().copied().collect();
+
+    let mut out_live_bufs = BTreeSet::new();
+    let mut out_live_handles = BTreeSet::new();
+    for v in tag_outputs {
+        for (res, id) in extract_capabilities(v) {
+            match res {
+                ResTag::Buf => {
+                    out_live_bufs.insert(id);
+                }
+                ResTag::Handle => {
+                    out_live_handles.insert(id);
+                }
+                ResTag::Receipt => {}
+            }
+        }
+    }
+
+    ExecTrace {
+        steps: post.steps,
+        branches: post.branches.clone(),
+        live_bufs: out_live_bufs.into_iter().collect(),
+        frozen_bufs: post
+            .frozen_bufs
+            .iter()
+            .copied()
+            .filter(|id| !pre_frozen.contains(id))
+            .collect(),
+        freed_bufs: post
+            .freed_bufs
+            .iter()
+            .copied()
+            .filter(|id| !pre_freed.contains(id))
+            .collect(),
+        live_handles: out_live_handles.into_iter().collect(),
+        closed_handles: post
+            .closed_handles
+            .iter()
+            .copied()
+            .filter(|id| !pre_closed.contains(id))
+            .collect(),
+    }
+}
+
+fn register_sequential_caps_if_needed(val: &RtVal, exec_state: &mut ExecState) {
+    let caps = extract_capabilities(val);
+    if caps.is_empty() {
+        return;
+    }
+    for (res, id) in caps {
+        let snap = exec_state.trace_snapshot();
+        let mut known = BTreeSet::new();
+        known.extend(snap.live_bufs);
+        known.extend(snap.frozen_bufs);
+        known.extend(snap.freed_bufs);
+        known.extend(snap.live_handles);
+        known.extend(snap.closed_handles);
+        if known.contains(&id) {
+            continue;
+        }
+        let next_mint = known.iter().next_back().map_or(1, |m| m + 1);
+        if id == next_mint {
+            match res {
+                ResTag::Buf => {
+                    let _ = exec_state.alloc_host_buf(Vec::new());
+                }
+                ResTag::Handle => {
+                    let _ = exec_state.alloc_host_handle(String::new());
+                }
+                ResTag::Receipt => {}
+            }
+        }
+    }
+}
+
+fn has_untracked_caps(args: &[RtVal], exec_state: &ExecState) -> bool {
+    let snap = exec_state.trace_snapshot();
+    let live_bufs: BTreeSet<u64> = snap.live_bufs.into_iter().collect();
+    let live_handles: BTreeSet<u64> = snap.live_handles.into_iter().collect();
+    for a in args {
+        for (res, id) in extract_capabilities(a) {
+            match res {
+                ResTag::Buf if !live_bufs.contains(&id) => return true,
+                ResTag::Handle if !live_handles.contains(&id) => return true,
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 fn observe_max_id(val: &RtVal, next_id: &mut u64) {

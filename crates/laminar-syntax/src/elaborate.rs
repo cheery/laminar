@@ -9,7 +9,7 @@ use laminar_core::{
     PosTerm, ProcContracts, RelAtom, ScalarType, Span,
 };
 use laminar_flow::{
-    BinOp, CallArg, Expr, ExprKind, ExternProcDecl, FlowModule, FlowProcDecl, LensExpr,
+    BinOp, CallArg, Expr, ExprKind, ExternProcDecl, FlowBody, FlowModule, FlowProcDecl, LensExpr,
     LensExprKind, ProcParam,
 };
 use laminar_lpvm::RtVal;
@@ -37,20 +37,75 @@ const INVARIANT_BLIND_SPOT: &str =
 pub struct ParsedSurfaceProgram {
     /// Unified Flow + Reactor + Contract compilation unit.
     pub unit: ProgramUnit,
-    /// Original parsed surface program (retained so `--reactor <Name>` can re-root cleanly).
+    /// Original (or linked) surface program (retained so `--reactor <Name>` can re-root cleanly).
     surface: SurfaceProgram,
+    /// Canonical `package_root`-relative `ModuleId` of the entry module `v_0` (when known).
+    pub entry_module_id: String,
+    /// Surface-to-canonical `proc` resolution table for `Env_top(v_0)` (`specs/005` §4.4).
+    pub entry_proc_map: BTreeMap<String, String>,
+    /// Surface-to-canonical `reactor` resolution table for `Env_top(v_0)` (`specs/005` §4.4).
+    pub entry_reactor_map: BTreeMap<String, String>,
+    /// Whether this unit was linked from a multi-file `G_mod` (`k >= 2`).
+    is_multifile: bool,
+    /// Canonical names of `proc` declarations syntactically local to `v_0`.
+    v0_local_procs: Vec<String>,
     /// Evaluated initial constant values for default-initialized reactor states (`decl_name -> RtVal`).
     pub state_init_by_reactor: BTreeMap<String, RtVal>,
     /// Pre-computed Stage-4 initiation diagnostics on reactor `invariant`s at `(0, 0)`.
     pub initiation_diagnostics: Vec<Diagnostic>,
-    /// Number of declared top-level reactors in the `.lam` file.
+    /// Number of declared top-level reactors in the compilation unit.
     pub reactor_decl_count: usize,
 }
 
 impl ParsedSurfaceProgram {
+    /// Resolves a `--entry <proc>` identifier in `Env_top(v_0)` to its canonical `LpvmProc` name.
+    pub fn resolve_entry_proc(&self, surface_name: &str) -> Option<&str> {
+        self.entry_proc_map.get(surface_name).map(String::as_str)
+    }
+
+    /// Resolves a `--reactor <Name>` identifier in `Env_top(v_0)` to its canonical `ReactorDecl` name.
+    pub fn resolve_entry_reactor(&self, surface_name: &str) -> Option<&str> {
+        self.entry_reactor_map.get(surface_name).map(String::as_str)
+    }
+
     /// Re-elaborates reactor hierarchy & invariants rooted at `root_reactor`
     /// (used by `laminar run <file.lam> --reactor <Name>`).
     pub fn with_root_reactor(&self, root_reactor: &str) -> Result<Self, Vec<Diagnostic>> {
+        if self.is_multifile || !self.entry_reactor_map.is_empty() {
+            if let Some(canon_root) = self.entry_reactor_map.get(root_reactor) {
+                return elaborate_linked_surface(
+                    self.surface.clone(),
+                    Some(canon_root.as_str()),
+                    self.is_multifile,
+                    &self.v0_local_procs,
+                    self.entry_module_id.clone(),
+                    self.entry_proc_map.clone(),
+                    self.entry_reactor_map.clone(),
+                );
+            }
+            if self.is_multifile {
+                let loc = if self.entry_module_id.is_empty() {
+                    Span::synthetic(root_reactor.to_string())
+                } else {
+                    Span::synthetic(self.entry_module_id.clone())
+                };
+                return Err(vec![Diagnostic::new(
+                    "E-REACTOR-UNKNOWN-DEF",
+                    loc,
+                    format!(
+                        "Requested root reactor `{root_reactor}` is not declared or imported in `{}`.",
+                        if self.entry_module_id.is_empty() {
+                            "<entry>"
+                        } else {
+                            self.entry_module_id.as_str()
+                        }
+                    ),
+                )
+                .with_repair(format!(
+                    "Declare `reactor {root_reactor} {{ ... }}` in the entry file or expose `{root_reactor}` via `import \"...\" exposing ({root_reactor});`"
+                ))]);
+            }
+        }
         elaborate_surface_program(self.surface.clone(), Some(root_reactor))
     }
 
@@ -70,6 +125,8 @@ impl ParsedSurfaceProgram {
                         init_vals.push(RtVal::Int(0));
                     } else if st.ty == PlainType::bool_ty() {
                         init_vals.push(RtVal::Bool(false));
+                    } else if is_shared_bytes_type(&st.ty) {
+                        init_vals.push(RtVal::shared_bytes(Vec::new()));
                     }
                 }
             }
@@ -78,40 +135,161 @@ impl ParsedSurfaceProgram {
     }
 }
 
+fn is_shared_bytes_type(ty: &PlainType) -> bool {
+    matches!(ty, PlainType::Shared(inner) if **inner == PlainType::Resource("Bytes".to_string()))
+}
+
 /// Elaborates `surface` into a [`ParsedSurfaceProgram`], using `explicit_root`
 /// (or the last `ReactorDecl` in source order when `None`) as the root reactor.
 pub fn elaborate_surface_program(
     surface: SurfaceProgram,
     explicit_root: Option<&str>,
 ) -> Result<ParsedSurfaceProgram, Vec<Diagnostic>> {
-    let mut all_externs = surface.externs.clone();
-    all_externs.extend(surface.synthesized_asserts.clone());
-    let mut all_procs = surface.procs.clone();
-    let mut proc_contracts = surface.proc_contracts.clone();
-    let mut state_init_by_reactor = BTreeMap::new();
-    let mut diags = Vec::new();
+    if !surface.imports.is_empty() {
+        return Err(crate::loader::reject_unloaded_imports(&surface.imports));
+    }
+
+    let entry_proc_map: BTreeMap<String, String> = surface
+        .procs
+        .iter()
+        .map(|p| (p.name.clone(), p.name.clone()))
+        .collect();
+    let entry_reactor_map: BTreeMap<String, String> = surface
+        .reactors
+        .iter()
+        .map(|r| (r.name.clone(), r.name.clone()))
+        .collect();
+    let v0_local_procs: Vec<String> = surface.procs.iter().map(|p| p.name.clone()).collect();
+    let inferred_entry_id = surface
+        .top_decls
+        .first()
+        .map(|d| d.decl_span.file.clone())
+        .unwrap_or_default();
 
     if surface.reactors.is_empty() {
         if let Some(req_root) = explicit_root {
             return Err(vec![Diagnostic::new(
                 "E-REACTOR-UNKNOWN-DEF",
                 Span::synthetic(req_root.to_string()),
-                format!("Requested root reactor `{req_root}`, but no `reactor` declarations exist in module."),
+                format!(
+                    "Requested root reactor `{req_root}`, but no `reactor` declarations exist in module."
+                ),
             )
-            .with_repair(format!("Declare `reactor {req_root} {{ ... }}` in the `.lam` file"))]);
+            .with_repair(format!(
+                "Declare `reactor {req_root} {{ ... }}` in the `.lam` file"
+            ))]);
         }
+        return elaborate_linked_surface(
+            surface,
+            None,
+            false,
+            &v0_local_procs,
+            inferred_entry_id,
+            entry_proc_map,
+            entry_reactor_map,
+        );
+    }
+
+    let root_name = explicit_root
+        .map(str::to_string)
+        .unwrap_or_else(|| surface.reactors.last().expect("non-empty").name.clone());
+
+    elaborate_linked_surface(
+        surface,
+        Some(root_name.as_str()),
+        false,
+        &v0_local_procs,
+        inferred_entry_id,
+        entry_proc_map,
+        entry_reactor_map,
+    )
+}
+
+pub(crate) fn elaborate_linked_surface(
+    surface: SurfaceProgram,
+    selected_root_reactor: Option<&str>,
+    is_multifile: bool,
+    v0_local_procs: &[String],
+    entry_module_id: String,
+    entry_proc_map: BTreeMap<String, String>,
+    entry_reactor_map: BTreeMap<String, String>,
+) -> Result<ParsedSurfaceProgram, Vec<Diagnostic>> {
+    let mut all_externs = surface.externs.clone();
+    all_externs.extend(surface.synthesized_asserts.clone());
+    let mut all_procs = surface.procs.clone();
+
+    // Materialize tail-position `Int` / `Bool` scalar literals via canonical
+    // `const_int` / `const_bool` goals so `Oct_≠` preserves exact constant
+    // postconditions (`ensures result == 1`, `ensures 0 <= result <= 255`)
+    // instead of losing constant bounds across `_id_Int(c ; out)` summaries.
+    let mut need_const_int: Option<Span> = None;
+    let mut need_const_bool: Option<Span> = None;
+    for p in &mut all_procs {
+        match &mut p.body {
+            FlowBody::Plain(expr) => {
+                materialize_tail_scalar_lits(expr, &mut need_const_int, &mut need_const_bool);
+            }
+            FlowBody::Lens(lens) => {
+                materialize_nested_branch_tails_in_lens(
+                    lens,
+                    &mut need_const_int,
+                    &mut need_const_bool,
+                );
+            }
+        }
+    }
+    if let Some(sp) = need_const_int {
+        if !all_externs.iter().any(|e| e.name == "const_int")
+            && !all_procs.iter().any(|p| p.name == "const_int")
+        {
+            all_externs.push(ExternProcDecl::plain(
+                "const_int",
+                vec![ProcParam::value("c", PlainType::int(), sp.clone())],
+                PlainType::int(),
+                sp,
+            ));
+        }
+    }
+    if let Some(sp) = need_const_bool {
+        if !all_externs.iter().any(|e| e.name == "const_bool")
+            && !all_procs.iter().any(|p| p.name == "const_bool")
+        {
+            all_externs.push(ExternProcDecl::plain(
+                "const_bool",
+                vec![ProcParam::value("b", PlainType::bool_ty(), sp.clone())],
+                PlainType::bool_ty(),
+                sp,
+            ));
+        }
+    }
+
+    let mut proc_contracts = surface.proc_contracts.clone();
+    let mut state_init_by_reactor = BTreeMap::new();
+    let mut diags = Vec::new();
+
+    if surface.reactors.is_empty() && selected_root_reactor.is_none() {
+        let public_roots = if is_multifile {
+            v0_local_procs.to_vec()
+        } else {
+            Vec::new()
+        };
         let unit = ProgramUnit {
             flow: FlowModule::new(all_externs, all_procs),
             proc_contracts,
             reactors: None,
-            public_roots: Vec::new(),
+            public_roots,
         };
         return Ok(ParsedSurfaceProgram {
             unit,
-            reactor_decl_count: 0,
             surface,
+            entry_module_id,
+            entry_proc_map,
+            entry_reactor_map,
+            is_multifile,
+            v0_local_procs: v0_local_procs.to_vec(),
             state_init_by_reactor,
             initiation_diagnostics: Vec::new(),
+            reactor_decl_count: 0,
         });
     }
 
@@ -122,6 +300,7 @@ pub fn elaborate_surface_program(
         .collect();
 
     let mut lowered_reactors = Vec::with_capacity(surface.reactors.len());
+    let mut rxn_helper_procs = Vec::new();
     let mut helper_counter = 0usize;
 
     for r_surf in &surface.reactors {
@@ -162,7 +341,7 @@ pub fn elaborate_surface_program(
             ) {
                 Ok((rxn_decl, mut extra_procs)) => {
                     reactions.push(rxn_decl);
-                    all_procs.append(&mut extra_procs);
+                    rxn_helper_procs.append(&mut extra_procs);
                 }
                 Err(mut rxn_diags) => {
                     diags.append(&mut rxn_diags);
@@ -187,14 +366,45 @@ pub fn elaborate_surface_program(
         return Err(diags);
     }
 
-    let root_name = explicit_root
-        .map(str::to_string)
-        .unwrap_or_else(|| surface.reactors.last().expect("non-empty").name.clone());
+    let Some(root_name) = selected_root_reactor else {
+        // Pure-Flow entry module `v_0` (`0` local reactors, no `--reactor`):
+        // per `specs/005` §4.4, `ProgramUnit.reactors = None` so unrequested
+        // `step_tag_*` procedures are not synthesized.
+        let public_roots = if is_multifile {
+            v0_local_procs.to_vec()
+        } else {
+            Vec::new()
+        };
+        let unit = ProgramUnit {
+            flow: FlowModule::new(all_externs, all_procs),
+            proc_contracts,
+            reactors: None,
+            public_roots,
+        };
+        return Ok(ParsedSurfaceProgram {
+            unit,
+            surface,
+            entry_module_id,
+            entry_proc_map,
+            entry_reactor_map,
+            is_multifile,
+            v0_local_procs: v0_local_procs.to_vec(),
+            state_init_by_reactor,
+            initiation_diagnostics: Vec::new(),
+            reactor_decl_count: 0,
+        });
+    };
+
+    all_procs.append(&mut rxn_helper_procs);
+    if surface_reactors_mention_shared_bytes(&surface.reactors) {
+        inject_contracted_bytes_id_helper(&mut all_externs, &mut all_procs, &mut proc_contracts);
+    }
     let reactor_decl_count = lowered_reactors.len();
-    let reactor_module = ReactorModule::new(lowered_reactors, root_name.clone());
+    let reactor_module = ReactorModule::new(lowered_reactors, root_name.to_string());
 
     // Elaborate any `invariant φ;` declarations reachable in `R*(root_name)`.
     let mut initiation_diagnostics = Vec::new();
+    let step_proc_name = format!("step_tag_{}", sanitize_ident(root_name));
     let has_any_invariants = surface.reactors.iter().any(|r| !r.invariants.is_empty());
     if has_any_invariants {
         if let Ok(hierarchy) = flatten_hierarchy(&reactor_module) {
@@ -205,11 +415,7 @@ pub fn elaborate_surface_program(
                 &mut initiation_diagnostics,
             ) {
                 Ok(Some(step_contracts)) => {
-                    let step_proc_name = format!(
-                        "step_tag_{}",
-                        sanitize_ident(&hierarchy.root_decl_name)
-                    );
-                    let entry = proc_contracts.entry(step_proc_name).or_default();
+                    let entry = proc_contracts.entry(step_proc_name.clone()).or_default();
                     entry.requires.extend(step_contracts.requires);
                     entry.ensures.extend(step_contracts.ensures);
                 }
@@ -219,16 +425,31 @@ pub fn elaborate_surface_program(
         }
     }
 
+    let public_roots = if is_multifile {
+        let mut roots = v0_local_procs.to_vec();
+        if !roots.contains(&step_proc_name) {
+            roots.push(step_proc_name);
+        }
+        roots
+    } else {
+        Vec::new()
+    };
+
     let unit = ProgramUnit {
         flow: FlowModule::new(all_externs, all_procs),
         proc_contracts,
         reactors: Some(reactor_module),
-        public_roots: Vec::new(),
+        public_roots,
     };
 
     Ok(ParsedSurfaceProgram {
         unit,
         surface,
+        entry_module_id,
+        entry_proc_map,
+        entry_reactor_map,
+        is_multifile,
+        v0_local_procs: v0_local_procs.to_vec(),
         state_init_by_reactor,
         initiation_diagnostics,
         reactor_decl_count,
@@ -243,6 +464,10 @@ fn eval_const_state_init(expr: &Expr, expected_ty: &PlainType) -> Result<RtVal, 
             Ok(RtVal::Int(v))
         }
         (ExprKind::Bool(b), PlainType::Scalar(ScalarType::Bool)) => Ok(RtVal::Bool(*b)),
+        (ExprKind::Bytes(bytes), ty) if is_shared_bytes_type(ty) => Ok(RtVal::shared_bytes(
+            bytes.iter().map(|&b| i64::from(b)).collect::<Vec<_>>(),
+        )),
+        (ExprKind::PromoteShared(inner), ty) if !ty.is_linear() => eval_const_state_init(inner, ty),
         _ => Err(Box::new(
             Diagnostic::new(
                 E_PARSE_UNEXPECTED_TOKEN,
@@ -252,7 +477,7 @@ fn eval_const_state_init(expr: &Expr, expected_ty: &PlainType) -> Result<RtVal, 
                 ),
             )
             .with_repairs([
-                format!("Provide a constant `{expected_ty}` literal initializer (e.g., `0` or `false`)"),
+                format!("Provide a constant `{expected_ty}` literal initializer (e.g., `0`, `false`, or `b\"...\"`)"),
                 format!("omit `= ...` and construct `{expected_ty}` inside a `triggers: (startup)` reaction with `1 / {expected_ty}`"),
             ]),
         )),
@@ -312,6 +537,7 @@ fn elaborate_reactor_invariants(
     }
     let mut state_bases: BTreeMap<InstanceId, String> = BTreeMap::new();
     let mut init_ints: BTreeMap<InstanceId, i64> = BTreeMap::new();
+    let mut init_lens: BTreeMap<InstanceId, i64> = BTreeMap::new();
     for inst in &hierarchy.instances {
         if let Some(st) = &inst.state {
             if !st.ty.is_unit_erased() {
@@ -327,8 +553,12 @@ fn elaborate_reactor_invariants(
                     )
                 };
                 state_bases.insert(inst.id, base);
-                if let Some(RtVal::Int(v)) = state_init_by_reactor.get(&inst.decl_name) {
-                    init_ints.insert(inst.id, *v);
+                if let Some(rt_val) = state_init_by_reactor.get(&inst.decl_name) {
+                    if let RtVal::Int(v) = rt_val {
+                        init_ints.insert(inst.id, *v);
+                    } else if let Some(slice) = rt_val.as_frozen_bytes() {
+                        init_lens.insert(inst.id, slice.len() as i64);
+                    }
                 } else if st.has_default_init && st.ty == PlainType::int() {
                     init_ints.insert(inst.id, 0);
                 }
@@ -351,6 +581,7 @@ fn elaborate_reactor_invariants(
                 inv,
                 &state_bases,
                 &init_ints,
+                &init_lens,
                 &mut requires,
                 &mut ensures,
                 initiation_diags,
@@ -380,6 +611,7 @@ fn resolve_single_invariant(
     inv: &SurfaceInvariant,
     state_bases: &BTreeMap<InstanceId, String>,
     init_ints: &BTreeMap<InstanceId, i64>,
+    init_lens: &BTreeMap<InstanceId, i64>,
     requires: &mut Vec<RelAtom>,
     ensures: &mut Vec<RelAtom>,
     initiation_diags: &mut Vec<Diagnostic>,
@@ -464,8 +696,10 @@ fn resolve_single_invariant(
             continue;
         };
 
-        // Check Initiation at `(0, 0)` whenever concrete `Int` initializers exist.
-        if let Some((holds, witness_desc)) = eval_atom_on_init(atom, init_ints, &resolve_qvar) {
+        // Check Initiation at `(0, 0)` whenever concrete `Int` / `!Bytes` initializers exist.
+        if let Some((holds, witness_desc)) =
+            eval_atom_on_init(atom, init_ints, init_lens, &resolve_qvar)
+        {
             if !holds {
                 initiation_diags.push(
                     Diagnostic::new(
@@ -566,6 +800,7 @@ where
 fn eval_atom_on_init<F>(
     atom: &RelAtom,
     init_ints: &BTreeMap<InstanceId, i64>,
+    init_lens: &BTreeMap<InstanceId, i64>,
     resolve_qvar: &F,
 ) -> Option<(bool, String)>
 where
@@ -586,6 +821,22 @@ where
                 let iid = resolve_qvar(reg, &mut dummy)?;
                 let val = *init_ints.get(&iid)?;
                 witnesses.push(format!("{reg} = {val}"));
+                Some(val.saturating_add(*offset))
+            }
+            LinTerm::Base(PosTerm::Measure { measure, reg }) if measure == "len" => {
+                let iid = resolve_qvar(reg, &mut dummy)?;
+                let val = *init_lens.get(&iid)?;
+                witnesses.push(format!("len({reg}) = {val}"));
+                Some(val)
+            }
+            LinTerm::MeasureOffset {
+                measure,
+                reg,
+                offset,
+            } if measure == "len" => {
+                let iid = resolve_qvar(reg, &mut dummy)?;
+                let val = *init_lens.get(&iid)?;
+                witnesses.push(format!("len({reg}) = {val}"));
                 Some(val.saturating_add(*offset))
             }
             LinTerm::Base(PosTerm::Measure { .. }) | LinTerm::MeasureOffset { .. } => None,
@@ -2127,4 +2378,347 @@ fn sanitize_ident(raw: &str) -> String {
             }
         })
         .collect()
+}
+
+fn ty_mentions_shared_bytes(ty: &PlainType) -> bool {
+    if is_shared_bytes_type(ty) {
+        return true;
+    }
+    match ty {
+        PlainType::Tensor(a, b) | PlainType::Sum(a, b) => {
+            ty_mentions_shared_bytes(a) || ty_mentions_shared_bytes(b)
+        }
+        PlainType::Shared(inner) => ty_mentions_shared_bytes(inner),
+        _ => false,
+    }
+}
+
+fn surface_reactors_mention_shared_bytes(reactors: &[SurfaceReactorDecl]) -> bool {
+    reactors.iter().any(|r| {
+        r.state
+            .as_ref()
+            .is_some_and(|s| ty_mentions_shared_bytes(&s.ty))
+            || r.inputs.iter().any(|p| ty_mentions_shared_bytes(&p.ty))
+            || r.outputs.iter().any(|p| ty_mentions_shared_bytes(&p.ty))
+            || r.actions
+                .iter()
+                .any(|a| ty_mentions_shared_bytes(&a.payload_ty))
+    })
+}
+
+/// Synthesizes a length-preserving `_id_Bytes(s: !Bytes) -> !Bytes` (`ensures len(result) == len(s)`)
+/// helper when reactors transport `!Bytes`, so `OutShare(!Bytes)` `1`-to-`N` port fanout
+/// preserves `len(pkt_i) == len(src)` across downstream reactions in `Oct_≠` (`specs/006` `POS-04`).
+fn inject_contracted_bytes_id_helper(
+    all_externs: &mut Vec<ExternProcDecl>,
+    all_procs: &mut Vec<FlowProcDecl>,
+    proc_contracts: &mut BTreeMap<String, ProcContracts>,
+) {
+    if all_procs.iter().any(|p| p.name == "_id_Bytes") {
+        return;
+    }
+    let sp = Span::synthetic("_id_Bytes");
+    let bytes_ty = PlainType::shared(PlainType::resource("Bytes"));
+    let buf_ty = PlainType::resource("Buf");
+
+    let has_zero_arg_alloc_buf = all_externs
+        .iter()
+        .any(|e| e.name == "alloc_buf" && e.params.is_empty());
+    let alloc_callee = if !all_externs.iter().any(|e| e.name == "alloc_buf")
+        && !all_procs.iter().any(|p| p.name == "alloc_buf")
+    {
+        all_externs.push(ExternProcDecl::plain(
+            "alloc_buf",
+            vec![],
+            buf_ty.clone(),
+            sp.clone(),
+        ));
+        Some("alloc_buf")
+    } else if has_zero_arg_alloc_buf {
+        Some("alloc_buf")
+    } else {
+        // User declared 1-arg `alloc_buf(seed: Int) -> Buf`; bail gracefully if incompatible.
+        None
+    };
+    let Some(alloc_fn) = alloc_callee else {
+        return;
+    };
+
+    if !all_externs.iter().any(|e| e.name == "append_bytes")
+        && !all_procs.iter().any(|p| p.name == "append_bytes")
+    {
+        all_externs.push(ExternProcDecl::plain(
+            "append_bytes",
+            vec![
+                ProcParam::borrow("b", buf_ty.clone(), sp.clone()),
+                ProcParam::value("s", bytes_ty.clone(), sp.clone()),
+            ],
+            PlainType::unit(),
+            sp.clone(),
+        ));
+    }
+    if !all_externs.iter().any(|e| e.name == "freeze_buf")
+        && !all_procs.iter().any(|p| p.name == "freeze_buf")
+    {
+        all_externs.push(ExternProcDecl::plain(
+            "freeze_buf",
+            vec![ProcParam::value("b", buf_ty, sp.clone())],
+            bytes_ty.clone(),
+            sp.clone(),
+        ));
+    }
+
+    let body = Expr::let_in(
+        "b",
+        Expr::call(alloc_fn, vec![], sp.clone()),
+        Expr::let_in(
+            "_",
+            Expr::call(
+                "append_bytes",
+                vec![
+                    CallArg::Lens(LensExpr::var("b", sp.clone())),
+                    CallArg::Val(Expr::var("s", sp.clone())),
+                ],
+                sp.clone(),
+            ),
+            Expr::call(
+                "freeze_buf",
+                vec![CallArg::Val(Expr::var("b", sp.clone()))],
+                sp.clone(),
+            ),
+            sp.clone(),
+        ),
+        sp.clone(),
+    );
+
+    all_procs.push(FlowProcDecl::plain(
+        "_id_Bytes",
+        vec![ProcParam::value("s", bytes_ty, sp.clone())],
+        PlainType::shared(PlainType::resource("Bytes")),
+        body,
+        sp,
+    ));
+    proc_contracts.insert(
+        "_id_Bytes".to_string(),
+        ProcContracts {
+            requires: vec![],
+            ensures: vec![RelAtom {
+                op: CmpOp::Eq,
+                lhs: LinTerm::Base(PosTerm::Measure {
+                    measure: "len".to_string(),
+                    reg: "result".to_string(),
+                }),
+                rhs: LinTerm::Base(PosTerm::Measure {
+                    measure: "len".to_string(),
+                    reg: "s".to_string(),
+                }),
+            }],
+            decreases: None,
+        },
+    );
+}
+
+fn materialize_tail_scalar_lits(
+    expr: &mut Expr,
+    need_const_int: &mut Option<Span>,
+    need_const_bool: &mut Option<Span>,
+) {
+    match &mut expr.kind {
+        ExprKind::Int(c) => {
+            let sp = expr.span.clone();
+            if need_const_int.is_none() {
+                *need_const_int = Some(sp.clone());
+            }
+            *expr = Expr::call(
+                "const_int",
+                vec![CallArg::Val(Expr::int(*c, sp.clone()))],
+                sp,
+            );
+        }
+        ExprKind::Bool(b) => {
+            let sp = expr.span.clone();
+            if need_const_bool.is_none() {
+                *need_const_bool = Some(sp.clone());
+            }
+            *expr = Expr::call(
+                "const_bool",
+                vec![CallArg::Val(Expr::bool_lit(*b, sp.clone()))],
+                sp,
+            );
+        }
+        ExprKind::Let { value, body, .. } | ExprKind::LetPair { value, body, .. } => {
+            materialize_nested_branch_tails(value, need_const_int, need_const_bool);
+            materialize_tail_scalar_lits(body, need_const_int, need_const_bool);
+        }
+        ExprKind::LetPairLens { scrutinee, body, .. } => {
+            materialize_nested_branch_tails_in_lens(scrutinee, need_const_int, need_const_bool);
+            materialize_tail_scalar_lits(body, need_const_int, need_const_bool);
+        }
+        ExprKind::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            materialize_nested_branch_tails(cond, need_const_int, need_const_bool);
+            materialize_tail_scalar_lits(then_br, need_const_int, need_const_bool);
+            materialize_tail_scalar_lits(else_br, need_const_int, need_const_bool);
+        }
+        ExprKind::CaseSum {
+            scrutinee,
+            left_br,
+            right_br,
+            ..
+        } => {
+            materialize_nested_branch_tails(scrutinee, need_const_int, need_const_bool);
+            materialize_tail_scalar_lits(left_br, need_const_int, need_const_bool);
+            materialize_tail_scalar_lits(right_br, need_const_int, need_const_bool);
+        }
+        ExprKind::CaseSumLens {
+            scrutinee,
+            left_br,
+            right_br,
+            ..
+        } => {
+            materialize_nested_branch_tails_in_lens(scrutinee, need_const_int, need_const_bool);
+            materialize_tail_scalar_lits(left_br, need_const_int, need_const_bool);
+            materialize_tail_scalar_lits(right_br, need_const_int, need_const_bool);
+        }
+        _ => {
+            materialize_nested_branch_tails(expr, need_const_int, need_const_bool);
+        }
+    }
+}
+
+fn materialize_nested_branch_tails(
+    expr: &mut Expr,
+    need_const_int: &mut Option<Span>,
+    need_const_bool: &mut Option<Span>,
+) {
+    match &mut expr.kind {
+        ExprKind::Unit
+        | ExprKind::Int(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Bytes(_)
+        | ExprKind::Var(_) => {}
+        ExprKind::BinOp { lhs, rhs, .. } | ExprKind::Pair(lhs, rhs) => {
+            materialize_nested_branch_tails(lhs, need_const_int, need_const_bool);
+            materialize_nested_branch_tails(rhs, need_const_int, need_const_bool);
+        }
+        ExprKind::Assign { target, value } => {
+            materialize_nested_branch_tails_in_lens(target, need_const_int, need_const_bool);
+            materialize_nested_branch_tails(value, need_const_int, need_const_bool);
+        }
+        ExprKind::Call { args, .. } => {
+            for a in args {
+                match a {
+                    CallArg::Val(e) => {
+                        materialize_nested_branch_tails(e, need_const_int, need_const_bool);
+                    }
+                    CallArg::Lens(u) => {
+                        materialize_nested_branch_tails_in_lens(u, need_const_int, need_const_bool);
+                    }
+                }
+            }
+        }
+        ExprKind::Let { value, body, .. } | ExprKind::LetPair { value, body, .. } => {
+            materialize_nested_branch_tails(value, need_const_int, need_const_bool);
+            materialize_nested_branch_tails(body, need_const_int, need_const_bool);
+        }
+        ExprKind::LetPairLens { scrutinee, body, .. } => {
+            materialize_nested_branch_tails_in_lens(scrutinee, need_const_int, need_const_bool);
+            materialize_nested_branch_tails(body, need_const_int, need_const_bool);
+        }
+        ExprKind::Inl { val, .. } | ExprKind::Inr { val, .. } | ExprKind::PromoteShared(val) => {
+            materialize_nested_branch_tails(val, need_const_int, need_const_bool);
+        }
+        ExprKind::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            materialize_nested_branch_tails(cond, need_const_int, need_const_bool);
+            materialize_tail_scalar_lits(then_br, need_const_int, need_const_bool);
+            materialize_tail_scalar_lits(else_br, need_const_int, need_const_bool);
+        }
+        ExprKind::CaseSum {
+            scrutinee,
+            left_br,
+            right_br,
+            ..
+        } => {
+            materialize_nested_branch_tails(scrutinee, need_const_int, need_const_bool);
+            materialize_tail_scalar_lits(left_br, need_const_int, need_const_bool);
+            materialize_tail_scalar_lits(right_br, need_const_int, need_const_bool);
+        }
+        ExprKind::CaseSumLens {
+            scrutinee,
+            left_br,
+            right_br,
+            ..
+        } => {
+            materialize_nested_branch_tails_in_lens(scrutinee, need_const_int, need_const_bool);
+            materialize_tail_scalar_lits(left_br, need_const_int, need_const_bool);
+            materialize_tail_scalar_lits(right_br, need_const_int, need_const_bool);
+        }
+        ExprKind::Closure { body, .. } => {
+            materialize_tail_scalar_lits(body, need_const_int, need_const_bool);
+        }
+        ExprKind::ApplyClosure { func, arg } => {
+            materialize_nested_branch_tails(func, need_const_int, need_const_bool);
+            match arg.as_mut() {
+                CallArg::Val(e) => {
+                    materialize_nested_branch_tails(e, need_const_int, need_const_bool);
+                }
+                CallArg::Lens(u) => {
+                    materialize_nested_branch_tails_in_lens(u, need_const_int, need_const_bool);
+                }
+            }
+        }
+    }
+}
+
+fn materialize_nested_branch_tails_in_lens(
+    lens: &mut LensExpr,
+    need_const_int: &mut Option<Span>,
+    need_const_bool: &mut Option<Span>,
+) {
+    match &mut lens.kind {
+        LensExprKind::Var(_) => {}
+        LensExprKind::Fst(inner) | LensExprKind::Snd(inner) => {
+            materialize_nested_branch_tails_in_lens(inner, need_const_int, need_const_bool);
+        }
+        LensExprKind::LensLit {
+            get_expr, put_body, ..
+        } => {
+            materialize_tail_scalar_lits(get_expr, need_const_int, need_const_bool);
+            materialize_tail_scalar_lits(put_body, need_const_int, need_const_bool);
+        }
+        LensExprKind::CallLens { args, .. } => {
+            for a in args {
+                match a {
+                    CallArg::Val(e) => {
+                        materialize_nested_branch_tails(e, need_const_int, need_const_bool);
+                    }
+                    CallArg::Lens(u) => {
+                        materialize_nested_branch_tails_in_lens(u, need_const_int, need_const_bool);
+                    }
+                }
+            }
+        }
+        LensExprKind::LetPairLens {
+            scrutinee, body, ..
+        } => {
+            materialize_nested_branch_tails_in_lens(scrutinee, need_const_int, need_const_bool);
+            materialize_nested_branch_tails_in_lens(body, need_const_int, need_const_bool);
+        }
+        LensExprKind::IfLens {
+            cond,
+            then_lens,
+            else_lens,
+        } => {
+            materialize_nested_branch_tails(cond, need_const_int, need_const_bool);
+            materialize_nested_branch_tails_in_lens(then_lens, need_const_int, need_const_bool);
+            materialize_nested_branch_tails_in_lens(else_lens, need_const_int, need_const_bool);
+        }
+    }
 }

@@ -34,7 +34,11 @@ use laminar_core::{
     ProcContracts, RelAtom, RetType, TypedReg, VarExpr,
 };
 use laminar_flow::{ExternProcDecl, FlowModule, FlowProcDecl};
-use laminar_lpvm::list_elem_type;
+use laminar_lpvm::{is_builtin_prim, list_elem_type, HostPurity};
+use laminar_reactor::{
+    actq_type, maybe_type, PortNodeId, PortRef, ReactionBlock, ReactionEnd, ReactionInstance,
+    ReactionNodeId, ReactionOp, TriggerRef, VerifiedReactorModule,
+};
 use laminar_verify::{compute_call_sccs, PrimEffectClass, PrimRegistry, PrimSpec};
 
 /// Maps an intrinsic Flow assertion procedure name to its [`CmpOp`].
@@ -1412,6 +1416,25 @@ fn emit_unpack_tuple(
     }
 }
 
+/// Canonical `LPVM_L` procedure name for a carrier-changing `startup` (`1 / S_r`)
+/// or `shutdown` (`S_r / 1`) lifecycle reaction omitted from `step_tag_<root>`.
+pub fn lifecycle_proc_name(is_startup: bool, rid: ReactionNodeId) -> String {
+    let kind = if is_startup { "startup" } else { "shutdown" };
+    format!("_lifecycle_{kind}_{}", rid.0)
+}
+
+/// Synthesizes first-order `LPVM_L` procedures for carrier-changing `startup`
+/// (`1 / S_r`) and `shutdown` (`S_r / 1`) lifecycle reactions before running
+/// [`canonicalize_reactor_lpvm`].
+pub fn canonicalize_verified_reactor_lpvm(
+    verified: &VerifiedReactorModule,
+    module: &mut LpvmModule,
+    preserved_names: &BTreeSet<String>,
+) {
+    synthesize_lifecycle_procs(verified, module);
+    canonicalize_reactor_lpvm(module, preserved_names);
+}
+
 /// Canonicalizes `Reactor` IR constructs (`move_val`, `or_int`, `ActQ<A>`,
 /// `schedule_<act>`) AND specializes `step_tag_<root>` across its acyclic
 /// `react_*` / `join_*` stages so cross-reactor relational `Oct_≠` proofs
@@ -1423,6 +1446,392 @@ pub fn canonicalize_reactor_lpvm(
     canonicalize_actq_and_or_int(module);
     specialize_reactor_step_tag(module, preserved_names);
     canonicalize_scalar_binops_and_moves(module);
+}
+
+fn synthesize_lifecycle_procs(verified: &VerifiedReactorModule, module: &mut LpvmModule) {
+    let hierarchy = &verified.hierarchy;
+    let ownership = &verified.ownership;
+
+    let mut canonical_port = Vec::with_capacity(hierarchy.ports.len());
+    for pid_idx in 0..hierarchy.ports.len() {
+        let mut cur = PortNodeId(pid_idx);
+        let mut hops = 0;
+        while let Some(&src) = ownership.wire_driver.get(&cur) {
+            cur = src;
+            hops += 1;
+            if hops > hierarchy.ports.len() {
+                break;
+            }
+        }
+        canonical_port.push(cur);
+    }
+
+    let mut fresh_counter = 0usize;
+    for &rid in &verified.schedule.topological_order {
+        let r = &hierarchy.reactions[rid.0];
+        let pure_startup =
+            r.decl.triggers.len() == 1 && r.decl.triggers[0].trigger == TriggerRef::Startup;
+        let pure_shutdown =
+            r.decl.triggers.len() == 1 && r.decl.triggers[0].trigger == TriggerRef::Shutdown;
+        let carrier_changing = r
+            .decl
+            .state_flow
+            .as_ref()
+            .is_some_and(|f| f.before != f.after);
+        if !((pure_startup || pure_shutdown) && carrier_changing) {
+            continue;
+        }
+        let proc_name = lifecycle_proc_name(pure_startup, rid);
+        if module.procs.iter().any(|p| p.name == proc_name) {
+            continue;
+        }
+        let proc_ir = lower_lifecycle_reaction_proc(
+            verified,
+            &canonical_port,
+            r,
+            proc_name,
+            &mut fresh_counter,
+        );
+        module.procs.push(proc_ir);
+    }
+}
+
+fn lower_lifecycle_reaction_proc(
+    verified: &VerifiedReactorModule,
+    canonical_port: &[PortNodeId],
+    r: &ReactionInstance,
+    proc_name: String,
+    fresh_counter: &mut usize,
+) -> LpvmProc {
+    let hierarchy = &verified.hierarchy;
+    let inst = &hierarchy.instances[r.owner.0];
+    let mut inputs = Vec::new();
+    let mut outputs = Vec::new();
+    let mut cur_state: Option<LpvmVal> = None;
+    let mut state_out_reg: Option<TypedReg> = None;
+
+    if let Some(flow) = &r.decl.state_flow {
+        let st_base = inst
+            .state
+            .as_ref()
+            .map(|st| sanitize_ident(&st.name))
+            .unwrap_or_else(|| "state".to_string());
+        if !flow.before.is_unit_erased() {
+            let s_in_name = r
+                .decl
+                .body
+                .state_in_reg
+                .clone()
+                .unwrap_or_else(|| format!("{st_base}_0"));
+            inputs.push(TypedReg::new(s_in_name.clone(), flow.before.clone()));
+            cur_state = Some(LpvmVal::Reg(s_in_name));
+        }
+        if !flow.after.is_unit_erased() {
+            let s_out = TypedReg::new(format!("{st_base}_out"), flow.after.clone());
+            outputs.push(s_out.clone());
+            state_out_reg = Some(s_out);
+        }
+    }
+
+    for sb in &r.decl.sources {
+        let pid = hierarchy
+            .resolve_port_ref(r.owner, &sb.port)
+            .expect("verified source");
+        let p_ty = &hierarchy.ports[pid.0].ty;
+        inputs.push(TypedReg::new(sb.param_reg.clone(), maybe_type(p_ty)));
+    }
+
+    let mut effect_in_regs: BTreeMap<PortRef, String> = BTreeMap::new();
+    let mut effect_out_regs: Vec<(PortRef, TypedReg)> = Vec::new();
+    for eb in &r.decl.effects {
+        let pid = hierarchy
+            .resolve_port_ref(r.owner, &eb.port)
+            .expect("verified effect");
+        let canon = canonical_port[pid.0];
+        let p = &hierarchy.ports[canon.0];
+        let m_ty = maybe_type(&p.ty);
+        let writers = verified
+            .ownership
+            .reaction_writers
+            .get(&canon)
+            .map_or(0, Vec::len);
+        if p.ty.is_unrestricted() && writers >= 2 {
+            let in_name = format!("{}_in", sanitize_ident(&eb.port.to_string()));
+            inputs.push(TypedReg::new(in_name.clone(), m_ty.clone()));
+            effect_in_regs.insert(eb.port.clone(), in_name);
+        }
+        let out_name = format!("{}_out", sanitize_ident(&eb.port.to_string()));
+        let out_reg = TypedReg::new(out_name, m_ty);
+        outputs.push(out_reg.clone());
+        effect_out_regs.push((eb.port.clone(), out_reg));
+    }
+
+    let mut cur_actqs: BTreeMap<String, String> = BTreeMap::new();
+    let mut actq_out_regs: Vec<(String, TypedReg)> = Vec::new();
+    for ab in &r.decl.actions {
+        let aid = inst.actions[&ab.action];
+        let q_ty = actq_type(&hierarchy.actions[aid.0].decl.payload_ty);
+        let in_name = format!("actq_{}_in", sanitize_ident(&ab.action));
+        let out_name = format!("actq_{}_out", sanitize_ident(&ab.action));
+        inputs.push(TypedReg::new(in_name.clone(), q_ty.clone()));
+        let out_reg = TypedReg::new(out_name, q_ty);
+        outputs.push(out_reg.clone());
+        cur_actqs.insert(ab.action.clone(), in_name);
+        actq_out_regs.push((ab.action.clone(), out_reg));
+    }
+
+    let body = lower_lifecycle_block(
+        verified,
+        r,
+        &r.decl.body.block,
+        cur_state,
+        effect_in_regs,
+        cur_actqs,
+        &state_out_reg,
+        &effect_out_regs,
+        &actq_out_regs,
+        fresh_counter,
+    );
+
+    LpvmProc::new(proc_name, inputs, outputs, body).with_span(r.decl.span.clone())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_lifecycle_block(
+    verified: &VerifiedReactorModule,
+    r: &ReactionInstance,
+    block: &ReactionBlock,
+    mut cur_state: Option<LpvmVal>,
+    mut cur_effects: BTreeMap<PortRef, String>,
+    mut cur_actqs: BTreeMap<String, String>,
+    state_out_reg: &Option<TypedReg>,
+    effect_out_regs: &[(PortRef, TypedReg)],
+    actq_out_regs: &[(String, TypedReg)],
+    fresh_counter: &mut usize,
+) -> LpvmBody {
+    let hierarchy = &verified.hierarchy;
+    let inst = &hierarchy.instances[r.owner.0];
+    let mut goals = Vec::new();
+
+    let mut fresh_reg = |prefix: &str| -> String {
+        let id = *fresh_counter;
+        *fresh_counter += 1;
+        format!("_lc_{prefix}_{id}")
+    };
+
+    for op in &block.ops {
+        match op {
+            ReactionOp::PrimOp {
+                op,
+                inputs,
+                outputs,
+                ..
+            } => {
+                goals.push(LpvmGoal::PrimOp {
+                    op: op.clone(),
+                    inputs: inputs.clone(),
+                    outputs: outputs.clone(),
+                });
+            }
+            ReactionOp::CallStepProc {
+                callee,
+                inputs,
+                outputs,
+                ..
+            } => {
+                goals.push(LpvmGoal::Call {
+                    callee: callee.clone(),
+                    inputs: inputs.clone(),
+                    outputs: outputs.clone(),
+                });
+            }
+            ReactionOp::InspectTag {
+                sum_in,
+                tag_out,
+                sum_out,
+                ..
+            } => {
+                goals.push(LpvmGoal::InspectTag {
+                    sum_in: sum_in.clone(),
+                    tag_out: tag_out.clone(),
+                    sum_out: sum_out.clone(),
+                });
+            }
+            ReactionOp::UnpackInl { sum_in, out, .. } => {
+                goals.push(LpvmGoal::UnpackInl {
+                    sum_in: sum_in.clone(),
+                    out: out.clone(),
+                });
+            }
+            ReactionOp::UnpackInr { sum_in, out, .. } => {
+                goals.push(LpvmGoal::UnpackInr {
+                    sum_in: sum_in.clone(),
+                    out: out.clone(),
+                });
+            }
+            ReactionOp::WriteState { val, .. } => {
+                cur_state = Some(val.clone());
+            }
+            ReactionOp::SendPort { port, val, .. }
+            | ReactionOp::SetSharedPort { port, val, .. } => {
+                let pid = hierarchy
+                    .resolve_port_ref(r.owner, port)
+                    .expect("verified effect port");
+                let p_ty = &hierarchy.ports[pid.0].ty;
+                let tmp_name = fresh_reg(&sanitize_ident(&port.to_string()));
+                let in_val = if p_ty.is_unit_erased() {
+                    None
+                } else {
+                    val.clone()
+                };
+                goals.push(LpvmGoal::PackInr {
+                    in_val,
+                    sum_out: TypedReg::new(tmp_name.clone(), maybe_type(p_ty)),
+                });
+                cur_effects.insert(port.clone(), tmp_name);
+            }
+            ReactionOp::OmitPort { port, .. } => {
+                let pid = hierarchy
+                    .resolve_port_ref(r.owner, port)
+                    .expect("verified effect port");
+                let p_ty = &hierarchy.ports[pid.0].ty;
+                let tmp_name = fresh_reg(&sanitize_ident(&port.to_string()));
+                goals.push(LpvmGoal::PackInl {
+                    in_val: None,
+                    sum_out: TypedReg::new(tmp_name.clone(), maybe_type(p_ty)),
+                });
+                cur_effects.insert(port.clone(), tmp_name);
+            }
+            ReactionOp::ScheduleAction {
+                action,
+                delay,
+                payload,
+                ..
+            } => {
+                let aid = inst.actions[action];
+                let act_decl = &hierarchy.actions[aid.0].decl;
+                let prev_q = cur_actqs[action].clone();
+                let next_q = fresh_reg(&format!("actq_{}", sanitize_ident(action)));
+                let mut op_ins = vec![LpvmVal::Reg(prev_q), delay.clone()];
+                if !act_decl.payload_ty.is_unit_erased() {
+                    if let Some(v) = payload {
+                        op_ins.push(v.clone());
+                    }
+                }
+                goals.push(LpvmGoal::PrimOp {
+                    op: format!("schedule_{}", sanitize_ident(action)),
+                    inputs: op_ins,
+                    outputs: vec![TypedReg::new(
+                        next_q.clone(),
+                        actq_type(&act_decl.payload_ty),
+                    )],
+                });
+                cur_actqs.insert(action.clone(), next_q);
+            }
+            ReactionOp::AccessSymbol { .. } | ReactionOp::CaptureInClosure { .. } => {}
+        }
+    }
+
+    match &block.end {
+        ReactionEnd::Done => {
+            if let Some(st_out) = state_out_reg {
+                match &cur_state {
+                    Some(LpvmVal::Reg(cur_name)) => {
+                        if cur_name != &st_out.name {
+                            goals.push(make_move_or_copy_goal(
+                                LpvmVal::Reg(cur_name.clone()),
+                                st_out.clone(),
+                            ));
+                        }
+                    }
+                    Some(LpvmVal::IntLit(n)) => {
+                        goals.push(LpvmGoal::PrimOp {
+                            op: "const_int".to_string(),
+                            inputs: vec![LpvmVal::IntLit(*n)],
+                            outputs: vec![st_out.clone()],
+                        });
+                    }
+                    Some(LpvmVal::BoolLit(b)) => {
+                        goals.push(LpvmGoal::PrimOp {
+                            op: "const_bool".to_string(),
+                            inputs: vec![LpvmVal::BoolLit(*b)],
+                            outputs: vec![st_out.clone()],
+                        });
+                    }
+                    Some(LpvmVal::Bytes(bs)) => {
+                        goals.push(LpvmGoal::PrimOp {
+                            op: "const_bytes".to_string(),
+                            inputs: vec![LpvmVal::Bytes(bs.clone())],
+                            outputs: vec![st_out.clone()],
+                        });
+                    }
+                    None => {}
+                }
+            }
+
+            for (port, eff_out) in effect_out_regs {
+                if let Some(cur_name) = cur_effects.get(port) {
+                    if cur_name != &eff_out.name {
+                        goals.push(make_move_or_copy_goal(
+                            LpvmVal::Reg(cur_name.clone()),
+                            eff_out.clone(),
+                        ));
+                    }
+                } else {
+                    goals.push(LpvmGoal::PackInl {
+                        in_val: None,
+                        sum_out: eff_out.clone(),
+                    });
+                }
+            }
+
+            for (act, q_out) in actq_out_regs {
+                let cur_name = &cur_actqs[act];
+                if cur_name != &q_out.name {
+                    goals.push(make_move_or_copy_goal(
+                        LpvmVal::Reg(cur_name.clone()),
+                        q_out.clone(),
+                    ));
+                }
+            }
+
+            LpvmBody::done(goals)
+        }
+        ReactionEnd::SwitchCmp {
+            op,
+            lhs,
+            rhs,
+            on_true,
+            on_false,
+            ..
+        } => {
+            let true_body = lower_lifecycle_block(
+                verified,
+                r,
+                on_true,
+                cur_state.clone(),
+                cur_effects.clone(),
+                cur_actqs.clone(),
+                state_out_reg,
+                effect_out_regs,
+                actq_out_regs,
+                fresh_counter,
+            );
+            let false_body = lower_lifecycle_block(
+                verified,
+                r,
+                on_false,
+                cur_state,
+                cur_effects,
+                cur_actqs,
+                state_out_reg,
+                effect_out_regs,
+                actq_out_regs,
+                fresh_counter,
+            );
+            LpvmBody::switch_cmp(goals, *op, lhs.clone(), rhs.clone(), true_body, false_body)
+        }
+    }
 }
 
 fn canonicalize_actq_and_or_int(module: &mut LpvmModule) {
@@ -2492,11 +2901,28 @@ fn synthesize_scalar_bool_op(
 /// Builds the extended [`PrimRegistry`] used by `laminar-verify` (`Oct_≠` + DCE),
 /// augmenting `PrimRegistry::with_builtins()` with zipper destructors, linear
 /// buffer finalizers (`freeze_buf`, `checksum_and_free`), list constructors,
-/// and user-declared external procedures (including optional `extern proc` contracts).
+/// and user-declared external procedures (`specs/007-host-ffi.md` §1.2
+/// `Extern-Effect-Default`: non-builtin externs default to `EffectRoot`).
 pub fn build_pipeline_prim_registry(
     externs: &[(String, Vec<PlainType>, Vec<PlainType>)],
     extern_decls: &[ExternProcDecl],
     contracts_map: &BTreeMap<String, ProcContracts>,
+) -> PrimRegistry {
+    build_pipeline_prim_registry_with_purities(
+        externs,
+        extern_decls,
+        contracts_map,
+        &BTreeMap::new(),
+    )
+}
+
+/// Builds the extended [`PrimRegistry`] with explicit opt-in [`HostPurity`]
+/// overrides for non-builtin `extern proc` declarations (`specs/007-host-ffi.md` §1.2).
+pub fn build_pipeline_prim_registry_with_purities(
+    externs: &[(String, Vec<PlainType>, Vec<PlainType>)],
+    extern_decls: &[ExternProcDecl],
+    contracts_map: &BTreeMap<String, ProcContracts>,
+    host_purities: &BTreeMap<String, HostPurity>,
 ) -> PrimRegistry {
     let mut reg = PrimRegistry::with_builtins();
 
@@ -2600,16 +3026,35 @@ pub fn build_pipeline_prim_registry(
         .map(|e| (e.name.as_str(), e))
         .collect();
 
-    // Register user-declared externs without overwriting rich built-in specs.
+    // Register user-declared externs without overwriting built-in specs (`Extern-Effect-Default`, `BUG-005`).
     for (name, ins, outs) in externs {
-        if reg.get(name).is_some() || name == "alloc_buf" {
+        if is_builtin_prim(name) || reg.get(name).is_some() {
             continue;
         }
-        let consumes_linear = ins.iter().any(PlainType::is_linear);
-        let effect_class = if outs.is_empty() || consumes_linear {
-            PrimEffectClass::EffectRoot
-        } else {
-            PrimEffectClass::Pure
+        let effect_class = match host_purities.get(name.as_str()).copied().unwrap_or_default() {
+            HostPurity::EffectRoot => PrimEffectClass::EffectRoot,
+            HostPurity::Pure => PrimEffectClass::Pure,
+            HostPurity::PureObserver {
+                carrier_in,
+                carrier_out,
+            } => {
+                let valid_carrier = ins
+                    .get(carrier_in)
+                    .zip(outs.get(carrier_out))
+                    .is_some_and(|(in_ty, out_ty)| in_ty == out_ty && in_ty.is_linear());
+                let non_carrier_unrestricted = outs
+                    .iter()
+                    .enumerate()
+                    .all(|(idx, ty)| idx == carrier_out || !ty.is_linear());
+                if valid_carrier && non_carrier_unrestricted {
+                    PrimEffectClass::PureObserver {
+                        carrier_in,
+                        carrier_out,
+                    }
+                } else {
+                    PrimEffectClass::EffectRoot
+                }
+            }
         };
         let in_names: Vec<String> = (0..ins.len()).map(|i| format!("in_{i}")).collect();
         let out_names: Vec<String> = (0..outs.len()).map(|j| format!("out_{j}")).collect();

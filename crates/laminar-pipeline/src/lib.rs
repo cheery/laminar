@@ -24,12 +24,14 @@ pub mod pipeline;
 pub mod runtime;
 
 pub use pipeline::{
-    compile_and_verify, render_diagnostics, CompileOptions, CompiledArtifact, DiagnosticFormat,
-    ProgramUnit, E_PIPELINE_LENS_EXTERN_UNSUPPORTED, E_PIPELINE_UNKNOWN_CONTRACT_TARGET,
+    compile_and_verify, render_diagnostics, validate_host_bindings, CompileOptions,
+    CompiledArtifact, DiagnosticFormat, ProgramUnit, E_PIPELINE_LENS_EXTERN_UNSUPPORTED,
+    E_PIPELINE_UNKNOWN_CONTRACT_TARGET,
 };
 pub use runtime::{
-    port_absent, port_present, port_present_unit, run_proc, ReactorSim, ReactorSimError,
-    ReactorSimTrace, TagStepRecord, DEFAULT_MAX_TAG_STEPS, DEFAULT_STEP_BUDGET,
+    port_absent, port_present, port_present_unit, run_proc, run_proc_with_host, IngressError,
+    IngressErrorKind, PendingQueueEntry, PushOutcome, ReactorSim, ReactorSimError, ReactorSimTrace,
+    ShutdownMode, ShutdownReport, TagStepRecord, DEFAULT_MAX_TAG_STEPS, DEFAULT_STEP_BUDGET,
 };
 
 #[cfg(test)]
@@ -1816,5 +1818,1058 @@ mod tests {
         )
         .expect("run_clos false");
         assert_eq!(out_f, vec![RtVal::Int(12)]);
+    }
+
+    // =========================================================================
+    // BUG-005 Regression — Scalar-Returning Custom `extern proc` Retained as
+    // `EffectRoot` Across Stage-4/5 Neededness DCE (`Extern-Effect-Default`)
+    // =========================================================================
+
+    #[test]
+    fn bug_005_scalar_returning_custom_extern_retained_as_effect_root() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use laminar_lpvm::{ExternSig, HostPurity, HostRegistry};
+
+        use crate::{run_proc_with_host, validate_host_bindings};
+
+        let f = "bug_005.lam";
+        let externs = vec![
+            ExternProcDecl::plain(
+                "record_audit_seq",
+                vec![ProcParam::value("seq", PlainType::int(), pt(f, 1, 30))],
+                PlainType::int(),
+                pt(f, 1, 1),
+            ),
+            ExternProcDecl::plain(
+                "pure_hash",
+                vec![ProcParam::value("seq", PlainType::int(), pt(f, 2, 23))],
+                PlainType::int(),
+                pt(f, 2, 1),
+            ),
+        ];
+
+        // `audit_and_inc(seq: Int) -> Int`:
+        //   let _ = record_audit_seq(seq);
+        //   let _ = pure_hash(seq);
+        //   seq + 1
+        let audit_and_inc = FlowProcDecl::plain(
+            "audit_and_inc",
+            vec![ProcParam::value("seq", PlainType::int(), pt(f, 4, 20))],
+            PlainType::int(),
+            Expr::let_in(
+                "_",
+                Expr::call(
+                    "record_audit_seq",
+                    vec![CallArg::Val(Expr::var("seq", pt(f, 5, 28)))],
+                    pt(f, 5, 11),
+                ),
+                Expr::let_in(
+                    "_",
+                    Expr::call(
+                        "pure_hash",
+                        vec![CallArg::Val(Expr::var("seq", pt(f, 6, 21)))],
+                        pt(f, 6, 11),
+                    ),
+                    Expr::bin_op(
+                        BinOp::Add,
+                        Expr::var("seq", pt(f, 7, 3)),
+                        Expr::int(1, pt(f, 7, 9)),
+                        pt(f, 7, 3),
+                    ),
+                    pt(f, 6, 3),
+                ),
+                pt(f, 5, 3),
+            ),
+            pt(f, 4, 1),
+        );
+
+        let unit = ProgramUnit::from_flow(FlowModule::new(externs, vec![audit_and_inc]));
+
+        // 1. Under default `CompileOptions::new()`, BOTH custom externs default to `EffectRoot`
+        //    even though their `Int` outputs are discarded via `let _ = ...` (`BUG-005` fix).
+        let default_art = compile_and_verify(&unit, &CompileOptions::new())
+            .expect("custom scalar externs must compile and verify");
+        let default_proc = default_art
+            .lpvm
+            .procs
+            .iter()
+            .find(|p| p.name == "audit_and_inc")
+            .expect("audit_and_inc");
+        assert!(
+            body_contains_op(&default_proc.body, "record_audit_seq"),
+            "Stage-5 DCE must retain ignored scalar-returning custom extern `record_audit_seq` by default"
+        );
+        assert!(
+            body_contains_op(&default_proc.body, "pure_hash"),
+            "Stage-5 DCE must retain `pure_hash` unless explicitly opted into `HostPurity::Pure`"
+        );
+
+        // 2. With opt-in `CompileOptions::new().with_host_purity("pure_hash", HostPurity::Pure)`,
+        //    `pure_hash` is erased while `record_audit_seq` remains intact and executes!
+        let opt_in_art = compile_and_verify(
+            &unit,
+            &CompileOptions::new().with_host_purity("pure_hash", HostPurity::Pure),
+        )
+        .expect("opt-in HostPurity::Pure must compile and validate");
+        let opt_proc = opt_in_art
+            .lpvm
+            .procs
+            .iter()
+            .find(|p| p.name == "audit_and_inc")
+            .expect("audit_and_inc");
+        assert!(body_contains_op(&opt_proc.body, "record_audit_seq"));
+        assert!(
+            !body_contains_op(&opt_proc.body, "pure_hash"),
+            "opt-in `HostPurity::Pure` must permit Stage-5 DCE erasure of dead `pure_hash`"
+        );
+
+        let audit_log = Rc::new(RefCell::new(Vec::new()));
+        let log_clone = Rc::clone(&audit_log);
+        let mut host = HostRegistry::new();
+        host.register_int_to_int("record_audit_seq", move |_ctx, seq| {
+            let mut log = log_clone.borrow_mut();
+            log.push(seq);
+            Ok(log.len() as i64)
+        })
+        .expect("register record_audit_seq");
+        host.register_raw(
+            ExternSig::new("pure_hash", vec![PlainType::int()], vec![PlainType::int()]),
+            HostPurity::Pure,
+            |_ctx, args| Ok(args),
+        )
+        .expect("register pure_hash");
+
+        validate_host_bindings(&opt_in_art, &host).expect("host bindings must validate");
+        let (outs, _) = run_proc_with_host(
+            &opt_in_art,
+            "audit_and_inc",
+            vec![RtVal::Int(41)],
+            DEFAULT_STEP_BUDGET,
+            &mut host,
+        )
+        .expect("run_proc_with_host");
+        assert_eq!(outs, vec![RtVal::Int(42)]);
+        assert_eq!(*audit_log.borrow(), vec![41]);
+    }
+
+    // =========================================================================
+    // Spec 007 POS-01 — Safe-Rust `extern proc` (`Buf / Buf` Lens + `EffectRoot`
+    // Telemetry) Retained Across Stage-4 DCE & Executed (`telemetry_host.lam`)
+    // =========================================================================
+
+    #[test]
+    fn spec_007_pos_01_seal_and_transmit_host_lens_and_telemetry() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use laminar_lpvm::{frozen_bytes_type, HostBuf, HostRegistry, SharedBytes};
+
+        use crate::{run_proc_with_host, validate_host_bindings};
+
+        let f = "telemetry_host.lam";
+        let buf = PlainType::resource("Buf");
+        let shared_bytes = frozen_bytes_type();
+
+        let externs = vec![
+            ExternProcDecl::plain(
+                "crc32_buf",
+                vec![ProcParam::borrow("b", buf.clone(), pt(f, 1, 23))],
+                PlainType::int(),
+                pt(f, 1, 1),
+            ),
+            ExternProcDecl::plain(
+                "append_int",
+                vec![
+                    ProcParam::borrow("b", buf.clone(), pt(f, 2, 24)),
+                    ProcParam::value("x", PlainType::int(), pt(f, 2, 36)),
+                ],
+                PlainType::unit(),
+                pt(f, 2, 1),
+            ),
+            ExternProcDecl::plain(
+                "freeze_buf",
+                vec![ProcParam::value("b", buf.clone(), pt(f, 3, 24))],
+                shared_bytes.clone(),
+                pt(f, 3, 1),
+            ),
+            ExternProcDecl::plain(
+                "emit_frame",
+                vec![ProcParam::value("pkt", shared_bytes, pt(f, 4, 24))],
+                PlainType::unit(),
+                pt(f, 4, 1),
+            ),
+            ExternProcDecl::plain(
+                "record_audit_seq",
+                vec![ProcParam::value("seq", PlainType::int(), pt(f, 5, 30))],
+                PlainType::int(),
+                pt(f, 5, 1),
+            ),
+        ];
+
+        let seal_and_transmit = FlowProcDecl::plain(
+            "seal_and_transmit",
+            vec![
+                ProcParam::value("b", buf, pt(f, 7, 24)),
+                ProcParam::value("seq", PlainType::int(), pt(f, 7, 32)),
+            ],
+            PlainType::int(),
+            Expr::let_in(
+                "crc",
+                Expr::call(
+                    "crc32_buf",
+                    vec![CallArg::Lens(LensExpr::var("b", pt(f, 8, 23)))],
+                    pt(f, 8, 13),
+                ),
+                Expr::let_in(
+                    "_",
+                    Expr::call(
+                        "append_int",
+                        vec![
+                            CallArg::Lens(LensExpr::var("b", pt(f, 9, 14))),
+                            CallArg::Val(Expr::var("seq", pt(f, 9, 18))),
+                        ],
+                        pt(f, 9, 3),
+                    ),
+                    Expr::let_in(
+                        "_",
+                        Expr::call(
+                            "append_int",
+                            vec![
+                                CallArg::Lens(LensExpr::var("b", pt(f, 10, 14))),
+                                CallArg::Val(Expr::var("crc", pt(f, 10, 18))),
+                            ],
+                            pt(f, 10, 3),
+                        ),
+                        Expr::let_in(
+                            "pkt",
+                            Expr::call(
+                                "freeze_buf",
+                                vec![CallArg::Val(Expr::var("b", pt(f, 11, 24)))],
+                                pt(f, 11, 13),
+                            ),
+                            Expr::let_in(
+                                "_",
+                                Expr::call(
+                                    "emit_frame",
+                                    vec![CallArg::Val(Expr::var("pkt", pt(f, 12, 14)))],
+                                    pt(f, 12, 3),
+                                ),
+                                Expr::let_in(
+                                    "_",
+                                    Expr::call(
+                                        "record_audit_seq",
+                                        vec![CallArg::Val(Expr::var("seq", pt(f, 13, 28)))],
+                                        pt(f, 13, 11),
+                                    ),
+                                    Expr::var("crc", pt(f, 14, 3)),
+                                    pt(f, 13, 3),
+                                ),
+                                pt(f, 12, 3),
+                            ),
+                            pt(f, 11, 3),
+                        ),
+                        pt(f, 10, 3),
+                    ),
+                    pt(f, 9, 3),
+                ),
+                pt(f, 8, 3),
+            ),
+            pt(f, 7, 1),
+        );
+
+        let unit = ProgramUnit::from_flow(FlowModule::new(externs, vec![seal_and_transmit]));
+        let artifact = compile_and_verify(&unit, &CompileOptions::new())
+            .expect("POS-01 seal_and_transmit must compile, verify, and translation-validate");
+
+        let proc_ir = artifact
+            .lpvm
+            .procs
+            .iter()
+            .find(|p| p.name == "seal_and_transmit")
+            .expect("seal_and_transmit");
+        assert!(body_contains_op(&proc_ir.body, "crc32_buf"));
+        assert!(body_contains_op(&proc_ir.body, "emit_frame"));
+        assert!(body_contains_op(&proc_ir.body, "record_audit_seq"));
+
+        let wire_tx: Rc<RefCell<Vec<Vec<i64>>>> = Rc::new(RefCell::new(Vec::new()));
+        let audit_log: Rc<RefCell<Vec<i64>>> = Rc::new(RefCell::new(Vec::new()));
+        let mut host = HostRegistry::new();
+
+        host.register_buf_lens_to_int("crc32_buf", |_ctx, buf: &mut HostBuf<'_>| {
+            let crc = buf
+                .as_slice()
+                .iter()
+                .fold(0i64, |acc, &w| acc.wrapping_mul(31).wrapping_add(w));
+            Ok(crc)
+        })
+        .expect("register crc32_buf");
+
+        let wire_clone = Rc::clone(&wire_tx);
+        host.register_shared_bytes_to_unit("emit_frame", move |_ctx, pkt: SharedBytes| {
+            wire_clone.borrow_mut().push(pkt.0);
+            Ok(())
+        })
+        .expect("register emit_frame");
+
+        let audit_clone = Rc::clone(&audit_log);
+        host.register_int_to_int("record_audit_seq", move |_ctx, seq: i64| {
+            let mut log = audit_clone.borrow_mut();
+            log.push(seq);
+            Ok(log.len() as i64)
+        })
+        .expect("register record_audit_seq");
+
+        validate_host_bindings(&artifact, &host)
+            .expect("POS-01 validate_host_bindings must accept matching signatures");
+
+        let (outs, trace) = run_proc_with_host(
+            &artifact,
+            "seal_and_transmit",
+            vec![RtVal::buf(1, vec![10, 20]), RtVal::Int(7)],
+            DEFAULT_STEP_BUDGET,
+            &mut host,
+        )
+        .expect("POS-01 seal_and_transmit execution");
+
+        assert_eq!(outs, vec![RtVal::Int(330)]);
+        assert_eq!(*wire_tx.borrow(), vec![vec![10, 20, 7, 330]]);
+        assert_eq!(*audit_log.borrow(), vec![7]);
+        assert_eq!(trace.frozen_bufs, vec![1]);
+        assert!(trace.live_bufs.is_empty());
+    }
+
+    // =========================================================================
+    // Spec 007 POS-02 — Bounded `physical action` NIC Ingress (`capacity: 2`,
+    // Lossless `PushOutcome::Full`, and Skewed-Clock Clamping)
+    // =========================================================================
+
+    #[test]
+    fn spec_007_pos_02_nic_ingress_bounded_backpressure_and_clock_skew_clamping() {
+        use laminar_lpvm::HostRegistry;
+
+        use crate::PushOutcome;
+
+        let f = "nic_driver.lam";
+        let buf = PlainType::resource("Buf");
+
+        let externs = vec![
+            ExternProcDecl::plain(
+                "len_buf",
+                vec![ProcParam::borrow("b", buf.clone(), pt(f, 1, 21))],
+                PlainType::int(),
+                pt(f, 1, 1),
+            ),
+            ExternProcDecl::plain(
+                "checksum_and_free",
+                vec![ProcParam::value("b", buf.clone(), pt(f, 2, 31))],
+                PlainType::int(),
+                pt(f, 2, 1),
+            ),
+        ];
+
+        let mut nic = ReactorDecl::new("NicIngress", pt(f, 4, 1));
+        nic.state = Some(StateDecl::with_init("total_sum", PlainType::int(), pt(f, 5, 3)));
+        nic.outputs
+            .push(PortDecl::new("last_mtu_ok", PlainType::bool_ty(), pt(f, 6, 3)));
+        nic.actions.push(
+            ActionDecl::physical("rx_pkt", buf.clone(), pt(f, 7, 3))
+                .with_min_delay(1)
+                .with_min_spacing(5)
+                .with_policy(SpacingPolicy::Defer)
+                .with_capacity(2),
+        );
+        nic.reactions.push(ReactionDecl {
+            name: "on_packet".into(),
+            priority: Priority::Ordered(1),
+            state_flow: Some(FlowType::invariant(PlainType::int())),
+            triggers: vec![TriggerBinding::action("pkt", "rx_pkt", pt(f, 11, 17))],
+            sources: vec![],
+            effects: vec![EffectBinding::new(
+                PortRef::local("last_mtu_ok"),
+                pt(f, 12, 17),
+            )],
+            actions: vec![],
+            body: ReactionBody::with_state_in(
+                "tot_0",
+                ReactionBlock::done(vec![
+                    ReactionOp::PrimOp {
+                        op: "len_buf".into(),
+                        inputs: vec![LpvmVal::reg("pkt")],
+                        outputs: vec![
+                            TypedReg::new("n_0", PlainType::int()),
+                            TypedReg::new("pkt_1", buf),
+                        ],
+                        span: pt(f, 15, 5),
+                    },
+                    ReactionOp::PrimOp {
+                        op: "checksum_and_free".into(),
+                        inputs: vec![LpvmVal::reg("pkt_1")],
+                        outputs: vec![TypedReg::new("c_0", PlainType::int())],
+                        span: pt(f, 16, 5),
+                    },
+                    ReactionOp::PrimOp {
+                        op: "add_int".into(),
+                        inputs: vec![LpvmVal::reg("tot_0"), LpvmVal::reg("c_0")],
+                        outputs: vec![TypedReg::new("tot_1", PlainType::int())],
+                        span: pt(f, 17, 5),
+                    },
+                    ReactionOp::WriteState {
+                        val: LpvmVal::reg("tot_1"),
+                        span: pt(f, 17, 5),
+                    },
+                    ReactionOp::PrimOp {
+                        op: "le_int".into(),
+                        inputs: vec![LpvmVal::reg("n_0"), LpvmVal::IntLit(1500)],
+                        outputs: vec![TypedReg::new("mtu_ok_0", PlainType::bool_ty())],
+                        span: pt(f, 18, 5),
+                    },
+                    ReactionOp::SetSharedPort {
+                        port: PortRef::local("last_mtu_ok"),
+                        val: Some(LpvmVal::reg("mtu_ok_0")),
+                        span: pt(f, 18, 5),
+                    },
+                ]),
+            ),
+            span: pt(f, 9, 3),
+        });
+
+        let unit = ProgramUnit::from_flow(FlowModule::new(externs, vec![]))
+            .with_reactors(ReactorModule::new(vec![nic], "NicIngress"));
+        let artifact = compile_and_verify(&unit, &CompileOptions::new())
+            .expect("POS-02 NicIngress must compile and validate");
+
+        let mut host = HostRegistry::empty();
+        let mut sim = ReactorSim::with_default_states(&artifact, DEFAULT_STEP_BUDGET)
+            .expect("default total_sum = 0");
+        sim.validate_host(&host).expect("only built-in externs");
+
+        // 1. Push 1 (`t_phys = 10`, `Buf#1([100, 20])`) -> `(11, 0)` (`pending = 1/2`).
+        let b1 = sim.alloc_host_buf(vec![100, 20]);
+        assert_eq!(
+            sim.try_push_physical("rx_pkt", 10, b1).unwrap(),
+            PushOutcome::Scheduled(Tag::new(11, 0))
+        );
+
+        // 2. Push 2 (`t_phys = 12`, `Buf#2([300])`) -> `min_spacing: 5` defers to `(16, 0)` (`pending = 2/2`).
+        let b2 = sim.alloc_host_buf(vec![300]);
+        assert_eq!(
+            sim.try_push_physical("rx_pkt", 12, b2).unwrap(),
+            PushOutcome::Scheduled(Tag::new(16, 0))
+        );
+
+        // 3. Push 3 Load Spike (`t_phys = 13`, `Buf#3([400])`) -> `Full { capacity: 2, returned: b3 }`!
+        let b3 = sim.alloc_host_buf(vec![400]);
+        let b3_expected = b3.clone();
+        let full_outcome = sim.try_push_physical("rx_pkt", 13, b3).unwrap();
+        let PushOutcome::Full {
+            capacity,
+            returned: b3_ret,
+        } = full_outcome
+        else {
+            panic!("expected PushOutcome::Full at capacity 2, got {full_outcome:?}");
+        };
+        assert_eq!(capacity, 2);
+        assert_eq!(b3_ret, b3_expected);
+
+        // 4. Step 1 (`sim.step_next(&mut host)`) pops `(11, 0)`: `total_sum = 120`, `pending = 1/2`.
+        let step1 = sim
+            .step_next(&mut host)
+            .expect("step_next ok")
+            .expect("has tag (11, 0)");
+        assert_eq!(step1.tag, Tag::new(11, 0));
+        assert_eq!(step1.state_after, vec![RtVal::Int(120)]);
+        assert_eq!(step1.root_outputs, vec![port_present(RtVal::Bool(true))]);
+        assert_eq!(sim.last_tag(), Some(Tag::new(11, 0)));
+
+        // 5. Retry Push 3 with skewed clock (`t_phys = 9 <= 11`):
+        //    `g_floor = (11, 1)`, `g_base = (12, 0)`, `min_spacing: 5` past `(16, 0)` -> `(21, 0)`!
+        assert_eq!(
+            sim.try_push_physical("rx_pkt", 9, b3_ret).unwrap(),
+            PushOutcome::Scheduled(Tag::new(21, 0))
+        );
+
+        // 6. Drain remaining tags `(16, 0)` and `(21, 0)` via `run_until_quiescent`.
+        let rest = sim
+            .run_until_quiescent(&mut host)
+            .expect("run_until_quiescent");
+        assert_eq!(rest.steps.len(), 2);
+        assert_eq!(rest.steps[0].tag, Tag::new(16, 0));
+        assert_eq!(rest.steps[1].tag, Tag::new(21, 0));
+        assert_eq!(rest.final_state, vec![RtVal::Int(820)]);
+
+        let snap = sim.trace_snapshot();
+        assert_eq!(snap.freed_bufs, vec![1, 2, 3]);
+        assert!(snap.live_bufs.is_empty(), "zero leaked buffers");
+    }
+
+    // =========================================================================
+    // Spec 007 POS-03 — Linear `Handle` Lifecycle Across `startup` at `(0, 0)`
+    // and Early `ImmediateDrain` Shutdown (`OQ-002-1`)
+    // =========================================================================
+
+    #[test]
+    fn spec_007_pos_03_audit_worker_linear_handle_startup_and_immediate_drain_shutdown() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use laminar_lpvm::{HostHandle, HostRegistry, OwnedHandle};
+
+        use crate::{PushOutcome, ShutdownMode, validate_host_bindings};
+
+        let f = "handle_drain.lam";
+        let handle_ty = PlainType::resource("Handle");
+
+        let externs = vec![
+            ExternProcDecl::plain(
+                "open_audit_log",
+                vec![ProcParam::value("chan_id", PlainType::int(), pt(f, 1, 28))],
+                handle_ty.clone(),
+                pt(f, 1, 1),
+            ),
+            ExternProcDecl::plain(
+                "archive_job_handle",
+                vec![
+                    ProcParam::borrow("log", handle_ty.clone(), pt(f, 2, 32)),
+                    ProcParam::value("job", handle_ty.clone(), pt(f, 2, 54)),
+                ],
+                PlainType::unit(),
+                pt(f, 2, 1),
+            ),
+            ExternProcDecl::plain(
+                "close_handle",
+                vec![ProcParam::value("h", handle_ty.clone(), pt(f, 3, 26))],
+                PlainType::unit(),
+                pt(f, 3, 1),
+            ),
+        ];
+
+        let mut worker = ReactorDecl::new("AuditWorker", pt(f, 5, 1));
+        worker.state = Some(StateDecl::uninit("log", handle_ty.clone(), pt(f, 6, 3)));
+        worker.actions.push(
+            ActionDecl::physical("job_in", handle_ty.clone(), pt(f, 7, 3))
+                .with_min_delay(0)
+                .with_min_spacing(10)
+                .with_policy(SpacingPolicy::Defer)
+                .with_capacity(4),
+        );
+
+        // `init`: `1 / Handle` on `startup`
+        worker.reactions.push(ReactionDecl {
+            name: "init".into(),
+            priority: Priority::Ordered(1),
+            state_flow: Some(FlowType::new(PlainType::unit(), handle_ty.clone())),
+            triggers: vec![TriggerBinding::startup(pt(f, 11, 17))],
+            sources: vec![],
+            effects: vec![],
+            actions: vec![],
+            body: ReactionBody::new(ReactionBlock::done(vec![
+                ReactionOp::CallStepProc {
+                    callee: "open_audit_log".into(),
+                    inputs: vec![LpvmVal::IntLit(1)],
+                    outputs: vec![TypedReg::new("h_init", handle_ty.clone())],
+                    span: pt(f, 13, 5),
+                },
+                ReactionOp::WriteState {
+                    val: LpvmVal::reg("h_init"),
+                    span: pt(f, 13, 5),
+                },
+            ])),
+            span: pt(f, 9, 3),
+        });
+
+        // `process`: `Handle / Handle` on `job_in`
+        worker.reactions.push(ReactionDecl {
+            name: "process".into(),
+            priority: Priority::Ordered(2),
+            state_flow: Some(FlowType::invariant(handle_ty.clone())),
+            triggers: vec![TriggerBinding::action("job", "job_in", pt(f, 18, 17))],
+            sources: vec![],
+            effects: vec![],
+            actions: vec![],
+            body: ReactionBody::with_state_in(
+                "log_0",
+                ReactionBlock::done(vec![
+                    ReactionOp::CallStepProc {
+                        callee: "archive_job_handle".into(),
+                        inputs: vec![LpvmVal::reg("log_0"), LpvmVal::reg("job")],
+                        outputs: vec![TypedReg::new("log_1", handle_ty.clone())],
+                        span: pt(f, 20, 5),
+                    },
+                    ReactionOp::WriteState {
+                        val: LpvmVal::reg("log_1"),
+                        span: pt(f, 20, 5),
+                    },
+                ]),
+            ),
+            span: pt(f, 16, 3),
+        });
+
+        // `teardown`: `Handle / 1` on `shutdown`
+        worker.reactions.push(ReactionDecl {
+            name: "teardown".into(),
+            priority: Priority::Ordered(3),
+            state_flow: Some(FlowType::new(handle_ty, PlainType::unit())),
+            triggers: vec![TriggerBinding::shutdown(pt(f, 25, 17))],
+            sources: vec![],
+            effects: vec![],
+            actions: vec![],
+            body: ReactionBody::with_state_in(
+                "log_0",
+                ReactionBlock::done(vec![ReactionOp::PrimOp {
+                    op: "close_handle".into(),
+                    inputs: vec![LpvmVal::reg("log_0")],
+                    outputs: vec![],
+                    span: pt(f, 27, 5),
+                }]),
+            ),
+            span: pt(f, 23, 3),
+        });
+
+        let unit = ProgramUnit::from_flow(FlowModule::new(externs, vec![]))
+            .with_reactors(ReactorModule::new(vec![worker], "AuditWorker"));
+        let artifact = compile_and_verify(&unit, &CompileOptions::new())
+            .expect("POS-03 AuditWorker must compile, verify, and translation-validate");
+
+        let archived: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(Vec::new()));
+        let mut host = HostRegistry::new();
+        host.register_int_to_handle("open_audit_log", |ctx, chan_id| {
+            Ok(ctx.alloc_handle(format!("audit:{chan_id}")))
+        })
+        .expect("register open_audit_log");
+
+        let archived_clone = Rc::clone(&archived);
+        host.register_handle_lens_and_handle_to_unit(
+            "archive_job_handle",
+            move |ctx, log: &mut HostHandle<'_>, job: OwnedHandle| {
+                archived_clone
+                    .borrow_mut()
+                    .push((log.label().to_string(), job.label().to_string()));
+                ctx.close_handle_unit(job);
+                Ok(())
+            },
+        )
+        .expect("register archive_job_handle");
+
+        validate_host_bindings(&artifact, &host)
+            .expect("POS-03 host bindings must validate cleanly");
+
+        let mut sim = ReactorSim::with_default_states(&artifact, DEFAULT_STEP_BUDGET)
+            .expect("AuditWorker starts with uninitialized 1 / Handle state");
+
+        // 2. Push `Handle#1` ("job:A") and `Handle#2` ("job:B") at `t_phys = 0` before stepping:
+        //    `has_startup && last_tag.is_none() && t_phys == 0` clamps `g_floor = (0, 1)`,
+        //    reserving `Tag::ORIGIN = (0, 0)` for `startup`!
+        let h1 = sim.alloc_host_handle("job:A");
+        let h2 = sim.alloc_host_handle("job:B");
+        assert_eq!(
+            sim.try_push_physical("job_in", 0, h1).unwrap(),
+            PushOutcome::Scheduled(Tag::new(0, 1))
+        );
+        assert_eq!(
+            sim.try_push_physical("job_in", 0, h2).unwrap(),
+            PushOutcome::Scheduled(Tag::new(10, 0))
+        );
+
+        // 3. Step tags `<= (5, 0)`:
+        //    - `(0, 0)` runs `init` (`1 / Handle`), minting `Handle#3` ("audit:1") into `log`.
+        let step_origin = sim
+            .step_next(&mut host)
+            .expect("origin step ok")
+            .expect("origin executes startup");
+        assert_eq!(step_origin.tag, Tag::ORIGIN);
+        assert_eq!(step_origin.state_after, vec![RtVal::handle(3, "audit:1")]);
+
+        //    - `(0, 1)` runs `process`, archiving & closing `Handle#1` while keeping `Handle#3` live.
+        let step_job_a = sim
+            .step_next(&mut host)
+            .expect("job_a step ok")
+            .expect("(0, 1) executes process");
+        assert_eq!(step_job_a.tag, Tag::new(0, 1));
+        assert_eq!(step_job_a.state_after, vec![RtVal::handle(3, "audit:1")]);
+        assert_eq!(
+            *archived.borrow(),
+            vec![("audit:1".to_string(), "job:A".to_string())]
+        );
+        assert_eq!(sim.event_queue().peek_next_tag(), Some(Tag::new(10, 0)));
+
+        // 4. Early shutdown via `ShutdownMode::ImmediateDrain`:
+        //    - Seals ingress, runs `teardown` at `(0, 2)` closing `Handle#3`,
+        //    - Drains `((10, 0), "job_in", Handle#2)` and closes `Handle#2`.
+        let report = sim
+            .shutdown_and_finalize(ShutdownMode::ImmediateDrain, &mut host)
+            .expect("ImmediateDrain shutdown must finalize all handles cleanly");
+        assert!(sim.is_closed());
+        assert_eq!(report.shutdown_tag, Some(Tag::new(0, 2)));
+        assert_eq!(report.drained_events, 1);
+        assert_eq!(report.closed_handles, vec![1, 2, 3]);
+        assert!(sim.trace_snapshot().live_handles.is_empty());
+
+        // 5. Post-shutdown push of `Handle#4` returns `PushOutcome::Closed { returned: Handle#4 }`.
+        let h4 = sim.alloc_host_handle("job:C");
+        let h4_expected = h4.clone();
+        assert_eq!(
+            sim.try_push_physical("job_in", 20, h4).unwrap(),
+            PushOutcome::Closed {
+                returned: h4_expected.clone()
+            }
+        );
+        sim.finalize_host_value(&h4_expected)
+            .expect("reclaim rejected post-shutdown handle");
+        assert!(sim.trace_snapshot().live_handles.is_empty());
+
+        // 6. Also verify `ShutdownMode::DrainToQuiescence` steps all pending jobs before `teardown`:
+        let mut sim_q = ReactorSim::with_default_states(&artifact, DEFAULT_STEP_BUDGET)
+            .expect("fresh AuditWorker");
+        let j1 = sim_q.alloc_host_handle("job:Q1");
+        let j2 = sim_q.alloc_host_handle("job:Q2");
+        assert_eq!(
+            sim_q.try_push_physical("job_in", 0, j1).unwrap(),
+            PushOutcome::Scheduled(Tag::new(0, 1))
+        );
+        assert_eq!(
+            sim_q.try_push_physical("job_in", 0, j2).unwrap(),
+            PushOutcome::Scheduled(Tag::new(10, 0))
+        );
+        let q_report = sim_q
+            .shutdown_and_finalize(ShutdownMode::DrainToQuiescence, &mut host)
+            .expect("DrainToQuiescence must run (0,0), (0,1), (10,0), and teardown at (10,1)");
+        assert_eq!(q_report.shutdown_tag, Some(Tag::new(10, 1)));
+        assert_eq!(q_report.drained_events, 0);
+        assert_eq!(q_report.closed_handles, vec![1, 2, 3]);
+        assert!(sim_q.trace_snapshot().live_handles.is_empty());
+    }
+
+    // =========================================================================
+    // Spec 007 NEG-01..NEG-03 — Host Link Validation, Runtime Linear Ledger
+    // Violations, and Physical Ingress Target/Type/Aliasing Rejections
+    // =========================================================================
+
+    #[test]
+    fn spec_007_neg_01_through_03_host_validation_linearity_and_ingress_rejections() {
+        use laminar_lpvm::{
+            frozen_bytes_type, EvalError, ExternSig, HostLinearityViolation, HostPurity,
+            HostRegistry, ResTag, E_FFI_BUILTIN_SHADOW, E_FFI_INVALID_INGRESS,
+            E_FFI_LINEAR_VIOLATION, E_FFI_SIG_MISMATCH, E_FFI_UNBOUND_EXTERN,
+        };
+
+        use crate::{
+            run_proc_with_host, validate_host_bindings, IngressErrorKind, PushOutcome,
+        };
+
+        let buf = PlainType::resource("Buf");
+        let shared_bytes = frozen_bytes_type();
+
+        // ---------------------------------------------------------------------
+        // NEG-01 A: Unbound custom `extern proc` (`E-FFI-UNBOUND-EXTERN`)
+        // ---------------------------------------------------------------------
+        {
+            let f = "missing_host.lam";
+            let unit = ProgramUnit::from_flow(FlowModule::new(
+                vec![ExternProcDecl::plain(
+                    "tx_packet",
+                    vec![ProcParam::value("pkt", shared_bytes.clone(), pt(f, 1, 23))],
+                    PlainType::unit(),
+                    pt(f, 1, 1),
+                )],
+                vec![FlowProcDecl::plain(
+                    "send_empty",
+                    vec![ProcParam::value("pkt", shared_bytes, pt(f, 3, 17))],
+                    PlainType::unit(),
+                    Expr::call(
+                        "tx_packet",
+                        vec![CallArg::Val(Expr::var("pkt", pt(f, 4, 13)))],
+                        pt(f, 4, 3),
+                    ),
+                    pt(f, 3, 1),
+                )],
+            ));
+            let art = compile_and_verify(&unit, &CompileOptions::new()).expect("compiles");
+            let diags = validate_host_bindings(&art, &HostRegistry::empty())
+                .expect_err("missing host binding must fail before step 0");
+            assert_eq!(diags.len(), 1);
+            assert_eq!(diags[0].code, E_FFI_UNBOUND_EXTERN);
+            assert_eq!(diags[0].location.file, "missing_host.lam");
+            assert_eq!(diags[0].location.start_line, 1);
+        }
+
+        // ---------------------------------------------------------------------
+        // NEG-01 B & C: Erased signature mismatch (`E-FFI-SIG-MISMATCH`) &
+        //               built-in shadowing (`E-FFI-BUILTIN-SHADOW`)
+        // ---------------------------------------------------------------------
+        {
+            let f = "bad_lens_bind.lam";
+            let unit = ProgramUnit::from_flow(FlowModule::new(
+                vec![ExternProcDecl::plain(
+                    "crc32_buf",
+                    vec![ProcParam::borrow("b", buf.clone(), pt(f, 1, 23))],
+                    PlainType::int(),
+                    pt(f, 1, 1),
+                )],
+                vec![],
+            ));
+            let art = compile_and_verify(&unit, &CompileOptions::new()).expect("compiles");
+
+            let mut bad_host = HostRegistry::new();
+            // Register consuming `(Buf ; Int)` instead of lens `(Buf ; Int, Buf)`!
+            bad_host
+                .register_raw(
+                    ExternSig::new("crc32_buf", vec![buf.clone()], vec![PlainType::int()]),
+                    HostPurity::EffectRoot,
+                    |_ctx, _args| Ok(vec![RtVal::Int(0)]),
+                )
+                .expect("register wrong sig");
+            let diags = validate_host_bindings(&art, &bad_host)
+                .expect_err("erased lens residual mismatch must fail");
+            assert_eq!(diags[0].code, E_FFI_SIG_MISMATCH);
+            assert_eq!(diags[0].location.file, "bad_lens_bind.lam");
+
+            // Attempting to shadow built-in `len_buf` fails at registration time!
+            let shadow_diag = bad_host
+                .register_raw(
+                    ExternSig::new(
+                        "len_buf",
+                        vec![buf.clone()],
+                        vec![PlainType::int(), buf.clone()],
+                    ),
+                    HostPurity::EffectRoot,
+                    |_ctx, args| Ok(args),
+                )
+                .expect_err("built-in shadowing must fail");
+            assert_eq!(shadow_diag.code, E_FFI_BUILTIN_SHADOW);
+        }
+
+        // ---------------------------------------------------------------------
+        // NEG-02 A & B: Host Call Linear Ledger Equation (`E-FFI-LINEAR-VIOLATION`)
+        // ---------------------------------------------------------------------
+        {
+            let f = "leaky_and_alias.lam";
+            let buf_pair = PlainType::tensor(buf.clone(), buf.clone());
+            let unit = ProgramUnit::from_flow(FlowModule::new(
+                vec![
+                    ExternProcDecl::plain(
+                        "discard_badly",
+                        vec![ProcParam::value("b", buf.clone(), pt(f, 1, 27))],
+                        PlainType::unit(),
+                        pt(f, 1, 1),
+                    ),
+                    ExternProcDecl::plain(
+                        "dup_badly",
+                        vec![ProcParam::value("b", buf.clone(), pt(f, 2, 23))],
+                        buf_pair.clone(),
+                        pt(f, 2, 1),
+                    ),
+                ],
+                vec![
+                    FlowProcDecl::plain(
+                        "call_discard",
+                        vec![ProcParam::value("b", buf.clone(), pt(f, 4, 19))],
+                        PlainType::unit(),
+                        Expr::call(
+                            "discard_badly",
+                            vec![CallArg::Val(Expr::var("b", pt(f, 5, 17)))],
+                            pt(f, 5, 3),
+                        ),
+                        pt(f, 4, 1),
+                    ),
+                    FlowProcDecl::plain(
+                        "call_dup",
+                        vec![ProcParam::value("b", buf.clone(), pt(f, 8, 15))],
+                        buf_pair.clone(),
+                        Expr::call(
+                            "dup_badly",
+                            vec![CallArg::Val(Expr::var("b", pt(f, 9, 13)))],
+                            pt(f, 9, 3),
+                        ),
+                        pt(f, 8, 1),
+                    ),
+                ],
+            ));
+            let art = compile_and_verify(&unit, &CompileOptions::new()).expect("compiles");
+
+            let mut host = HostRegistry::new();
+            host.register_raw(
+                ExternSig::new("discard_badly", vec![buf.clone()], vec![]),
+                HostPurity::EffectRoot,
+                |_ctx, _args| Ok(vec![]), // drops `Buf#1` without `ctx.consume_buf`!
+            )
+            .expect("register discard_badly");
+            host.register_raw(
+                ExternSig::new("dup_badly", vec![buf.clone()], vec![buf_pair]),
+                HostPurity::EffectRoot,
+                |_ctx, mut args| {
+                    let b = args.pop().unwrap();
+                    Ok(vec![RtVal::Pair(Box::new(b.clone()), Box::new(b))])
+                },
+            )
+            .expect("register dup_badly");
+            validate_host_bindings(&art, &host).expect("signatures match");
+
+            // NEG-02 A: Leaked linear input
+            let leak_err = run_proc_with_host(
+                &art,
+                "call_discard",
+                vec![RtVal::buf(1, vec![99])],
+                DEFAULT_STEP_BUDGET,
+                &mut host,
+            )
+            .expect_err("silent linear drop must trap with E-FFI-LINEAR-VIOLATION");
+            assert!(matches!(
+                leak_err,
+                EvalError::HostLinearityViolation {
+                    violation: HostLinearityViolation::LeakedInput {
+                        res: ResTag::Buf,
+                        id: 1
+                    },
+                    ..
+                }
+            ));
+            let leak_diag = leak_err
+                .to_ffi_diagnostic(pt(f, 5, 3))
+                .expect("ffi diagnostic");
+            assert_eq!(leak_diag.code, E_FFI_LINEAR_VIOLATION);
+
+            // NEG-02 B: Aliased linear return
+            let alias_err = run_proc_with_host(
+                &art,
+                "call_dup",
+                vec![RtVal::buf(1, vec![99])],
+                DEFAULT_STEP_BUDGET,
+                &mut host,
+            )
+            .expect_err("duplicated Buf ID must trap with E-FFI-LINEAR-VIOLATION");
+            assert!(matches!(
+                alias_err,
+                EvalError::HostLinearityViolation {
+                    violation: HostLinearityViolation::AliasedReturn {
+                        res: ResTag::Buf,
+                        id: 1,
+                        count: 2
+                    },
+                    ..
+                }
+            ));
+        }
+
+        // ---------------------------------------------------------------------
+        // NEG-03 B: `try_push_physical` rejections (`E-FFI-INVALID-INGRESS`)
+        // ---------------------------------------------------------------------
+        {
+            let f = "ingress_checks.lam";
+            let externs = vec![ExternProcDecl::plain(
+                "checksum_and_free",
+                vec![ProcParam::value("b", buf.clone(), pt(f, 1, 31))],
+                PlainType::int(),
+                pt(f, 1, 1),
+            )];
+
+            let mut r = ReactorDecl::new("IngressGuard", pt(f, 3, 1));
+            r.actions.push(
+                ActionDecl::physical("rx_pkt", buf.clone(), pt(f, 4, 3))
+                    .with_policy(SpacingPolicy::Defer)
+                    .with_capacity(4),
+            );
+            r.actions.push(
+                ActionDecl::logical("retry_pkt", buf.clone(), pt(f, 5, 3))
+                    .with_min_delay(1)
+                    .with_policy(SpacingPolicy::Defer),
+            );
+            r.reactions.push(ReactionDecl {
+                name: "on_rx".into(),
+                priority: Priority::Stateless,
+                state_flow: None,
+                triggers: vec![TriggerBinding::action("p", "rx_pkt", pt(f, 7, 17))],
+                sources: vec![],
+                effects: vec![],
+                actions: vec![ActionCapBinding::new("retry_pkt", pt(f, 8, 17))],
+                body: ReactionBody::new(ReactionBlock::done(vec![ReactionOp::ScheduleAction {
+                    action: "retry_pkt".into(),
+                    delay: LpvmVal::IntLit(1),
+                    payload: Some(LpvmVal::reg("p")),
+                    span: pt(f, 9, 5),
+                }])),
+                span: pt(f, 6, 3),
+            });
+            r.reactions.push(ReactionDecl {
+                name: "on_retry".into(),
+                priority: Priority::Stateless,
+                state_flow: None,
+                triggers: vec![TriggerBinding::action("q", "retry_pkt", pt(f, 12, 17))],
+                sources: vec![],
+                effects: vec![],
+                actions: vec![],
+                body: ReactionBody::new(ReactionBlock::done(vec![ReactionOp::PrimOp {
+                    op: "checksum_and_free".into(),
+                    inputs: vec![LpvmVal::reg("q")],
+                    outputs: vec![TypedReg::new("s_0", PlainType::int())],
+                    span: pt(f, 13, 5),
+                }])),
+                span: pt(f, 11, 3),
+            });
+
+            let unit = ProgramUnit::from_flow(FlowModule::new(externs, vec![]))
+                .with_reactors(ReactorModule::new(vec![r], "IngressGuard"));
+            let art = compile_and_verify(&unit, &CompileOptions::new()).expect("compiles");
+            let mut sim =
+                ReactorSim::with_default_states(&art, DEFAULT_STEP_BUDGET).expect("sim init");
+
+            let b1 = sim.alloc_host_buf(vec![7, 8]);
+
+            // 1. Unknown action -> returns `b1` unconsumed!
+            let err_unknown = sim
+                .try_push_physical("no_such_action", 10, b1)
+                .expect_err("unknown action must fail");
+            assert_eq!(err_unknown.code, E_FFI_INVALID_INGRESS);
+            assert_eq!(
+                err_unknown.kind,
+                IngressErrorKind::UnknownAction {
+                    action: "no_such_action".into()
+                }
+            );
+            let b1 = err_unknown.returned;
+
+            // 2. Logical action -> returns `b1` unconsumed (`NEG-03` B)!
+            let err_logical = sim
+                .try_push_physical("retry_pkt", 10, b1)
+                .expect_err("logical action must not be pushable from host");
+            assert_eq!(err_logical.code, E_FFI_INVALID_INGRESS);
+            assert_eq!(
+                err_logical.kind,
+                IngressErrorKind::LogicalActionNotPushable {
+                    action: "retry_pkt".into()
+                }
+            );
+            assert_eq!(
+                err_logical.to_diagnostic(pt(f, 5, 3)).code,
+                E_FFI_INVALID_INGRESS
+            );
+            let b1 = err_logical.returned;
+
+            // 3. Payload type mismatch (`Int` instead of `Buf`) -> rejected!
+            let err_ty = sim
+                .try_push_physical("rx_pkt", 10, RtVal::Int(42))
+                .expect_err("ill-typed payload must fail");
+            assert_eq!(err_ty.code, E_FFI_INVALID_INGRESS);
+            assert_eq!(
+                err_ty.kind,
+                IngressErrorKind::PayloadTypeMismatch {
+                    action: "rx_pkt".into(),
+                    expected: buf
+                }
+            );
+
+            // 4. Valid push of `b1` succeeds, and a duplicate push of `b1.clone()` fails with `AliasedCapability`!
+            let b1_dup = b1.clone();
+            assert_eq!(
+                sim.try_push_physical("rx_pkt", 10, b1).unwrap(),
+                PushOutcome::Scheduled(Tag::new(10, 0))
+            );
+            let err_alias = sim
+                .try_push_physical("rx_pkt", 12, b1_dup)
+                .expect_err("aliased in-queue Buf ID must fail");
+            assert_eq!(err_alias.code, E_FFI_INVALID_INGRESS);
+            assert_eq!(err_alias.kind, IngressErrorKind::AliasedCapability { id: 1 });
+        }
     }
 }

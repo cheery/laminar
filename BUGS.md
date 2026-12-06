@@ -17,11 +17,11 @@ Required template for each fault under `## Faults`:
 
 ### BUG-005: `build_pipeline_prim_registry` classifies scalar-returning custom `extern proc`s as `Pure`
 
-- **status**: open
+- **status**: fixed
 - **symptom**: Stage-4 2-phase neededness DCE silently erases calls to non-builtin `extern proc` declarations with unrestricted inputs and non-unit return types (e.g. `extern proc record_audit_seq(seq: Int) -> Int;` called as `let _ = record_audit_seq(seq);`) whenever their return register is unused.
-- **repro**: `cargo run --offline -p laminar-cli -- emit-lpvm <file_with_ignored_scalar_extern.lam>`
-- **root_cause**: `build_pipeline_prim_registry` (`crates/laminar-pipeline/src/bridge.rs:2608`) assigns `PrimEffectClass::EffectRoot` only when `outs.is_empty() || consumes_linear`, defaulting all other custom foreign procedures to `PrimEffectClass::Pure` instead of `EffectRoot` (`specs/007-host-ffi.md` §1.2 `Extern-Effect-Default`).
-- **regression_test**: pending
+- **repro**: `cargo test --offline -p laminar-pipeline`
+- **root_cause**: `build_pipeline_prim_registry` (`crates/laminar-pipeline/src/bridge.rs`) assigned `PrimEffectClass::EffectRoot` only when `outs.is_empty() || consumes_linear`, defaulting all other custom foreign procedures to `PrimEffectClass::Pure` instead of `EffectRoot` (`specs/007-host-ffi.md` §1.2 `Extern-Effect-Default`); fixed by defaulting all non-builtin `extern proc` items to `EffectRoot` unless overridden via `CompileOptions::host_purities`.
+- **regression_test**: `crates/laminar-pipeline/src/lib.rs`
 
 ### BUG-001: `DCE-CarrierId` ignores `pinned_heads` on asymmetric `SwitchCmp` branch joins
 

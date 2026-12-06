@@ -12,25 +12,9 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Ready
 
-### C-019: Implement `laminar-pipeline` host link validation, `ReactorSim::try_push_physical`, and fix `BUG-005`
-
-- **depends_on**: C-016, C-017, C-018
-- **owns**: crates/laminar-pipeline/
-- **because**: Connects `Extern-Effect-Default` (`BUG-005`), `validate_host_bindings` (`E-FFI-*`), lossless `PushOutcome<T>` backpressure, `g_floor` monotonic tag clamping, and `ShutdownMode` drainage (`OQ-002-1`) end to end (`specs/006-byte-literals.md` & `specs/007-host-ffi.md`).
-- **postcondition**: `laminar-pipeline` passes `POS-01`–`POS-03` and `NEG-01`–`NEG-03` from `specs/007-host-ffi.md` and closes `BUG-005` with a regression test.
-- **verify**: `cargo test --offline -p laminar-pipeline`
-
-### C-020: Implement `laminar-syntax` multi-file DAG loader (`G_mod`), `b"..."` lexer, and `capacity` parser
-
-- **depends_on**: C-013, C-019
-- **owns**: crates/laminar-syntax/
-- **because**: Extends `.lam` Stage 1 with `import "..." exposing (...);` 3-color DFS loading and `slug(stem)__name` linking (`specs/005-module-imports.md`), `ByteLit` escapes (`E-LEX-*`, `specs/006-byte-literals.md` §1), and contextual `ActionAttr` `capacity` (`specs/007-host-ffi.md` §3.1).
-- **postcondition**: `laminar-syntax` passes all `POS-*` and `NEG-*` surface tests across `specs/005-module-imports.md`, `specs/006-byte-literals.md`, and `specs/007-host-ffi.md`.
-- **verify**: `cargo test --offline -p laminar-syntax`
-
 ### C-021: Implement `laminar-cli` `--package-root` multi-file driver and `--arg b"..."` byte-slice I/O
 
-- **depends_on**: C-013, C-014, C-015, C-020
+- **depends_on**: C-013, C-014, C-015, C-019, C-020
 - **owns**: crates/laminar-cli/
 - **because**: Exposes `--package-root <dir>` confinement (`specs/005-module-imports.md` §2.1), `--arg 'b"..."'` literal decoding/formatting (`specs/006-byte-literals.md` §3.2), and `E-FFI-UNBOUND-EXTERN` CLI reporting (`specs/007-host-ffi.md` `NEG-01`) in the `laminar` executable.
 - **postcondition**: `laminar-cli` passes end-to-end binary and library tests for multi-file packages, byte-literal CLI runs, and host-unbound rejections with deterministic exit codes `0`/`1`/`2`.
@@ -38,6 +22,8 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Done
 
+- `C-020`: Implement `crates/laminar-syntax/` 3-color DFS multi-file `.lam` loader (`G_mod`, `E-IMPORT-*`, `slug(stem)__name` linker), `b"..."` lexer (`E-LEX-*`), and contextual `ActionAttr` `capacity` parser (`16/16` tests, `2026-12-06`).
+- `C-019`: Implement `crates/laminar-pipeline/` `Extern-Effect-Default` (fixing `BUG-005`), `validate_host_bindings`, `ReactorSim::try_push_physical`, `_lifecycle_{startup,shutdown}_*` synthesis, and `ShutdownMode` drainage (`15/15` tests, `2026-12-06`).
 - `C-018`: Implement `crates/laminar-lpvm/` `!Bytes` builtins (`const_bytes`, `len_bytes`, `get_byte`, `eq_bytes`, `append_bytes`), capability-safe `HostRegistry` & `HostCallCtx`, and Layer-2 `E-FFI-LINEAR-VIOLATION` checks (`16/16` tests, `2026-12-06`).
 - `C-017`: Implement `crates/laminar-reactor/` bounded `physical action` `capacity` (`DEFAULT_PHYSICAL_CAPACITY`), `E-REACTOR-INVALID-CAPACITY`, `E-REACTOR-PHYSICAL-SCHEDULE`, `PushOutcome`, and `clamp_physical_floor` (`25/25` tests, `2026-12-06`).
 - `C-016`: Implement `LpvmVal::Bytes`, `λ_F⁰` `T-Bytes` typing & `const_bytes` lowering, and `Oct_≠` `!Bytes` length seeding + 3-measure `append_bytes` projection across `laminar-{core,flow,verify}` (`60/60` tests, `2026-12-06`).

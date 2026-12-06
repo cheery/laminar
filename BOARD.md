@@ -12,7 +12,53 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Ready
 
-_Empty — all Horizon-1 through Horizon-4 cards completed._
+### C-035: Specify multi-worker parallel `ReactorSim` tag execution over 64-bit `γ_N` chain masks
+- **depends_on**: `C-034`
+- **owns**: `specs/013-parallel-reactor-scheduler.md`
+- **effort**: `deep`
+- **because**: `specs/002-reactor-ownership.md` (§4.2) already computes Kahn levels `l(n)` and 64-bit ancestor chain masks `i_anc(n)` over acyclic `γ_N`, yet `ReactorSim` executes reactions sequentially on a single thread; locking `std::thread::scope` dispatch, `HostRegistry` thread-safety, and `1`-vs-`N` trace determinism in a spec first prevents concurrency unsoundness (`DEC-004`, `docs/roadmap.md` Bridge 1).
+- **postcondition**: Specification 013 conforms to `G06` (all 5 canonical sections), formalizing `std::thread::scope` multi-worker tag execution via `M_pending & i_anc == 0`, `HostRegistry` `Send + Sync` / purity rules, `--threads <N>` CLI semantics, Banach fixed-point `1`-vs-`N` trace determinism, and worked `POS-01`..`04` & `NEG-01`..`04` repair diagnostics.
+- **verify**: `./gate && ./gate --self-test`
+
+### C-036: Specify tag-epoch `!Bytes` slab reclamation and persistent retention for C99 reactors
+- **depends_on**: `C-034`
+- **owns**: `specs/014-c99-epoch-reclamation.md`
+- **effort**: `deep`
+- **because**: `specs/012-c99-codegen.md` (`OQ-012-2`) keeps dynamic `freeze_buf` `!Bytes` slabs on `lam_rt_frozen_head` until process exit, causing unbounded heap growth in long-running native C99 reactor daemons; specifying epoch reclamation before coding guarantees bounded memory without introducing GC or reference counting on linear types (`DEC-004`, `docs/roadmap.md` Bridge 2).
+- **postcondition**: Specification 014 conforms to `G06` (all 5 canonical sections), formalizing `lam_rt_epoch_reclaim` tag-epoch `!Bytes` slab reclamation, retention of `!Bytes` reachable from persistent reactor `state` and queued `Q_E` payloads, bounded long-running heap trace counters, `OQ-009-2` compaction interaction, and worked `POS-01`..`04` & `NEG-01`..`04` repair diagnostics.
+- **verify**: `./gate && ./gate --self-test`
+
+### C-037: Create curated runnable `.lam` `examples` gallery and differential CLI/C99 test suite
+- **depends_on**: `C-034`
+- **owns**: `examples/`, `crates/laminar-cli/tests/examples_gallery.rs`
+- **effort**: `light`
+- **because**: Representative `.lam` programs currently exist only as inline Rust string literals inside test modules, leaving no browsable `examples` corpus automatically checked against compiler and C99 codegen bit-rot (`docs/roadmap.md` Bridge 3).
+- **postcondition**: Curated single- and multi-file `.lam` showcase programs reside under `examples` (covering linear `Buf` codecs, recursive `Zip` lenses, zero-copy `!Bytes` routing, Zeno-bounded reactors, and `--strict-i64` arithmetic) and pass an automated CLI and `cc -std=c99 -Wall -Wextra -Werror -pedantic` differential gallery test suite in `crates/laminar-cli/`.
+- **verify**: `cargo test --offline -p laminar-cli --test examples_gallery && ./gate`
+
+### C-038: Implement multi-worker `std::thread::scope` reactor scheduler over 64-bit `γ_N` chain masks
+- **depends_on**: `C-035`
+- **owns**: `crates/laminar-lpvm/`, `crates/laminar-reactor/`, `crates/laminar-pipeline/`
+- **effort**: `standard`
+- **because**: Realizing `C-035` delivers true multi-core deterministic execution of causally independent `γ_N(r)` reactions without `unsafe` Rust or lock-based data races (`docs/roadmap.md` Bridge 1).
+- **postcondition**: `crates/laminar-lpvm/`, `crates/laminar-reactor/`, and `crates/laminar-pipeline/` implement the `C-035` `std::thread::scope` multi-worker tag scheduler over 64-bit `γ_N` chain masks (`M_pending & i_anc == 0`), update `HostRegistry`/`ExecState` for thread-safe parallel reaction execution, and pass automated `1`-vs-`2`/`4`/`8`-worker trace-equivalence tests.
+- **verify**: `cargo test --offline -p laminar-lpvm && cargo test --offline -p laminar-reactor && cargo test --offline -p laminar-pipeline`
+
+### C-039: Implement tag-epoch `!Bytes` slab reclamation in `crates/laminar-codegen/`
+- **depends_on**: `C-036`
+- **owns**: `crates/laminar-codegen/`
+- **effort**: `standard`
+- **because**: Implementing `C-036` discharges `OQ-012-2` so native C99 reactor daemons emitting dynamic `freeze_buf` payloads execute indefinitely with strictly bounded heap usage and zero linear-type refcounting (`docs/roadmap.md` Bridge 2).
+- **postcondition**: `crates/laminar-codegen/` emits `C-036` tag-epoch `!Bytes` slab reclamation (`lam_rt_epoch_reclaim`) retaining persistent `state` and queued `Q_E` payloads while freeing unreachable ephemeral slabs each tag, locked by multi-thousand-step `cc -std=c99 -Wall -Wextra -Werror -pedantic -O2` bounded-memory oracle tests.
+- **verify**: `cargo test --offline -p laminar-codegen`
+
+### C-040: Wire `laminar run --threads <N>` and C99 epoch-reclamation CLI e2e checks
+- **depends_on**: `C-037`, `C-038`, `C-039`
+- **owns**: `crates/laminar-cli/src/`, `crates/laminar-cli/tests/cli_e2e.rs`
+- **effort**: `light`
+- **because**: Exposing multi-worker reactor scheduling (`C-038`) and verifying bounded-memory C99 reactor execution (`C-039`) alongside the checked-in `examples` corpus (`C-037`) completes Horizon 5 end-to-end in the `laminar` CLI.
+- **postcondition**: `laminar run` supports `--threads <N>` with deterministic exit code `2` on invalid thread counts and identical stdout across `1`, `2`, and `4` workers, and `crates/laminar-cli/tests/cli_e2e.rs` locks both multi-threaded `laminar run` equivalence and multi-thousand-step C99 epoch-reclamation bounded-heap execution.
+- **verify**: `cargo test --offline && ./gate && ./gate --self-test`
 
 ## Done
 

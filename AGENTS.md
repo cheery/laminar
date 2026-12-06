@@ -4,7 +4,7 @@ AI-written, machine-proven, human-audited language uniting Flow Typing, LPVM, an
 
 ## Map
 
-- `CHARTER.md` & `docs/foundations.md` — Purpose, 3 pillars, bibliographic baseline, and IR seams.
+- `CHARTER.md`, `docs/foundations.md` & `docs/roadmap.md` — Purpose, 3 pillars, IR seams, and systems-language roadmap.
 - `DECISIONS.md` — Active architectural and governance decisions (`DEC-001`–`DEC-008`).
 - `BOARD.md` — DAG Kanban (`depends_on` + disjoint `owns` footprints; `WIP <= 1` per worker).
 - `BUGS.md` — Fault address registry (`BUG-NNN` assigned *before* fixing; regression test required).

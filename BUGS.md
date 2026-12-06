@@ -15,6 +15,14 @@ Required template for each fault under `## Faults`:
 
 ## Faults
 
+### BUG-007: `check_variant_decrease` unconditioned 2-variable `Diff` cube witness & scalar `len`/`depth` witness pollution
+
+- **status**: fixed
+- **symptom**: (1) On 2-variable `VarExpr::Diff` termination variants (`decreases limit - count`) calling helpers with bounded interval deltas (e.g. `limit_0 - 1 <= limit_out <= limit_0 + 2` alongside `count_out == count_0 + 2`), minimal-magnitude witness extraction inside a wide failure cube (`limit_out - limit_0 >= 1`) picks the safe interior point `limit_out = limit_0 + 1` instead of the failing upper endpoint `limit_out = limit_0 + 2` (`vn == vc`) and silently accepts a non-decreasing variant; and (2) `collect_entry_witness_targets` appends spurious `len(x_0) = 0, depth(x_0) = 0` entries for `Int`/`Bool` scalar parameters passed to non-builtin callees.
+- **repro**: `cargo test --offline -p laminar-verify`
+- **root_cause**: `build_diff_failure_cubes` (`crates/laminar-verify/src/verifier.rs`) omitted necessary dual upper-bound tightening (`A >= target - ub`, `B >= target - ua`) and `eval_curr_next_in_site` extracted minimal-magnitude `next` assignments without first conditioning onto the 2-variable failure half-space `next >= vc` / `next > vc`; `collect_entry_witness_targets` iterated `proc_ir.inputs` for `len`/`depth` measures without skipping `PlainType::Scalar(_)`.
+- **regression_test**: `crates/laminar-verify/src/lib.rs`
+
 ### BUG-006: `resolve_contracts_for_proc` shadows parameters named `out` or `ret` with return slot `out_0`
 
 - **status**: open

@@ -1468,7 +1468,7 @@ fn spec007_pos_01_and_pos_03_typed_host_registry_buf_lens_and_handle_lifecycle()
 
     let wire_tx_cl = Rc::clone(&wire_tx);
     host.register_shared_bytes_to_unit("emit_frame", move |_ctx, pkt: SharedBytes| {
-        wire_tx_cl.borrow_mut().push(pkt.0);
+        wire_tx_cl.borrow_mut().push(pkt.to_vec());
         Ok(())
     })
     .expect("register emit_frame");
@@ -1912,4 +1912,859 @@ fn spec007_neg_02_layer2_host_linear_ledger_catches_all_violation_classes() {
             .code,
         E_FFI_TYPE_MISMATCH
     );
+}
+
+#[test]
+fn spec009_bytes_view_zero_copy_sharing_equality_hash_and_empty_normalization() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    use crate::{BytesView, SharedBytes};
+
+    let hash_of = |v: &BytesView| {
+        let mut h = DefaultHasher::new();
+        v.hash(&mut h);
+        h.finish()
+    };
+
+    let parent = BytesView::from_bytes(b"HEADER_PAYLOAD");
+    assert_eq!(parent.len(), 14);
+    assert!(!parent.is_empty());
+
+    // Non-empty subslice shares underlying Arc<[i64]> in O(1).
+    let sliced = parent.subslice(7, 7);
+    assert!(sliced.shares_storage(&parent));
+    assert_eq!(sliced.as_slice(), &[80, 65, 89, 76, 79, 65, 68]);
+
+    // Deref<Target = [i64]>, AsRef<[i64]>, From<Vec<i64>>, From<&[u8]>
+    let collected: Vec<i64> = sliced.iter().copied().collect();
+    assert_eq!(collected, sliced.to_vec());
+    assert_eq!(sliced.as_ref(), collected.as_slice());
+
+    // Distinct backing Arc with identical logical contents compares equal and hashes identically.
+    let literal = BytesView::from(b"PAYLOAD".as_slice());
+    assert!(!sliced.shares_storage(&literal));
+    assert_eq!(sliced, literal);
+    assert_eq!(hash_of(&sliced), hash_of(&literal));
+
+    // Nested flat composition: slice(slice(parent, 2, 12), 5, 7) == b"PAYLOAD" and shares parent Arc.
+    let mid = parent.subslice(2, 12);
+    let nested = mid.subslice(5, 7);
+    assert!(nested.shares_storage(&parent));
+    assert_eq!(nested, literal);
+
+    // Zero-length views normalize to BytesView::empty() and release parent storage.
+    let zero_sub = parent.try_subslice(4, 0).expect("valid 0-len subslice");
+    assert!(zero_sub.is_empty());
+    assert!(!zero_sub.shares_storage(&parent));
+    assert!(zero_sub.shares_storage(&BytesView::empty()));
+    assert!(BytesView::from_vec(vec![]).shares_storage(&BytesView::empty()));
+    assert!(BytesView::from_bytes(&[]).shares_storage(&BytesView::empty()));
+    assert!(BytesView::default().is_empty());
+
+    // Overflow-safe bounds checking on try_subslice.
+    assert_eq!(parent.try_subslice(usize::MAX, 1), None);
+    assert_eq!(parent.try_subslice(14, 1), None);
+    assert_eq!(parent.try_subslice(14, 0), Some(BytesView::empty()));
+
+    // SharedBytes ergonomics & O(1) view conversion.
+    let sb = SharedBytes::from_view(sliced.clone());
+    assert_eq!(sb.len(), 7);
+    assert!(!sb.is_empty());
+    assert_eq!(sb.as_view(), &sliced);
+    assert_eq!(sb.as_slice(), sliced.as_slice());
+    let rt = sb.into_rtval();
+    assert!(rt.as_bytes_view().unwrap().shares_storage(&parent));
+}
+
+#[test]
+fn spec009_slice_bytes_builtin_verify_shadow_eval_and_overflow_bounds() {
+    use laminar_core::Span;
+
+    use crate::{
+        frozen_bytes_type, HostPurity, HostRegistry, E_FFI_BUILTIN_SHADOW, E_LPVM_ARITY_MISMATCH,
+        E_LPVM_TYPE_MISMATCH,
+    };
+
+    let bytes_ty = frozen_bytes_type();
+    let buf_ty = PlainType::resource("Buf");
+
+    // 1. HostRegistry cannot shadow `slice_bytes` (`E-FFI-BUILTIN-SHADOW`).
+    let mut host = HostRegistry::new();
+    let shadow_diag = host
+        .register_raw(
+            ExternSig::new(
+                "slice_bytes",
+                vec![bytes_ty.clone(), PlainType::int(), PlainType::int()],
+                vec![bytes_ty.clone()],
+            ),
+            HostPurity::Pure,
+            |_ctx, args| Ok(vec![args[0].clone()]),
+        )
+        .expect_err("registering slice_bytes in HostRegistry must fail");
+    assert_eq!(shadow_diag.code, E_FFI_BUILTIN_SHADOW);
+
+    // 2. Stage 5 verify_module accepts valid `slice_bytes` and rejects bad types/arity.
+    let valid_mod = LpvmModule {
+        procs: vec![LpvmProc::new(
+            "nested_slice",
+            vec![TypedReg::new("pkt_0", bytes_ty.clone())],
+            vec![TypedReg::new("ok_0", PlainType::bool_ty())],
+            LpvmBody::done(vec![
+                LpvmGoal::PrimOp {
+                    op: "slice_bytes".into(),
+                    inputs: vec![
+                        LpvmVal::reg("pkt_0"),
+                        LpvmVal::IntLit(2),
+                        LpvmVal::IntLit(12),
+                    ],
+                    outputs: vec![TypedReg::new("mid_0", bytes_ty.clone())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "slice_bytes".into(),
+                    inputs: vec![
+                        LpvmVal::reg("mid_0"),
+                        LpvmVal::IntLit(5),
+                        LpvmVal::IntLit(7),
+                    ],
+                    outputs: vec![TypedReg::new("pay_0", bytes_ty.clone())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "eq_bytes".into(),
+                    inputs: vec![LpvmVal::reg("pay_0"), LpvmVal::bytes(b"PAYLOAD".to_vec())],
+                    outputs: vec![TypedReg::new("ok_0", PlainType::bool_ty())],
+                },
+            ]),
+        )],
+    };
+    verify_module(&valid_mod, &[]).expect("valid slice_bytes module must verify");
+
+    let bad_mod = LpvmModule {
+        procs: vec![LpvmProc::new(
+            "bad_slice",
+            vec![TypedReg::new("b_0", buf_ty.clone())],
+            vec![TypedReg::new("out_0", bytes_ty.clone())],
+            LpvmBody::done(vec![
+                LpvmGoal::PrimOp {
+                    op: "slice_bytes".into(),
+                    inputs: vec![LpvmVal::reg("b_0"), LpvmVal::IntLit(0), LpvmVal::IntLit(1)],
+                    outputs: vec![TypedReg::new("out_0", bytes_ty.clone())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "slice_bytes".into(),
+                    inputs: vec![LpvmVal::bytes(b"AB".to_vec())],
+                    outputs: vec![TypedReg::new("bad_1", bytes_ty.clone())],
+                },
+            ]),
+        )],
+    };
+    let diags = verify_module(&bad_mod, &[]).expect_err("invalid slice_bytes must fail verify");
+    assert_has_diag(&diags, E_LPVM_TYPE_MISMATCH);
+    assert_has_diag(&diags, E_LPVM_ARITY_MISMATCH);
+
+    // 3. Zero-copy nested runtime evaluation + empty slice normalization.
+    let input = RtVal::shared_bytes(b"HEADER_PAYLOAD".iter().map(|&b| i64::from(b)).collect::<Vec<_>>());
+    let (outs, _) = eval_proc(&valid_mod, "nested_slice", vec![input], 32)
+        .expect("nested slice_bytes must evaluate cleanly");
+    assert_eq!(outs, vec![RtVal::Bool(true)]);
+
+    // Direct slice return shares storage when non-empty and drops backing Arc when n == 0.
+    let slice_ret_mod = LpvmModule {
+        procs: vec![LpvmProc::new(
+            "slice_ret",
+            vec![
+                TypedReg::new("pkt_0", bytes_ty.clone()),
+                TypedReg::new("off_0", PlainType::int()),
+                TypedReg::new("n_0", PlainType::int()),
+            ],
+            vec![TypedReg::new("out_0", bytes_ty.clone())],
+            LpvmBody::done(vec![LpvmGoal::PrimOp {
+                op: "slice_bytes".into(),
+                inputs: vec![
+                    LpvmVal::reg("pkt_0"),
+                    LpvmVal::reg("off_0"),
+                    LpvmVal::reg("n_0"),
+                ],
+                outputs: vec![TypedReg::new("out_0", bytes_ty)],
+            }]),
+        )],
+    };
+    verify_module(&slice_ret_mod, &[]).unwrap();
+
+    let pkt = RtVal::shared_bytes(b"LAM\x01\xde\xad".iter().map(|&b| i64::from(b)).collect::<Vec<_>>());
+    let (non_empty, _) = eval_proc(
+        &slice_ret_mod,
+        "slice_ret",
+        vec![pkt.clone(), RtVal::Int(4), RtVal::Int(2)],
+        16,
+    )
+    .unwrap();
+    assert_eq!(non_empty[0].as_frozen_bytes(), Some(&[0xde, 0xad][..]));
+    assert!(non_empty[0]
+        .as_bytes_view()
+        .unwrap()
+        .shares_storage(pkt.as_bytes_view().unwrap()));
+
+    let (empty_out, _) = eval_proc(
+        &slice_ret_mod,
+        "slice_ret",
+        vec![pkt.clone(), RtVal::Int(4), RtVal::Int(0)],
+        16,
+    )
+    .unwrap();
+    assert_eq!(empty_out[0].as_frozen_bytes(), Some(&[][..]));
+    assert!(!empty_out[0]
+        .as_bytes_view()
+        .unwrap()
+        .shares_storage(pkt.as_bytes_view().unwrap()));
+
+    // 4. Overflow-free IndexOutOfBounds checks (off < 0, n < 0, off + n > len, i64::MAX + 1).
+    assert_eq!(
+        eval_proc(
+            &slice_ret_mod,
+            "slice_ret",
+            vec![pkt.clone(), RtVal::Int(-1), RtVal::Int(1)],
+            16,
+        )
+        .unwrap_err(),
+        EvalError::IndexOutOfBounds {
+            proc_name: "slice_ret".into(),
+            op: "slice_bytes".into(),
+            index: -1,
+            len: 6,
+        }
+    );
+    assert_eq!(
+        eval_proc(
+            &slice_ret_mod,
+            "slice_ret",
+            vec![pkt.clone(), RtVal::Int(0), RtVal::Int(-2)],
+            16,
+        )
+        .unwrap_err(),
+        EvalError::IndexOutOfBounds {
+            proc_name: "slice_ret".into(),
+            op: "slice_bytes".into(),
+            index: -2,
+            len: 6,
+        }
+    );
+    assert_eq!(
+        eval_proc(
+            &slice_ret_mod,
+            "slice_ret",
+            vec![pkt.clone(), RtVal::Int(4), RtVal::Int(3)],
+            16,
+        )
+        .unwrap_err(),
+        EvalError::IndexOutOfBounds {
+            proc_name: "slice_ret".into(),
+            op: "slice_bytes".into(),
+            index: 7,
+            len: 6,
+        }
+    );
+    assert_eq!(
+        eval_proc(
+            &slice_ret_mod,
+            "slice_ret",
+            vec![pkt, RtVal::Int(i64::MAX), RtVal::Int(1)],
+            16,
+        )
+        .unwrap_err(),
+        EvalError::IndexOutOfBounds {
+            proc_name: "slice_ret".into(),
+            op: "slice_bytes".into(),
+            index: i64::MAX,
+            len: 6,
+        }
+    );
+    let _ = Span::synthetic("unused");
+}
+
+#[test]
+fn spec008_layer3_host_contract_monitors_pos_and_neg_with_blame_and_precedence() {
+    use std::cell::Cell;
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+
+    use laminar_core::{LinTerm, PosTerm, ProcContracts, RelAtom, Span};
+
+    use crate::{
+        eval_proc_with_host, eval_proc_with_host_contracts, eval_rel_atom_i128,
+        extract_val_measures, frozen_bytes_type, ContractBlame, ContractCheckMode, HostBuf,
+        HostLinearityViolation, HostPurity, HostRegistry, OwnedBuf, PreCallSnapshot, ResTag,
+        SharedBytes, ZipVal, E_FFI_CONTRACT_VIOLATION, E_FFI_LINEAR_VIOLATION,
+    };
+
+    let bytes_ty = frozen_bytes_type();
+    let buf_ty = PlainType::resource("Buf");
+    let int_ty = PlainType::int();
+
+    // 0. ValMeasures & i128 overflow-free RelAtom evaluation (`i64::MAX + 1`).
+    let zip_val = RtVal::Zipper(ZipVal::Next {
+        head: Box::new(RtVal::Int(1)),
+        rest: Box::new(ZipVal::Next {
+            head: Box::new(RtVal::Int(2)),
+            rest: Box::new(ZipVal::Here { tail: vec![] }),
+        }),
+    });
+    assert_eq!(extract_val_measures(&zip_val).depth, Some(2));
+    assert_eq!(
+        extract_val_measures(&RtVal::List(vec![RtVal::Int(1), RtVal::Int(2)])).len,
+        Some(2)
+    );
+    let max_snap = PreCallSnapshot::capture(&[RtVal::Int(i64::MAX)]);
+    let no_wrap_atom = RelAtom {
+        op: CmpOp::Eq,
+        lhs: LinTerm::Base(PosTerm::Var("out_0".into())),
+        rhs: LinTerm::VarOffset {
+            reg: "in_0".into(),
+            offset: 1,
+        },
+    };
+    let (holds, lhs_i128, rhs_i128) =
+        eval_rel_atom_i128(&no_wrap_atom, &max_snap, &[RtVal::Int(i64::MAX)])
+            .expect("i128 evaluation must succeed");
+    assert!(!holds);
+    assert_eq!(lhs_i128, i128::from(i64::MAX));
+    assert_eq!(rhs_i128, i128::from(i64::MAX) + 1);
+
+    // Build shared contract map for POS-01..03 and NEG-01..04.
+    let mut contracts = BTreeMap::new();
+    contracts.insert(
+        "read_u16_be".to_string(),
+        ProcContracts {
+            requires: vec![
+                RelAtom {
+                    op: CmpOp::Le,
+                    lhs: LinTerm::Base(PosTerm::Const(0)),
+                    rhs: LinTerm::Base(PosTerm::Var("in_1".into())),
+                },
+                RelAtom {
+                    op: CmpOp::Le,
+                    lhs: LinTerm::VarOffset {
+                        reg: "in_1".into(),
+                        offset: 2,
+                    },
+                    rhs: LinTerm::Base(PosTerm::Measure {
+                        measure: "len".into(),
+                        reg: "in_0".into(),
+                    }),
+                },
+            ],
+            ensures: vec![
+                RelAtom {
+                    op: CmpOp::Le,
+                    lhs: LinTerm::Base(PosTerm::Const(0)),
+                    rhs: LinTerm::Base(PosTerm::Var("out_0".into())),
+                },
+                RelAtom {
+                    op: CmpOp::Le,
+                    lhs: LinTerm::Base(PosTerm::Var("out_0".into())),
+                    rhs: LinTerm::Base(PosTerm::Const(65535)),
+                },
+            ],
+            decreases: None,
+        },
+    );
+    contracts.insert(
+        "append_varint".to_string(),
+        ProcContracts {
+            requires: vec![RelAtom {
+                op: CmpOp::Le,
+                lhs: LinTerm::Base(PosTerm::Const(0)),
+                rhs: LinTerm::Base(PosTerm::Var("in_1".into())),
+            }],
+            ensures: vec![
+                RelAtom {
+                    op: CmpOp::Le,
+                    lhs: LinTerm::Base(PosTerm::Const(1)),
+                    rhs: LinTerm::Base(PosTerm::Var("out_0".into())),
+                },
+                RelAtom {
+                    op: CmpOp::Le,
+                    lhs: LinTerm::Base(PosTerm::Var("out_0".into())),
+                    rhs: LinTerm::Base(PosTerm::Const(10)),
+                },
+                RelAtom {
+                    op: CmpOp::Le,
+                    lhs: LinTerm::MeasureOffset {
+                        measure: "len".into(),
+                        reg: "in_0".into(),
+                        offset: 1,
+                    },
+                    rhs: LinTerm::Base(PosTerm::Measure {
+                        measure: "len".into(),
+                        reg: "out_1".into(),
+                    }),
+                },
+                RelAtom {
+                    op: CmpOp::Le,
+                    lhs: LinTerm::Base(PosTerm::Measure {
+                        measure: "len".into(),
+                        reg: "out_1".into(),
+                    }),
+                    rhs: LinTerm::MeasureOffset {
+                        measure: "len".into(),
+                        reg: "in_0".into(),
+                        offset: 10,
+                    },
+                },
+            ],
+            decreases: None,
+        },
+    );
+    contracts.insert(
+        "compress_and_freeze".to_string(),
+        ProcContracts {
+            requires: vec![RelAtom {
+                op: CmpOp::Le,
+                lhs: LinTerm::Base(PosTerm::Const(1)),
+                rhs: LinTerm::Base(PosTerm::Measure {
+                    measure: "len".into(),
+                    reg: "in_0".into(),
+                }),
+            }],
+            ensures: vec![
+                RelAtom {
+                    op: CmpOp::Le,
+                    lhs: LinTerm::Base(PosTerm::Const(1)),
+                    rhs: LinTerm::Base(PosTerm::Measure {
+                        measure: "len".into(),
+                        reg: "out_0".into(),
+                    }),
+                },
+                RelAtom {
+                    op: CmpOp::Le,
+                    lhs: LinTerm::Base(PosTerm::Measure {
+                        measure: "len".into(),
+                        reg: "out_0".into(),
+                    }),
+                    rhs: LinTerm::MeasureOffset {
+                        measure: "len".into(),
+                        reg: "in_0".into(),
+                        offset: 8,
+                    },
+                },
+            ],
+            decreases: None,
+        },
+    );
+    contracts.insert(
+        "append_u32_be".to_string(),
+        ProcContracts {
+            requires: vec![],
+            ensures: vec![
+                RelAtom {
+                    op: CmpOp::Eq,
+                    lhs: LinTerm::Base(PosTerm::Var("out_0".into())),
+                    rhs: LinTerm::Base(PosTerm::Const(4)),
+                },
+                RelAtom {
+                    op: CmpOp::Eq,
+                    lhs: LinTerm::Base(PosTerm::Measure {
+                        measure: "len".into(),
+                        reg: "out_1".into(),
+                    }),
+                    rhs: LinTerm::MeasureOffset {
+                        measure: "len".into(),
+                        reg: "in_0".into(),
+                        offset: 4,
+                    },
+                },
+            ],
+            decreases: None,
+        },
+    );
+    contracts.insert(
+        "buggy_consume_and_score".to_string(),
+        ProcContracts {
+            requires: vec![],
+            ensures: vec![RelAtom {
+                op: CmpOp::Le,
+                lhs: LinTerm::Base(PosTerm::Const(1)),
+                rhs: LinTerm::Base(PosTerm::Var("out_0".into())),
+            }],
+            decreases: None,
+        },
+    );
+
+    let read_u16_called = Rc::new(Cell::new(false));
+    let read_u16_called_cl = Rc::clone(&read_u16_called);
+    let return_bad_u16 = Rc::new(Cell::new(false));
+    let return_bad_u16_cl = Rc::clone(&return_bad_u16);
+
+    let mut host = HostRegistry::new();
+    host.register_raw(
+        ExternSig::new(
+            "read_u16_be",
+            vec![bytes_ty.clone(), int_ty.clone()],
+            vec![int_ty.clone()],
+        ),
+        HostPurity::EffectRoot,
+        move |_ctx, args| {
+            read_u16_called_cl.set(true);
+            if return_bad_u16_cl.get() {
+                return Ok(vec![RtVal::Int(-1)]);
+            }
+            let pkt = args[0].as_frozen_bytes().unwrap();
+            let off = match args[1] {
+                RtVal::Int(n) => n as usize,
+                _ => unreachable!(),
+            };
+            let val = ((pkt[off] & 0xFF) << 8) | (pkt[off + 1] & 0xFF);
+            Ok(vec![RtVal::Int(val)])
+        },
+    )
+    .unwrap();
+
+    host.register_raw(
+        ExternSig::new(
+            "append_varint",
+            vec![buf_ty.clone(), int_ty.clone()],
+            vec![int_ty.clone(), buf_ty.clone()],
+        ),
+        HostPurity::EffectRoot,
+        |_ctx, mut args| {
+            let x = match args.pop().unwrap() {
+                RtVal::Int(v) => v as u64,
+                _ => unreachable!(),
+            };
+            let (id, mut data) = match args.pop().unwrap() {
+                RtVal::Buf { id, data } => (id, data),
+                _ => unreachable!(),
+            };
+            let mut hb = HostBuf::new(id, &mut data);
+            let mut rem = x;
+            let mut written = 0i64;
+            loop {
+                let byte = (rem & 0x7F) as i64;
+                rem >>= 7;
+                if rem == 0 {
+                    hb.as_mut_vec().push(byte);
+                    written += 1;
+                    break;
+                }
+                hb.as_mut_vec().push(byte | 0x80);
+                written += 1;
+            }
+            Ok(vec![RtVal::Int(written), RtVal::Buf { id, data }])
+        },
+    )
+    .unwrap();
+
+    host.register_raw(
+        ExternSig::new(
+            "compress_and_freeze",
+            vec![buf_ty.clone()],
+            vec![bytes_ty.clone()],
+        ),
+        HostPurity::EffectRoot,
+        |ctx, mut args| {
+            let (id, data) = match args.pop().unwrap() {
+                RtVal::Buf { id, data } => (id, data),
+                _ => unreachable!(),
+            };
+            let raw = ctx.consume_buf(OwnedBuf { id, data });
+            let compressed = SharedBytes::from_words(vec![raw.len() as i64, raw[0]]);
+            Ok(vec![compressed.into_rtval()])
+        },
+    )
+    .unwrap();
+
+    host.register_raw(
+        ExternSig::new(
+            "append_u32_be",
+            vec![buf_ty.clone(), int_ty.clone()],
+            vec![int_ty.clone(), buf_ty.clone()],
+        ),
+        HostPurity::EffectRoot,
+        |_ctx, mut args| {
+            let _x = args.pop().unwrap();
+            let (id, mut data) = match args.pop().unwrap() {
+                RtVal::Buf { id, data } => (id, data),
+                _ => unreachable!(),
+            };
+            // Bug: pushes only 2 words instead of 4, while returning 4.
+            data.push(0);
+            data.push(1);
+            Ok(vec![RtVal::Int(4), RtVal::Buf { id, data }])
+        },
+    )
+    .unwrap();
+
+    host.register_raw(
+        ExternSig::new(
+            "buggy_consume_and_score",
+            vec![buf_ty.clone()],
+            vec![int_ty.clone()],
+        ),
+        HostPurity::EffectRoot,
+        |_ctx, _args| {
+            // Drops `Buf` without `ctx.consume_buf` AND returns -5 (violating `1 <= out_0`).
+            Ok(vec![RtVal::Int(-5)])
+        },
+    )
+    .unwrap();
+
+    // POS-01: `read_u16_be(b"\x01\xbb", 0)` -> `443` under `EnsuresOnly`.
+    let pos01_mod = LpvmModule {
+        procs: vec![LpvmProc::new(
+            "parse_port",
+            vec![
+                TypedReg::new("pkt_0", bytes_ty.clone()),
+                TypedReg::new("off_0", int_ty.clone()),
+            ],
+            vec![TypedReg::new("port_0", int_ty.clone())],
+            LpvmBody::done(vec![LpvmGoal::Call {
+                callee: "read_u16_be".into(),
+                inputs: vec![LpvmVal::reg("pkt_0"), LpvmVal::reg("off_0")],
+                outputs: vec![TypedReg::new("port_0", int_ty.clone())],
+            }]),
+        )],
+    };
+    let pkt_2b = RtVal::shared_bytes(vec![0x01, 0xbb]);
+    let (outs01, _) = eval_proc_with_host_contracts(
+        &pos01_mod,
+        "parse_port",
+        vec![pkt_2b.clone(), RtVal::Int(0)],
+        32,
+        &mut host,
+        &contracts,
+        ContractCheckMode::EnsuresOnly,
+    )
+    .expect("POS-01 read_u16_be must pass ensures");
+    assert_eq!(outs01, vec![RtVal::Int(443)]);
+
+    // POS-02: `append_varint` in-place `Buf / Buf` mutation verified against `PreCallSnapshot`.
+    let pos02_mod = LpvmModule {
+        procs: vec![LpvmProc::new(
+            "frame_with_varint",
+            vec![
+                TypedReg::new("b_0", buf_ty.clone()),
+                TypedReg::new("x_0", int_ty.clone()),
+            ],
+            vec![TypedReg::new("out_0", bytes_ty.clone())],
+            LpvmBody::done(vec![
+                LpvmGoal::Call {
+                    callee: "append_varint".into(),
+                    inputs: vec![LpvmVal::reg("b_0"), LpvmVal::reg("x_0")],
+                    outputs: vec![
+                        TypedReg::new("written_0", int_ty.clone()),
+                        TypedReg::new("b_1", buf_ty.clone()),
+                    ],
+                },
+                LpvmGoal::PrimOp {
+                    op: "freeze_buf".into(),
+                    inputs: vec![LpvmVal::reg("b_1")],
+                    outputs: vec![TypedReg::new("out_0", bytes_ty.clone())],
+                },
+            ]),
+        )],
+    };
+    let (outs02, trace02) = eval_proc_with_host_contracts(
+        &pos02_mod,
+        "frame_with_varint",
+        vec![RtVal::buf(1, vec![0xAA, 0xBB, 0xCC]), RtVal::Int(300)],
+        32,
+        &mut host,
+        &contracts,
+        ContractCheckMode::RequiresAndEnsures,
+    )
+    .expect("POS-02 append_varint must pass PreCallSnapshot lens ensures");
+    assert_eq!(
+        outs02[0].as_frozen_bytes(),
+        Some(&[0xAA, 0xBB, 0xCC, 0xAC, 0x02][..])
+    );
+    assert_eq!(trace02.frozen_bufs, vec![1]);
+    assert!(trace02.live_bufs.is_empty());
+
+    // POS-03: `compress_and_freeze` consumes `Buf#1`, yet `PreCallSnapshot` preserves `len(in_0) = 4`.
+    let pos03_mod = LpvmModule {
+        procs: vec![LpvmProc::new(
+            "compress_packet",
+            vec![TypedReg::new("b_0", buf_ty.clone())],
+            vec![TypedReg::new("out_0", bytes_ty.clone())],
+            LpvmBody::done(vec![LpvmGoal::Call {
+                callee: "compress_and_freeze".into(),
+                inputs: vec![LpvmVal::reg("b_0")],
+                outputs: vec![TypedReg::new("out_0", bytes_ty)],
+            }]),
+        )],
+    };
+    let (outs03, trace03) = eval_proc_with_host_contracts(
+        &pos03_mod,
+        "compress_packet",
+        vec![RtVal::buf(1, vec![10, 10, 10, 10])],
+        32,
+        &mut host,
+        &contracts,
+        ContractCheckMode::EnsuresOnly,
+    )
+    .expect("POS-03 compress_and_freeze must pass post-consumption ensures");
+    assert_eq!(outs03[0].as_frozen_bytes(), Some(&[4, 10][..]));
+    assert_eq!(trace03.freed_bufs, vec![1]);
+    assert!(trace03.live_bufs.is_empty());
+
+    // NEG-01: Buggy host scalar return `-1` triggers `E-FFI-CONTRACT-VIOLATION` (`ContractBlame::Host`).
+    return_bad_u16.set(true);
+    let err_neg01 = eval_proc_with_host_contracts(
+        &pos01_mod,
+        "parse_port",
+        vec![pkt_2b, RtVal::Int(0)],
+        32,
+        &mut host,
+        &contracts,
+        ContractCheckMode::EnsuresOnly,
+    )
+    .unwrap_err();
+    match &err_neg01 {
+        EvalError::HostContractViolation(v) => {
+            assert_eq!(v.proc_name, "parse_port");
+            assert_eq!(v.extern_name, "read_u16_be");
+            assert_eq!(v.blame, ContractBlame::Host);
+            assert_eq!((v.lhs_val, v.rhs_val), (0, -1));
+            assert_eq!(v.witness, "len(in_0) = 2, in_1 = 0, out_0 = -1");
+        }
+        other => panic!("expected HostContractViolation, got {other:?}"),
+    }
+    let diag01 = err_neg01
+        .to_ffi_diagnostic(Span::point("bad_scalar_return.lam", 1, 1))
+        .expect("HostContractViolation must render Diagnostic");
+    assert_eq!(diag01.code, E_FFI_CONTRACT_VIOLATION);
+    assert!(diag01.format_block().contains("len(in_0) = 2, in_1 = 0, out_0 = -1"));
+    assert!(!diag01.to_json_line().contains('\n'));
+    return_bad_u16.set(false);
+
+    // NEG-02: Buggy `Buf / Buf` lens pushes 2 words instead of 4 (`5 == 7` is false).
+    let neg02_mod = LpvmModule {
+        procs: vec![LpvmProc::new(
+            "encode_into",
+            vec![
+                TypedReg::new("b_0", buf_ty.clone()),
+                TypedReg::new("x_0", int_ty.clone()),
+            ],
+            vec![TypedReg::new("b_1", buf_ty.clone())],
+            LpvmBody::done(vec![LpvmGoal::Call {
+                callee: "append_u32_be".into(),
+                inputs: vec![LpvmVal::reg("b_0"), LpvmVal::reg("x_0")],
+                outputs: vec![
+                    TypedReg::new("n_0", int_ty.clone()),
+                    TypedReg::new("b_1", buf_ty.clone()),
+                ],
+            }]),
+        )],
+    };
+    let err_neg02 = eval_proc_with_host_contracts(
+        &neg02_mod,
+        "encode_into",
+        vec![RtVal::buf(1, vec![1, 2, 3]), RtVal::Int(300)],
+        32,
+        &mut host,
+        &contracts,
+        ContractCheckMode::EnsuresOnly,
+    )
+    .unwrap_err();
+    match &err_neg02 {
+        EvalError::HostContractViolation(v) => {
+            assert_eq!(v.blame, ContractBlame::Host);
+            assert_eq!((v.lhs_val, v.rhs_val), (5, 7));
+            assert_eq!(v.witness, "len(in_0) = 3, in_1 = 300, out_0 = 4, len(out_1) = 5");
+        }
+        other => panic!("expected HostContractViolation, got {other:?}"),
+    }
+
+    // NEG-03: Layer-2 `E-FFI-LINEAR-VIOLATION` takes precedence over Layer-3 `E-FFI-CONTRACT-VIOLATION`.
+    let neg03_mod = LpvmModule {
+        procs: vec![LpvmProc::new(
+            "run_buggy",
+            vec![TypedReg::new("b_0", buf_ty)],
+            vec![TypedReg::new("n_0", int_ty)],
+            LpvmBody::done(vec![LpvmGoal::Call {
+                callee: "buggy_consume_and_score".into(),
+                inputs: vec![LpvmVal::reg("b_0")],
+                outputs: vec![TypedReg::new("n_0", PlainType::int())],
+            }]),
+        )],
+    };
+    let err_neg03 = eval_proc_with_host_contracts(
+        &neg03_mod,
+        "run_buggy",
+        vec![RtVal::buf(1, vec![7])],
+        32,
+        &mut host,
+        &contracts,
+        ContractCheckMode::EnsuresOnly,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err_neg03,
+        EvalError::HostLinearityViolation {
+            proc_name: "run_buggy".into(),
+            extern_name: "buggy_consume_and_score".into(),
+            violation: HostLinearityViolation::LeakedInput {
+                res: ResTag::Buf,
+                id: 1,
+            },
+        }
+    );
+    assert_eq!(
+        err_neg03
+            .to_ffi_diagnostic(Span::point("drop.lam", 1, 1))
+            .unwrap()
+            .code,
+        E_FFI_LINEAR_VIOLATION
+    );
+
+    // NEG-04: `RequiresAndEnsures` catches caller `requires` violation BEFORE `host.invoke` runs.
+    read_u16_called.set(false);
+    let err_neg04 = eval_proc_with_host_contracts(
+        &pos01_mod,
+        "parse_port",
+        vec![
+            RtVal::shared_bytes(vec![i64::from(b'H'), i64::from(b'I')]),
+            RtVal::Int(10),
+        ],
+        32,
+        &mut host,
+        &contracts,
+        ContractCheckMode::RequiresAndEnsures,
+    )
+    .unwrap_err();
+    assert!(!read_u16_called.get(), "host callback must not run on requires violation");
+    match &err_neg04 {
+        EvalError::HostContractViolation(v) => {
+            assert_eq!(v.proc_name, "parse_port");
+            assert_eq!(v.extern_name, "read_u16_be");
+            assert_eq!(v.blame, ContractBlame::Caller);
+            assert_eq!((v.lhs_val, v.rhs_val), (12, 2));
+            assert_eq!(v.witness, "len(in_0) = 2, in_1 = 10");
+        }
+        other => panic!("expected caller HostContractViolation, got {other:?}"),
+    }
+    let diag04 = err_neg04
+        .to_ffi_diagnostic(Span::point("unverified_caller.lam", 5, 1))
+        .unwrap();
+    assert_eq!(diag04.code, E_FFI_CONTRACT_VIOLATION);
+    assert!(diag04.format_block().contains("Unverified caller `parse_port` violated precondition"));
+
+    // Verify `HostRegistry::attach_contracts` + `ContractCheckMode::Disabled` + `eval_proc_with_host`.
+    host.attach_contracts(&contracts);
+    assert!(host.contract_for("read_u16_be").is_some());
+    assert_eq!(host.contract_mode(), ContractCheckMode::EnsuresOnly);
+    host.set_contract_mode(ContractCheckMode::Disabled);
+    return_bad_u16.set(true);
+    let (disabled_outs, _) = eval_proc_with_host(
+        &pos01_mod,
+        "parse_port",
+        vec![
+            RtVal::shared_bytes(vec![i64::from(b'H'), i64::from(b'I')]),
+            RtVal::Int(10),
+        ],
+        32,
+        &mut host,
+    )
+    .expect("Disabled mode skips both requires and ensures");
+    assert_eq!(disabled_outs, vec![RtVal::Int(-1)]);
 }

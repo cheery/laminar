@@ -352,6 +352,7 @@ pub(crate) fn elaborate_linked_surface(
         lowered_reactors.push(ReactorDecl {
             name: r_surf.name.clone(),
             state: state_decl,
+            decreases: None,
             inputs: r_surf.inputs.clone(),
             outputs: r_surf.outputs.clone(),
             actions: r_surf.actions.clone(),

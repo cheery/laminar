@@ -1,19 +1,169 @@
 //! Deterministic zero-backtracking `LPVM_L` evaluator with dynamic linear-resource
 //! lifecycle tracking (`specs/001-flow-to-lpvm.md` §2, `T02`, and `T05`).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::ops::Deref;
+use std::sync::{Arc, OnceLock};
 
 use laminar_core::{
     CmpOp, Diagnostic, LpvmBody, LpvmEnd, LpvmGoal, LpvmModule, LpvmProc, LpvmVal, PlainType,
-    ScalarType, Span, TypedReg,
+    ProcContracts, RelAtom, ScalarType, Span, TypedReg,
 };
 
 use crate::host::{
-    extract_capabilities, invoke_host_checked, HostLinearityViolation, HostRegistry, ResTag,
-    E_FFI_TYPE_MISMATCH,
+    extract_capabilities, invoke_host_checked, ContractBlame, ContractCheckMode,
+    HostLinearityViolation, HostRegistry, ResTag, E_FFI_CONTRACT_VIOLATION, E_FFI_TYPE_MISMATCH,
 };
 use crate::prim::{is_builtin_prim, is_handle_resource, list_elem_type, zipper_elem_type};
+
+/// Immutable `O(1)` zero-copy window over a shared `!Bytes` payload (`specs/009-bytes-slicing.md` §1).
+///
+/// Enforces `offset <= storage.len() && offset + len <= storage.len()` and normalizes
+/// zero-length views to [`BytesView::empty`] so empty sub-slices retain zero heap backing memory.
+#[derive(Clone, Debug)]
+pub struct BytesView {
+    storage: Arc<[i64]>,
+    offset: usize,
+    len: usize,
+}
+
+impl BytesView {
+    /// Returns the canonical zero-length view retaining zero heap backing storage.
+    pub fn empty() -> Self {
+        static EMPTY: OnceLock<Arc<[i64]>> = OnceLock::new();
+        let storage = Arc::clone(EMPTY.get_or_init(|| Arc::from([])));
+        Self {
+            storage,
+            offset: 0,
+            len: 0,
+        }
+    }
+
+    /// Constructs a [`BytesView`] from an owned vector of 64-bit word elements.
+    /// Empty vectors normalize to [`BytesView::empty`].
+    pub fn from_vec(data: Vec<i64>) -> Self {
+        if data.is_empty() {
+            return Self::empty();
+        }
+        let len = data.len();
+        Self {
+            storage: Arc::from(data),
+            offset: 0,
+            len,
+        }
+    }
+
+    /// Constructs a [`BytesView`] from unsigned octets (`0..=255`).
+    /// Empty slices normalize to [`BytesView::empty`].
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        if bytes.is_empty() {
+            return Self::empty();
+        }
+        Self::from_vec(bytes.iter().map(|&b| i64::from(b)).collect())
+    }
+
+    /// Number of word elements in this logical slice.
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` iff this slice has zero elements.
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Projects the logical sub-slice without copying (`#![forbid(unsafe_code)]`).
+    pub fn as_slice(&self) -> &[i64] {
+        &self.storage[self.offset..self.offset + self.len]
+    }
+
+    /// Copies the logical slice into a fresh `Vec<i64>`.
+    pub fn to_vec(&self) -> Vec<i64> {
+        self.as_slice().to_vec()
+    }
+
+    /// Attempts to carve an `O(1)` flat sub-slice `[off .. off + n)` without arithmetic overflow.
+    /// Returns `None` if `off + n > self.len()`, or [`BytesView::empty`] when `n == 0`.
+    pub fn try_subslice(&self, off: usize, n: usize) -> Option<Self> {
+        let end = off.checked_add(n)?;
+        if end > self.len {
+            return None;
+        }
+        if n == 0 {
+            return Some(Self::empty());
+        }
+        Some(Self {
+            storage: Arc::clone(&self.storage),
+            offset: self.offset + off,
+            len: n,
+        })
+    }
+
+    /// Carves an `O(1)` flat sub-slice `[off .. off + n)`.
+    ///
+    /// Panics if `off + n > self.len()`; callers should bounds-check beforehand or use
+    /// [`BytesView::try_subslice`].
+    pub fn subslice(&self, off: usize, n: usize) -> Self {
+        self.try_subslice(off, n)
+            .expect("BytesView::subslice bounds checked by caller")
+    }
+
+    /// Returns `true` iff `self` and `other` reference the same underlying `Arc<[i64]>` allocation.
+    pub fn shares_storage(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.storage, &other.storage)
+    }
+}
+
+impl Default for BytesView {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl PartialEq for BytesView {
+    fn eq(&self, other: &Self) -> bool {
+        (Arc::ptr_eq(&self.storage, &other.storage)
+            && self.offset == other.offset
+            && self.len == other.len)
+            || self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for BytesView {}
+
+impl Hash for BytesView {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
+
+impl Deref for BytesView {
+    type Target = [i64];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[i64]> for BytesView {
+    fn as_ref(&self) -> &[i64] {
+        self.as_slice()
+    }
+}
+
+impl From<Vec<i64>> for BytesView {
+    fn from(data: Vec<i64>) -> Self {
+        Self::from_vec(data)
+    }
+}
+
+impl From<&[u8]> for BytesView {
+    fn from(bytes: &[u8]) -> Self {
+        Self::from_bytes(bytes)
+    }
+}
 
 /// First-order algebraic list zipper runtime node (`ZipNth = ZHere(List(A)) | ZNext(A, ZipNth)`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,8 +192,8 @@ pub enum RtVal {
     Inr(Option<Box<RtVal>>),
     /// Unrestricted shared modality (`!A`).
     Shared(Box<RtVal>),
-    /// Immutable payload backing `!Bytes` after `freeze_buf`.
-    Bytes(Vec<i64>),
+    /// Immutable zero-copy slice payload backing `!Bytes`.
+    Bytes(BytesView),
     /// Linear mutable word buffer (`Buf`) tracked by unique runtime `id`.
     Buf { id: u64, data: Vec<i64> },
     /// Linear open resource handle (`Handle` / `OpenHandle`) tracked by unique runtime `id`.
@@ -77,16 +227,26 @@ impl RtVal {
         }
     }
 
-    /// Constructs `!Bytes` (`Shared(Bytes(data))`).
+    /// Constructs `!Bytes` (`Shared(Bytes(BytesView))`).
     pub fn shared_bytes(data: impl Into<Vec<i64>>) -> Self {
-        Self::Shared(Box::new(Self::Bytes(data.into())))
+        Self::shared_bytes_view(BytesView::from_vec(data.into()))
+    }
+
+    /// Constructs `!Bytes` directly from a zero-copy [`BytesView`].
+    pub fn shared_bytes_view(view: BytesView) -> Self {
+        Self::Shared(Box::new(Self::Bytes(view)))
     }
 
     /// Extracts the frozen slice from a `!Bytes` value (`Shared(Bytes(..))`).
     pub fn as_frozen_bytes(&self) -> Option<&[i64]> {
+        self.as_bytes_view().map(BytesView::as_slice)
+    }
+
+    /// Extracts the underlying zero-copy [`BytesView`] from a `!Bytes` value.
+    pub fn as_bytes_view(&self) -> Option<&BytesView> {
         match self {
             Self::Shared(inner) => match inner.as_ref() {
-                Self::Bytes(data) => Some(data.as_slice()),
+                Self::Bytes(view) => Some(view),
                 _ => None,
             },
             _ => None,
@@ -449,6 +609,20 @@ impl ExecState {
     }
 }
 
+/// Detailed witness payload for a Layer-3 host boundary contract failure
+/// (`specs/008-host-contract-monitors.md` §3 & §4), boxed inside [`EvalError`] so
+/// `Result<_, EvalError>` stays compact without lint suppressions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostContractViolation {
+    pub proc_name: String,
+    pub extern_name: String,
+    pub blame: ContractBlame,
+    pub atom: RelAtom,
+    pub lhs_val: i128,
+    pub rhs_val: i128,
+    pub witness: String,
+}
+
 /// Runtime error returned by [`eval_proc`] when execution faults or violates dynamic sanity invariants.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EvalError {
@@ -542,6 +716,7 @@ pub enum EvalError {
         extern_name: String,
         violation: HostLinearityViolation,
     },
+    HostContractViolation(Box<HostContractViolation>),
 }
 
 impl fmt::Display for EvalError {
@@ -647,13 +822,46 @@ impl fmt::Display for EvalError {
                 "[{}] host callback `{extern_name}` in `{proc_name}` {violation}",
                 crate::host::E_FFI_LINEAR_VIOLATION
             ),
+            Self::HostContractViolation(v) => {
+                let HostContractViolation {
+                    proc_name,
+                    extern_name,
+                    blame,
+                    atom,
+                    lhs_val,
+                    rhs_val,
+                    witness,
+                } = v.as_ref();
+                let atom_str = fmt_rel_atom_infix(atom);
+                let kind = match blame {
+                    ContractBlame::Host => "postcondition",
+                    ContractBlame::Caller => "precondition",
+                };
+                if witness.is_empty() {
+                    write!(
+                        f,
+                        "[{E_FFI_CONTRACT_VIOLATION}] ({blame}) `{extern_name}` in `{proc_name}` violated {kind} `{atom_str}` (`{lhs_val} {} {rhs_val}` is false)",
+                        atom.op
+                    )
+                } else {
+                    write!(
+                        f,
+                        "[{E_FFI_CONTRACT_VIOLATION}] ({blame}) `{extern_name}` in `{proc_name}` violated {kind} `{atom_str}` (`{lhs_val} {} {rhs_val}` is false; witness: `{witness}`)",
+                        atom.op
+                    )
+                }
+            }
         }
     }
 }
 
+fn fmt_rel_atom_infix(atom: &RelAtom) -> String {
+    format!("{} {} {}", atom.lhs, atom.op, atom.rhs)
+}
+
 impl EvalError {
     /// Renders host-boundary [`EvalError`] variants (`E-FFI-LINEAR-VIOLATION`,
-    /// `E-FFI-TYPE-MISMATCH`) into canonical structured [`Diagnostic`]s.
+    /// `E-FFI-TYPE-MISMATCH`, `E-FFI-CONTRACT-VIOLATION`) into canonical structured [`Diagnostic`]s.
     pub fn to_ffi_diagnostic(&self, span: Span) -> Option<Diagnostic> {
         match self {
             Self::HostLinearityViolation {
@@ -675,6 +883,65 @@ impl EvalError {
                     "Return values from `{extern_name}` matching its registered `ExternSig` ground types"
                 )),
             ),
+            Self::HostContractViolation(v) => {
+                let HostContractViolation {
+                    proc_name,
+                    extern_name,
+                    blame,
+                    atom,
+                    lhs_val,
+                    rhs_val,
+                    witness,
+                } = v.as_ref();
+                let atom_str = fmt_rel_atom_infix(atom);
+                let witness_suffix = if witness.is_empty() {
+                    String::new()
+                } else {
+                    format!("; witness: `{witness}`")
+                };
+                match blame {
+                    ContractBlame::Host => Some(
+                        Diagnostic::new(
+                            E_FFI_CONTRACT_VIOLATION,
+                            span,
+                            format!(
+                                "Host callback `{extern_name}` invoked from `{proc_name}` falsified postcondition `{atom_str}` (`{lhs_val} {} {rhs_val}` is false{witness_suffix}).",
+                                atom.op
+                            ),
+                        )
+                        .with_repairs([
+                            format!(
+                                "Fix the registered Rust host callback for `{extern_name}` so its return values and buffer mutations satisfy `{atom_str}`"
+                            ),
+                            format!(
+                                "weaken or correct `ensures` on `extern proc {extern_name}` and re-run `laminar verify`"
+                            ),
+                        ])
+                        .with_blind_spot(
+                            "Monitors `Oct_≠` scalar/measure postconditions upon callback return; does not verify bit-level functional correctness or undo external OS side effects committed before return.",
+                        ),
+                    ),
+                    ContractBlame::Caller => Some(
+                        Diagnostic::new(
+                            E_FFI_CONTRACT_VIOLATION,
+                            span,
+                            format!(
+                                "Unverified caller `{proc_name}` violated precondition `{atom_str}` before calling `{extern_name}` (`{lhs_val} {} {rhs_val}` is false{witness_suffix}).",
+                                atom.op
+                            ),
+                        )
+                        .with_repairs([
+                            "Compile and verify with `laminar verify` (`CompileOptions::new()`) so Stage 4 `Oct_≠` proves preconditions statically".to_string(),
+                            format!(
+                                "guard the call in `{proc_name}` (or fix the entry arguments) to satisfy `{atom_str}` before calling `{extern_name}`"
+                            ),
+                        ])
+                        .with_blind_spot(
+                            "Dynamic entry precondition checks guard unverified execution paths when Stage 4 is disabled, but catch violations only on executed traces rather than all paths.",
+                        ),
+                    ),
+                }
+            }
             _ => None,
         }
     }
@@ -751,9 +1018,7 @@ impl Frame {
         match val {
             LpvmVal::IntLit(n) => Ok(RtVal::Int(*n)),
             LpvmVal::BoolLit(b) => Ok(RtVal::Bool(*b)),
-            LpvmVal::Bytes(bytes) => Ok(RtVal::shared_bytes(
-                bytes.iter().map(|&b| i64::from(b)).collect::<Vec<_>>(),
-            )),
+            LpvmVal::Bytes(bytes) => Ok(RtVal::shared_bytes_view(BytesView::from_bytes(bytes))),
             LpvmVal::Reg(name) => self.consume_reg(name),
         }
     }
@@ -837,6 +1102,33 @@ pub fn eval_proc_with_host(
     Ok((outputs, state.into_trace()))
 }
 
+/// Evaluates `entry_name(args)` in `module` with capability-safe host bindings from `host`
+/// and explicit Layer-3 `extern proc` relational contracts (`specs/008-host-contract-monitors.md`).
+pub fn eval_proc_with_host_contracts(
+    module: &LpvmModule,
+    entry_name: &str,
+    args: Vec<RtVal>,
+    step_budget: usize,
+    host: &mut HostRegistry,
+    extern_contracts: &BTreeMap<String, ProcContracts>,
+    mode: ContractCheckMode,
+) -> Result<(Vec<RtVal>, ExecTrace), EvalError> {
+    let mut state = ExecState::new(step_budget);
+    for arg in &args {
+        state.register_entry_val(arg)?;
+    }
+    let outputs = eval_proc_in_state_with_contracts(
+        module,
+        entry_name,
+        args,
+        &mut state,
+        Some(host),
+        extern_contracts,
+        mode,
+    )?;
+    Ok((outputs, state.into_trace()))
+}
+
 /// Evaluates `entry_name(args)` against an existing [`ExecState`] (registering any
 /// newly supplied linear IDs not already live in `state`), enabling persistent
 /// multi-tag reactor execution across shared resource ledgers.
@@ -845,7 +1137,41 @@ pub fn eval_proc_in_state(
     entry_name: &str,
     args: Vec<RtVal>,
     state: &mut ExecState,
+    host: Option<&mut HostRegistry>,
+) -> Result<Vec<RtVal>, EvalError> {
+    eval_proc_in_state_inner(module, entry_name, args, state, host, None, None)
+}
+
+/// Evaluates `entry_name(args)` against an existing [`ExecState`] with explicit Layer-3
+/// `extern proc` relational contracts (`specs/008-host-contract-monitors.md` §2.3).
+pub fn eval_proc_in_state_with_contracts(
+    module: &LpvmModule,
+    entry_name: &str,
+    args: Vec<RtVal>,
+    state: &mut ExecState,
+    host: Option<&mut HostRegistry>,
+    extern_contracts: &BTreeMap<String, ProcContracts>,
+    mode: ContractCheckMode,
+) -> Result<Vec<RtVal>, EvalError> {
+    eval_proc_in_state_inner(
+        module,
+        entry_name,
+        args,
+        state,
+        host,
+        Some(extern_contracts),
+        Some(mode),
+    )
+}
+
+fn eval_proc_in_state_inner(
+    module: &LpvmModule,
+    entry_name: &str,
+    args: Vec<RtVal>,
+    state: &mut ExecState,
     mut host: Option<&mut HostRegistry>,
+    override_contracts: Option<&BTreeMap<String, ProcContracts>>,
+    override_mode: Option<ContractCheckMode>,
 ) -> Result<Vec<RtVal>, EvalError> {
     let mut proc_table = HashMap::with_capacity(module.procs.len());
     for proc_ir in &module.procs {
@@ -869,7 +1195,15 @@ pub fn eval_proc_in_state(
         });
     }
 
-    exec_call(entry_proc, args, &proc_table, state, &mut host)
+    exec_call(
+        entry_proc,
+        args,
+        &proc_table,
+        state,
+        &mut host,
+        override_contracts,
+        override_mode,
+    )
 }
 
 fn exec_call(
@@ -878,6 +1212,8 @@ fn exec_call(
     proc_table: &HashMap<&str, &LpvmProc>,
     state: &mut ExecState,
     host: &mut Option<&mut HostRegistry>,
+    override_contracts: Option<&BTreeMap<String, ProcContracts>>,
+    override_mode: Option<ContractCheckMode>,
 ) -> Result<Vec<RtVal>, EvalError> {
     if args.len() != proc_ir.inputs.len() {
         return Err(EvalError::ArityMismatch {
@@ -899,7 +1235,15 @@ fn exec_call(
     loop {
         for goal in &curr_body.goals {
             state.charge_step()?;
-            exec_goal(goal, &mut frame, proc_table, state, host)?;
+            exec_goal(
+                goal,
+                &mut frame,
+                proc_table,
+                state,
+                host,
+                override_contracts,
+                override_mode,
+            )?;
         }
 
         match &curr_body.end {
@@ -951,6 +1295,8 @@ fn exec_goal(
     proc_table: &HashMap<&str, &LpvmProc>,
     state: &mut ExecState,
     host: &mut Option<&mut HostRegistry>,
+    override_contracts: Option<&BTreeMap<String, ProcContracts>>,
+    override_mode: Option<ContractCheckMode>,
 ) -> Result<(), EvalError> {
     match goal {
         LpvmGoal::PrimOp {
@@ -965,9 +1311,15 @@ fn exec_goal(
                 for inp in inputs {
                     call_args.push(frame.eval_val(inp)?);
                 }
-                if let Some(ret_vals) =
-                    invoke_host_checked(&frame.proc_name, op, call_args, state, h)?
-                {
+                if let Some(ret_vals) = invoke_host_checked(
+                    &frame.proc_name,
+                    op,
+                    call_args,
+                    state,
+                    h,
+                    override_contracts,
+                    override_mode,
+                )? {
                     for (out_reg, val) in outputs.iter().zip(ret_vals) {
                         frame.bind(out_reg, val)?;
                     }
@@ -1000,7 +1352,15 @@ fn exec_goal(
                 for inp in inputs {
                     call_args.push(frame.eval_val(inp)?);
                 }
-                let ret_vals = exec_call(callee_proc, call_args, proc_table, state, host)?;
+                let ret_vals = exec_call(
+                    callee_proc,
+                    call_args,
+                    proc_table,
+                    state,
+                    host,
+                    override_contracts,
+                    override_mode,
+                )?;
                 for (out_reg, val) in outputs.iter().zip(ret_vals) {
                     frame.bind(out_reg, val)?;
                 }
@@ -1026,9 +1386,16 @@ fn exec_goal(
                     for inp in inputs {
                         call_args.push(frame.eval_val(inp)?);
                     }
-                    let ret_vals =
-                        invoke_host_checked(&frame.proc_name, callee, call_args, state, h)?
-                            .expect("checked `contains`");
+                    let ret_vals = invoke_host_checked(
+                        &frame.proc_name,
+                        callee,
+                        call_args,
+                        state,
+                        h,
+                        override_contracts,
+                        override_mode,
+                    )?
+                    .expect("checked `contains`");
                     for (out_reg, val) in outputs.iter().zip(ret_vals) {
                         frame.bind(out_reg, val)?;
                     }
@@ -1217,17 +1584,17 @@ fn exec_prim(
         }
         "const_bytes" => {
             require_arity(1, 1)?;
-            let bytes = eval_shared_bytes(frame, &inputs[0], op)?;
-            frame.bind(&outputs[0], RtVal::shared_bytes(bytes))
+            let bytes = eval_shared_bytes_view(frame, &inputs[0], op)?;
+            frame.bind(&outputs[0], RtVal::shared_bytes_view(bytes))
         }
         "len_bytes" => {
             require_arity(1, 1)?;
-            let bytes = eval_shared_bytes(frame, &inputs[0], op)?;
+            let bytes = eval_shared_bytes_view(frame, &inputs[0], op)?;
             frame.bind(&outputs[0], RtVal::Int(bytes.len() as i64))
         }
         "get_byte" => {
             require_arity(2, 1)?;
-            let bytes = eval_shared_bytes(frame, &inputs[0], op)?;
+            let bytes = eval_shared_bytes_view(frame, &inputs[0], op)?;
             let idx = eval_int(frame, &inputs[1], op)?;
             if idx < 0 || (idx as usize) >= bytes.len() {
                 return Err(EvalError::IndexOutOfBounds {
@@ -1237,21 +1604,57 @@ fn exec_prim(
                     len: bytes.len(),
                 });
             }
-            let octet = bytes[idx as usize] & 0xFF;
+            let octet = bytes.as_slice()[idx as usize] & 0xFF;
             frame.bind(&outputs[0], RtVal::Int(octet))
         }
         "eq_bytes" => {
             require_arity(2, 1)?;
-            let a = eval_shared_bytes(frame, &inputs[0], op)?;
-            let b = eval_shared_bytes(frame, &inputs[1], op)?;
+            let a = eval_shared_bytes_view(frame, &inputs[0], op)?;
+            let b = eval_shared_bytes_view(frame, &inputs[1], op)?;
             frame.bind(&outputs[0], RtVal::Bool(a == b))
+        }
+        "slice_bytes" => {
+            require_arity(3, 1)?;
+            let bytes = eval_shared_bytes_view(frame, &inputs[0], op)?;
+            let off = eval_int(frame, &inputs[1], op)?;
+            let n = eval_int(frame, &inputs[2], op)?;
+            if off < 0 {
+                return Err(EvalError::IndexOutOfBounds {
+                    proc_name: frame.proc_name.clone(),
+                    op: op.to_string(),
+                    index: off,
+                    len: bytes.len(),
+                });
+            }
+            if n < 0 {
+                return Err(EvalError::IndexOutOfBounds {
+                    proc_name: frame.proc_name.clone(),
+                    op: op.to_string(),
+                    index: n,
+                    len: bytes.len(),
+                });
+            }
+            let end_u128 = (off as u128) + (n as u128);
+            if end_u128 > (bytes.len() as u128) {
+                let index = i64::try_from(end_u128).unwrap_or(i64::MAX);
+                return Err(EvalError::IndexOutOfBounds {
+                    proc_name: frame.proc_name.clone(),
+                    op: op.to_string(),
+                    index,
+                    len: bytes.len(),
+                });
+            }
+            frame.bind(
+                &outputs[0],
+                RtVal::shared_bytes_view(bytes.subslice(off as usize, n as usize)),
+            )
         }
         "append_bytes" => {
             require_arity(2, 1)?;
             let (id, mut data) = eval_buf(frame, &inputs[0], op)?;
             state.assert_buf_live(id, op)?;
-            let bytes = eval_shared_bytes(frame, &inputs[1], op)?;
-            data.extend(bytes);
+            let bytes = eval_shared_bytes_view(frame, &inputs[1], op)?;
+            data.extend_from_slice(bytes.as_slice());
             frame.bind(&outputs[0], RtVal::Buf { id, data })
         }
         "add_int" | "sub_int" | "mul_int" | "div_int" => {
@@ -1359,7 +1762,7 @@ fn exec_prim(
             require_arity(1, 1)?;
             let (id, data) = eval_buf(frame, &inputs[0], op)?;
             state.freeze_buf_id(id)?;
-            frame.bind(&outputs[0], RtVal::Shared(Box::new(RtVal::Bytes(data))))
+            frame.bind(&outputs[0], RtVal::shared_bytes(data))
         }
         "checksum_and_free" => {
             require_arity(1, 1)?;
@@ -1543,10 +1946,14 @@ fn eval_buf(frame: &mut Frame, val: &LpvmVal, op: &str) -> Result<(u64, Vec<i64>
     }
 }
 
-fn eval_shared_bytes(frame: &mut Frame, val: &LpvmVal, op: &str) -> Result<Vec<i64>, EvalError> {
+fn eval_shared_bytes_view(
+    frame: &mut Frame,
+    val: &LpvmVal,
+    op: &str,
+) -> Result<BytesView, EvalError> {
     match frame.eval_val(val)? {
         RtVal::Shared(inner) => match *inner {
-            RtVal::Bytes(data) => Ok(data),
+            RtVal::Bytes(view) => Ok(view),
             other => Err(EvalError::TypeMismatch {
                 proc_name: frame.proc_name.clone(),
                 detail: format!("`{op}` expected `!Bytes`, got `Shared({other:?})`"),

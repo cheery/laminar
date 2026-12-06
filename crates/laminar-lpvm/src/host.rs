@@ -5,9 +5,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use laminar_core::{Diagnostic, PlainType, Span};
+use laminar_core::{CmpOp, Diagnostic, LinTerm, PlainType, PosTerm, ProcContracts, RelAtom, Span};
 
-use crate::eval::{val_matches_type, ExecState, RtVal, ZipVal};
+use crate::eval::{val_matches_type, BytesView, ExecState, HostContractViolation, RtVal, ZipVal};
 use crate::prim::{frozen_bytes_type, is_builtin_prim, is_reserved_ffi_name, ExternSig};
 
 /// Diagnostic code emitted when `HostRegistry` attempts to shadow a built-in `LPVM_L`
@@ -33,6 +33,286 @@ pub const E_FFI_LINEAR_VIOLATION: &str = "E-FFI-LINEAR-VIOLATION";
 /// Diagnostic code emitted when external `physical action` ingress targets an invalid
 /// action, payload type, or aliased linear resource (`specs/007-host-ffi.md` §4.1).
 pub const E_FFI_INVALID_INGRESS: &str = "E-FFI-INVALID-INGRESS";
+
+/// Diagnostic code emitted when a Layer-3 `extern proc` relational `requires`/`ensures`
+/// contract is falsified at the host boundary (`specs/008-host-contract-monitors.md`).
+pub const E_FFI_CONTRACT_VIOLATION: &str = "E-FFI-CONTRACT-VIOLATION";
+
+/// Identifies which side of the safe-Rust FFI boundary falsified a relational contract
+/// (Findler & Felleisen, ICFP 2002; `specs/008-host-contract-monitors.md` §1.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ContractBlame {
+    /// Host callback returned outputs/post-measures violating an `ensures` atom.
+    Host,
+    /// Unverified caller supplied inputs violating a `requires` atom before host entry.
+    Caller,
+}
+
+impl fmt::Display for ContractBlame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Host => f.write_str("host"),
+            Self::Caller => f.write_str("caller"),
+        }
+    }
+}
+
+/// Runtime contract-monitoring policy for `invoke_host_checked` and `CompiledArtifact`
+/// (`specs/008-host-contract-monitors.md` §1.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ContractCheckMode {
+    /// Verified builds (`CompileOptions::verify_horn == true`): Stage 4 `Oct_≠` has
+    /// already discharged every `.lam` caller's `requires` obligation statically;
+    /// monitor only host `ensures` postconditions on return in `O(|ensures|)`.
+    #[default]
+    EnsuresOnly,
+    /// Unverified builds (`CompileOptions::without_horn_verify()`) or untrusted direct
+    /// `eval_proc` embedding: dynamically enforce `requires` before calling `host.invoke`
+    /// (`ContractBlame::Caller`) and `ensures` on return (`ContractBlame::Host`).
+    RequiresAndEnsures,
+    /// Explicit opt-out disabling Layer-3 relational contract checks (never default in `laminar run`).
+    Disabled,
+}
+
+/// Extracted scalar value and structural measures of a single `RtVal` (`O(1)` for scalars,
+/// `Buf`, `!Bytes`, and `List`; `O(depth)` for `ZipVal`; zero heap buffer clones).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ValMeasures {
+    /// `Int(n)` -> `Some(n)`, `Bool(b)` -> `Some(i64::from(b))`, else `None`.
+    pub scalar: Option<i64>,
+    /// `Buf { data, .. }`, `Shared(Bytes(view))`, `Bytes(view)`, or `List(xs)` length.
+    pub len: Option<i64>,
+    /// `Zipper(z)` inductive focus depth (`0` at `ZipVal::Here`, `1 + depth(rest)` at `Next`).
+    pub depth: Option<i64>,
+}
+
+fn len_i64(n: usize) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+fn zip_depth(zip: &ZipVal) -> i64 {
+    let mut depth = 0i64;
+    let mut curr = zip;
+    while let ZipVal::Next { rest, .. } = curr {
+        depth = depth.saturating_add(1);
+        curr = rest;
+    }
+    depth
+}
+
+/// Extracts scalar value and structural measures (`len`, `depth`) from `val`
+/// in `O(1)` for scalars/`Buf`/`!Bytes`/`List` and `O(depth)` for `ZipVal`,
+/// with zero heap buffer clones (`specs/008-host-contract-monitors.md` §3.2).
+pub fn extract_val_measures(val: &RtVal) -> ValMeasures {
+    match val {
+        RtVal::Int(n) => ValMeasures {
+            scalar: Some(*n),
+            len: None,
+            depth: None,
+        },
+        RtVal::Bool(b) => ValMeasures {
+            scalar: Some(i64::from(*b)),
+            len: None,
+            depth: None,
+        },
+        RtVal::Buf { data, .. } => ValMeasures {
+            scalar: None,
+            len: Some(len_i64(data.len())),
+            depth: None,
+        },
+        RtVal::Bytes(view) => ValMeasures {
+            scalar: None,
+            len: Some(len_i64(view.len())),
+            depth: None,
+        },
+        RtVal::Shared(inner) => extract_val_measures(inner),
+        RtVal::List(xs) => ValMeasures {
+            scalar: None,
+            len: Some(len_i64(xs.len())),
+            depth: None,
+        },
+        RtVal::Zipper(z) => ValMeasures {
+            scalar: None,
+            len: None,
+            depth: Some(zip_depth(z)),
+        },
+        RtVal::Pair(_, _)
+        | RtVal::Inl(_)
+        | RtVal::Inr(_)
+        | RtVal::Handle { .. }
+        | RtVal::Receipt { .. } => ValMeasures::default(),
+    }
+}
+
+/// Pre-call input snapshot captured immediately before moving `args` into `host.invoke`
+/// (`specs/008-host-contract-monitors.md` §3.2).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PreCallSnapshot {
+    pub args: Vec<ValMeasures>,
+}
+
+impl PreCallSnapshot {
+    /// Captures input scalars and structural measures in `O(m)` time with zero heap buffer clones.
+    pub fn capture(args: &[RtVal]) -> Self {
+        Self {
+            args: args.iter().map(extract_val_measures).collect(),
+        }
+    }
+
+    fn format_witness(&self, out_vals: &[RtVal]) -> String {
+        let mut parts = Vec::new();
+        for (idx, m) in self.args.iter().enumerate() {
+            push_measure_witness(&mut parts, "in", idx, *m);
+        }
+        for (idx, val) in out_vals.iter().enumerate() {
+            push_measure_witness(&mut parts, "out", idx, extract_val_measures(val));
+        }
+        parts.join(", ")
+    }
+}
+
+fn push_measure_witness(parts: &mut Vec<String>, prefix: &str, idx: usize, m: ValMeasures) {
+    if let Some(v) = m.scalar {
+        parts.push(format!("{prefix}_{idx} = {v}"));
+    }
+    if let Some(len) = m.len {
+        parts.push(format!("len({prefix}_{idx}) = {len}"));
+    }
+    if let Some(depth) = m.depth {
+        parts.push(format!("depth({prefix}_{idx}) = {depth}"));
+    }
+}
+
+fn parse_canonical_reg(reg: &str) -> Result<(bool, usize), String> {
+    if let Some(suffix) = reg.strip_prefix("in_") {
+        if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+            let idx = suffix
+                .parse::<usize>()
+                .map_err(|_| format!("contract input register index overflow in `{reg}`"))?;
+            return Ok((true, idx));
+        }
+    } else if let Some(suffix) = reg.strip_prefix("out_") {
+        if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+            let idx = suffix
+                .parse::<usize>()
+                .map_err(|_| format!("contract output register index overflow in `{reg}`"))?;
+            return Ok((false, idx));
+        }
+    }
+    Err(format!(
+        "invalid canonical contract register `{reg}` (expected `in_i` or `out_j`)"
+    ))
+}
+
+fn lookup_measures(
+    reg: &str,
+    pre: &PreCallSnapshot,
+    out_vals: &[RtVal],
+) -> Result<ValMeasures, String> {
+    let (is_in, idx) = parse_canonical_reg(reg)?;
+    if is_in {
+        pre.args.get(idx).copied().ok_or_else(|| {
+            format!(
+                "contract register `{reg}` out of bounds for {} input(s)",
+                pre.args.len()
+            )
+        })
+    } else {
+        out_vals.get(idx).map(extract_val_measures).ok_or_else(|| {
+            format!(
+                "contract register `{reg}` out of bounds for {} output(s)",
+                out_vals.len()
+            )
+        })
+    }
+}
+
+fn eval_measure_i128(
+    measure: &str,
+    reg: &str,
+    pre: &PreCallSnapshot,
+    out_vals: &[RtVal],
+) -> Result<i128, String> {
+    let m = lookup_measures(reg, pre, out_vals)?;
+    match measure {
+        "len" => m
+            .len
+            .map(i128::from)
+            .ok_or_else(|| format!("contract measure `len({reg})` is undefined for `{reg}`")),
+        "depth" => m
+            .depth
+            .map(i128::from)
+            .ok_or_else(|| format!("contract measure `depth({reg})` is undefined for `{reg}`")),
+        other => Err(format!("unsupported contract measure `{other}({reg})`")),
+    }
+}
+
+/// Evaluates a canonical [`PosTerm`] in exact mathematical `ℤ` (`i128`) against a
+/// pre-call input snapshot `pre` and post-call output slice `out_vals`
+/// (`specs/008-host-contract-monitors.md` §4.1).
+pub fn eval_pos_term_i128(
+    term: &PosTerm,
+    pre: &PreCallSnapshot,
+    out_vals: &[RtVal],
+) -> Result<i128, String> {
+    match term {
+        PosTerm::Const(c) => Ok(i128::from(*c)),
+        PosTerm::Var(reg) => {
+            let m = lookup_measures(reg, pre, out_vals)?;
+            m.scalar.map(i128::from).ok_or_else(|| {
+                format!("contract variable `{reg}` does not refer to an `Int`/`Bool` scalar")
+            })
+        }
+        PosTerm::Measure { measure, reg } => eval_measure_i128(measure, reg, pre, out_vals),
+    }
+}
+
+/// Evaluates a canonical [`LinTerm`] in exact mathematical `ℤ` (`i128`) without `i64`
+/// overflow (`specs/008-host-contract-monitors.md` §4.1).
+pub fn eval_lin_term_i128(
+    term: &LinTerm,
+    pre: &PreCallSnapshot,
+    out_vals: &[RtVal],
+) -> Result<i128, String> {
+    match term {
+        LinTerm::Base(p) => eval_pos_term_i128(p, pre, out_vals),
+        LinTerm::VarOffset { reg, offset } => {
+            let m = lookup_measures(reg, pre, out_vals)?;
+            let base = m.scalar.map(i128::from).ok_or_else(|| {
+                format!("contract variable `{reg}` does not refer to an `Int`/`Bool` scalar")
+            })?;
+            Ok(base + i128::from(*offset))
+        }
+        LinTerm::MeasureOffset {
+            measure,
+            reg,
+            offset,
+        } => {
+            let base = eval_measure_i128(measure, reg, pre, out_vals)?;
+            Ok(base + i128::from(*offset))
+        }
+    }
+}
+
+/// Evaluates a canonical [`RelAtom`] in `i128`, returning `(satisfied, lhs_val, rhs_val)`
+/// (`specs/008-host-contract-monitors.md` §4.1).
+pub fn eval_rel_atom_i128(
+    atom: &RelAtom,
+    pre: &PreCallSnapshot,
+    out_vals: &[RtVal],
+) -> Result<(bool, i128, i128), String> {
+    let lhs = eval_lin_term_i128(&atom.lhs, pre, out_vals)?;
+    let rhs = eval_lin_term_i128(&atom.rhs, pre, out_vals)?;
+    let holds = match atom.op {
+        CmpOp::Eq => lhs == rhs,
+        CmpOp::Ne => lhs != rhs,
+        CmpOp::Lt => lhs < rhs,
+        CmpOp::Le => lhs <= rhs,
+        CmpOp::Gt => lhs > rhs,
+        CmpOp::Ge => lhs >= rhs,
+    };
+    Ok((holds, lhs, rhs))
+}
 
 /// Stage-4 neededness DCE purity classification declared for a registered host callback
 /// (`specs/007-host-ffi.md` §1.2 & §2.1).
@@ -405,12 +685,27 @@ impl OwnedReceipt {
 
 /// Deeply immutable unrestricted byte/word payload (`!Bytes`, `Clone` permitted).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SharedBytes(pub Vec<i64>);
+pub struct SharedBytes(pub BytesView);
 
 impl SharedBytes {
     /// Wraps unsigned octets into a [`SharedBytes`] payload.
     pub fn from_bytes(bytes: &[u8]) -> Self {
-        Self(bytes.iter().map(|&b| i64::from(b)).collect())
+        Self(BytesView::from_bytes(bytes))
+    }
+
+    /// Wraps 64-bit word values into a [`SharedBytes`] payload.
+    pub fn from_words(words: impl Into<Vec<i64>>) -> Self {
+        Self(BytesView::from_vec(words.into()))
+    }
+
+    /// Wraps an existing zero-copy [`BytesView`].
+    pub fn from_view(view: BytesView) -> Self {
+        Self(view)
+    }
+
+    /// Returns a reference to the underlying zero-copy [`BytesView`].
+    pub fn as_view(&self) -> &BytesView {
+        &self.0
     }
 
     /// Read-only slice view.
@@ -418,9 +713,24 @@ impl SharedBytes {
         self.0.as_slice()
     }
 
-    /// Converts into `RtVal::Shared(Box::new(RtVal::Bytes(..)))`.
+    /// Number of words in this `!Bytes` payload.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Returns `true` iff this `!Bytes` payload is empty.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Copies the logical slice into a fresh `Vec<i64>`.
+    pub fn to_vec(&self) -> Vec<i64> {
+        self.0.to_vec()
+    }
+
+    /// Converts into `RtVal::Shared(Box::new(RtVal::Bytes(..)))` in `O(1)`.
     pub fn into_rtval(self) -> RtVal {
-        RtVal::shared_bytes(self.0)
+        RtVal::shared_bytes_view(self.0)
     }
 }
 
@@ -509,7 +819,7 @@ impl<'a> HostCallCtx<'a> {
                 id: b.id,
             });
         }
-        SharedBytes(b.data)
+        SharedBytes::from_words(b.data)
     }
 
     /// Mints a fresh tracked linear `Handle` (`() -> Handle`), recording `(Handle, id) ∈ M_call`.
@@ -662,19 +972,28 @@ struct HostEntry {
 }
 
 /// Capability-safe registry of host Rust callbacks bound to `.lam` `extern proc`
-/// declarations (`specs/007-host-ffi.md` §2).
+/// declarations (`specs/007-host-ffi.md` §2 & `specs/008-host-contract-monitors.md` §2.3).
 #[derive(Default)]
 pub struct HostRegistry {
     entries: BTreeMap<String, HostEntry>,
+    contracts: BTreeMap<String, ProcContracts>,
+    contract_mode: ContractCheckMode,
 }
 
 impl fmt::Debug for HostRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut map = f.debug_map();
-        for (name, entry) in &self.entries {
-            map.entry(name, &(&entry.sig, &entry.purity));
-        }
-        map.finish()
+        f.debug_struct("HostRegistry")
+            .field(
+                "entries",
+                &self
+                    .entries
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), (&v.sig, &v.purity)))
+                    .collect::<BTreeMap<_, _>>(),
+            )
+            .field("contracts", &self.contracts)
+            .field("contract_mode", &self.contract_mode)
+            .finish()
     }
 }
 
@@ -683,12 +1002,47 @@ impl HostRegistry {
     pub fn new() -> Self {
         Self {
             entries: BTreeMap::new(),
+            contracts: BTreeMap::new(),
+            contract_mode: ContractCheckMode::EnsuresOnly,
         }
     }
 
     /// Alias for [`HostRegistry::new`] matching `specs/007-host-ffi.md` §2.1.
     pub fn empty() -> Self {
         Self::new()
+    }
+
+    /// Attaches canonical `in_i` / `out_j` relational contracts for host `extern proc`s.
+    pub fn attach_contracts(&mut self, contracts: &BTreeMap<String, ProcContracts>) {
+        for (name, proc_contracts) in contracts {
+            self.contracts.insert(name.clone(), proc_contracts.clone());
+        }
+    }
+
+    /// Attaches or replaces the canonical relational contract for a single `extern proc`.
+    pub fn set_contract(&mut self, name: impl Into<String>, contracts: ProcContracts) {
+        self.contracts.insert(name.into(), contracts);
+    }
+
+    /// Looks up the canonical relational contract attached for `name`, if any.
+    pub fn contract_for(&self, name: &str) -> Option<&ProcContracts> {
+        self.contracts.get(name)
+    }
+
+    /// Builder-style setter for the default Layer-3 [`ContractCheckMode`].
+    pub fn with_contract_mode(mut self, mode: ContractCheckMode) -> Self {
+        self.contract_mode = mode;
+        self
+    }
+
+    /// Updates the default Layer-3 [`ContractCheckMode`].
+    pub fn set_contract_mode(&mut self, mode: ContractCheckMode) {
+        self.contract_mode = mode;
+    }
+
+    /// Returns the currently configured Layer-3 [`ContractCheckMode`].
+    pub const fn contract_mode(&self) -> ContractCheckMode {
+        self.contract_mode
     }
 
     /// Number of registered host procedures.
@@ -1100,17 +1454,21 @@ impl HostRegistry {
     }
 }
 
-/// Validates and executes a single host `extern proc` call with full Layer-2
-/// type and linear-ledger enforcement (`specs/007-host-ffi.md` §2.3).
+/// Validates and executes a single host `extern proc` call with full Layer-2 linear-ledger
+/// enforcement and Layer-3 relational contract monitoring in exact 7-step precedence
+/// (`specs/007-host-ffi.md` §2.3 & `specs/008-host-contract-monitors.md` §4.2).
 pub(crate) fn invoke_host_checked(
     proc_name: &str,
     extern_name: &str,
     args: Vec<RtVal>,
     state: &mut ExecState,
     host: &mut HostRegistry,
+    override_contracts: Option<&BTreeMap<String, ProcContracts>>,
+    override_mode: Option<ContractCheckMode>,
 ) -> Result<Option<Vec<RtVal>>, crate::eval::EvalError> {
     use crate::eval::EvalError;
 
+    // Step 1: Input arity & ground PlainType validation.
     let Some(expected_sig) = host.sig(extern_name).cloned() else {
         return Ok(None);
     };
@@ -1136,6 +1494,18 @@ pub(crate) fn invoke_host_checked(
         }
     }
 
+    let effective_mode = override_mode.unwrap_or_else(|| host.contract_mode());
+    let effective_contracts = if effective_mode == ContractCheckMode::Disabled {
+        None
+    } else {
+        override_contracts
+            .and_then(|map| map.get(extern_name))
+            .or_else(|| host.contract_for(extern_name))
+            .cloned()
+    };
+
+    // Step 2: Zero-copy pre-call measure & capability snapshot (`O(m)`, 0 heap buffer clones).
+    let pre_snap = PreCallSnapshot::capture(&args);
     let mut in_set = BTreeSet::new();
     for arg in &args {
         for cap in extract_capabilities(arg) {
@@ -1143,6 +1513,37 @@ pub(crate) fn invoke_host_checked(
         }
     }
 
+    // Step 3: Entry `requires` check when effective mode == `RequiresAndEnsures` (before host.invoke).
+    if effective_mode == ContractCheckMode::RequiresAndEnsures {
+        if let Some(contracts) = &effective_contracts {
+            for req in &contracts.requires {
+                match eval_rel_atom_i128(req, &pre_snap, &[]) {
+                    Ok((true, _, _)) => {}
+                    Ok((false, lhs_val, rhs_val)) => {
+                        return Err(EvalError::HostContractViolation(Box::new(
+                            HostContractViolation {
+                                proc_name: proc_name.to_string(),
+                                extern_name: extern_name.to_string(),
+                                blame: ContractBlame::Caller,
+                                atom: req.clone(),
+                                lhs_val,
+                                rhs_val,
+                                witness: pre_snap.format_witness(&[]),
+                            },
+                        )));
+                    }
+                    Err(detail) => {
+                        return Err(EvalError::TypeMismatch {
+                            proc_name: proc_name.to_string(),
+                            detail,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 4: Safe-Rust host callback invocation.
     let mut ctx = HostCallCtx::new(state, in_set);
     let (_sig, raw_result) = host
         .invoke(extern_name, &mut ctx, args)
@@ -1154,6 +1555,7 @@ pub(crate) fn invoke_host_checked(
         message: trap.message,
     })?;
 
+    // Step 5: Output arity & ground PlainType validation (`E-FFI-TYPE-MISMATCH`).
     if out_vals.len() != expected_sig.outputs.len() {
         return Err(EvalError::HostTypeMismatch {
             proc_name: proc_name.to_string(),
@@ -1178,12 +1580,43 @@ pub(crate) fn invoke_host_checked(
         }
     }
 
+    // Step 6: Layer-2 Host Call Linear Ledger audit (`E-FFI-LINEAR-VIOLATION` before Layer 3).
     ctx.verify_ledger(&out_vals)
         .map_err(|violation| EvalError::HostLinearityViolation {
             proc_name: proc_name.to_string(),
             extern_name: extern_name.to_string(),
             violation,
         })?;
+
+    // Step 7: Layer-3 `ensures` monitor (`E-FFI-CONTRACT-VIOLATION`) before binding outputs.
+    if effective_mode != ContractCheckMode::Disabled {
+        if let Some(contracts) = &effective_contracts {
+            for ens in &contracts.ensures {
+                match eval_rel_atom_i128(ens, &pre_snap, &out_vals) {
+                    Ok((true, _, _)) => {}
+                    Ok((false, lhs_val, rhs_val)) => {
+                        return Err(EvalError::HostContractViolation(Box::new(
+                            HostContractViolation {
+                                proc_name: proc_name.to_string(),
+                                extern_name: extern_name.to_string(),
+                                blame: ContractBlame::Host,
+                                atom: ens.clone(),
+                                lhs_val,
+                                rhs_val,
+                                witness: pre_snap.format_witness(&out_vals),
+                            },
+                        )));
+                    }
+                    Err(detail) => {
+                        return Err(EvalError::TypeMismatch {
+                            proc_name: proc_name.to_string(),
+                            detail,
+                        });
+                    }
+                }
+            }
+        }
+    }
 
     Ok(Some(out_vals))
 }
@@ -1232,7 +1665,7 @@ fn expect_handle_arg(arg: Option<RtVal>) -> Result<(u64, String), HostTrap> {
 fn expect_shared_bytes_arg(arg: Option<RtVal>) -> Result<SharedBytes, HostTrap> {
     match arg {
         Some(RtVal::Shared(inner)) => match *inner {
-            RtVal::Bytes(data) => Ok(SharedBytes(data)),
+            RtVal::Bytes(view) => Ok(SharedBytes(view)),
             other => Err(HostTrap::new(format!(
                 "expected `!Bytes` payload, got `Shared({other:?})`"
             ))),

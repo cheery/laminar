@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use laminar_core::{CmpOp, Diagnostic, FlowType, LpvmVal, PlainType, Span, TypedReg};
+use laminar_core::{CmpOp, Diagnostic, FlowType, LpvmVal, PlainType, Span, TypedReg, VarExpr};
 
 /// Superdense logical time tag `g = (t, m) ∈ Nat × Nat` (`specs/002-reactor-ownership.md` §1.1).
 ///
@@ -660,6 +660,8 @@ pub struct ReactorDecl {
     pub children: Vec<ChildDecl>,
     pub connections: Vec<Connection>,
     pub reactions: Vec<ReactionDecl>,
+    /// Optional cross-tag microstep termination ranking variant (`decreases V;`, `specs/010` §3).
+    pub decreases: Option<(VarExpr, Span)>,
     pub span: Span,
 }
 
@@ -675,8 +677,15 @@ impl ReactorDecl {
             children: Vec::new(),
             connections: Vec::new(),
             reactions: Vec::new(),
+            decreases: None,
             span,
         }
+    }
+
+    /// Attaches a cross-tag reactor ranking variant `decreases V;` (`specs/010-reactor-zeno-bounds.md` §3).
+    pub fn with_decreases(mut self, variant: VarExpr, span: Span) -> Self {
+        self.decreases = Some((variant, span));
+        self
     }
 
     /// Returns the reactor's state carrier type `S_r` (`1` when stateless).
@@ -750,6 +759,8 @@ pub struct ReactorInstance {
     pub outputs: BTreeMap<String, PortNodeId>,
     pub actions: BTreeMap<String, ActionNodeId>,
     pub reactions: Vec<ReactionNodeId>,
+    /// Propagated cross-tag reactor ranking variant `decreases V;` from `ReactorDecl`.
+    pub decreases: Option<(VarExpr, Span)>,
     pub span: Span,
 }
 
@@ -1114,6 +1125,7 @@ impl<'a> HierarchyBuilder<'a> {
             outputs: BTreeMap::new(),
             actions: BTreeMap::new(),
             reactions: Vec::new(),
+            decreases: decl.decreases.clone(),
             span: inst_span,
         });
 

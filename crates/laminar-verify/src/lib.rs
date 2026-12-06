@@ -17,9 +17,10 @@ pub use dce::{
 };
 pub use octagon::{Diseq, OctDomain, DEFAULT_MAX_SPLITS};
 pub use verifier::{
-    compute_call_sccs, erase_assertions, verify_module, verify_module_with_registry, CallScc,
-    PrimEffectClass, PrimRegistry, PrimSpec, ERR_DIV_BY_ZERO, ERR_NONTERMINATING_RECURSION,
-    ERR_POSTCOND_UNMET, ERR_PRECOND_UNMET, ERR_UNPROVEN_ASSERT,
+    compute_call_sccs, erase_assertions, verify_module, verify_module_with_registry,
+    verify_zeno_specs, CallScc, PrimEffectClass, PrimRegistry, PrimSpec, ZenoSpec,
+    ERR_DIV_BY_ZERO, ERR_NONTERMINATING_RECURSION, ERR_POSTCOND_UNMET, ERR_PRECOND_UNMET,
+    ERR_UNPROVEN_ASSERT, ERR_ZENO_MICROSTEP,
 };
 
 /// Runs the complete 3-stage `LPVM_L` verification and optimization pipeline
@@ -62,8 +63,9 @@ mod tests {
 
     use super::{
         optimize_neededness, verify_and_optimize, verify_and_optimize_with_registry,
-        verify_module, PrimEffectClass, PrimRegistry, PrimSpec, ERR_DIV_BY_ZERO,
-        ERR_NONTERMINATING_RECURSION, ERR_POSTCOND_UNMET, ERR_PRECOND_UNMET, ERR_UNPROVEN_ASSERT,
+        verify_module, verify_zeno_specs, PrimEffectClass, PrimRegistry, PrimSpec, ZenoSpec,
+        ERR_DIV_BY_ZERO, ERR_NONTERMINATING_RECURSION, ERR_POSTCOND_UNMET, ERR_PRECOND_UNMET,
+        ERR_UNPROVEN_ASSERT, ERR_ZENO_MICROSTEP,
     };
 
     fn var(name: &str) -> LinTerm {
@@ -1923,6 +1925,1618 @@ mod tests {
                 .contains("len(b_0) = 0, len(s_0) = 3"),
             "unexpected backward append_bytes witness: {}",
             errs_append[0].violation
+        );
+    }
+
+    #[test]
+    fn spec009_pos_01_strip_lam_header_case1_and_dce_pure_goal() {
+        let shared_bytes = PlainType::shared(PlainType::resource("Bytes"));
+        let lam_v1 = LpvmVal::bytes(b"LAM\x01".as_slice());
+
+        let eq_true_branch = LpvmBody::done(vec![
+            LpvmGoal::PrimOp {
+                op: "len_bytes".into(),
+                inputs: vec![LpvmVal::reg("pkt_0")],
+                outputs: vec![TypedReg::new("plen_1", PlainType::int())],
+            },
+            LpvmGoal::PrimOp {
+                op: "sub_int".into(),
+                inputs: vec![LpvmVal::reg("plen_1"), LpvmVal::IntLit(4)],
+                outputs: vec![TypedReg::new("rem_0", PlainType::int())],
+            },
+            LpvmGoal::PrimOp {
+                op: "slice_bytes".into(),
+                inputs: vec![
+                    LpvmVal::reg("pkt_0"),
+                    LpvmVal::IntLit(4),
+                    LpvmVal::reg("rem_0"),
+                ],
+                outputs: vec![TypedReg::new("out_0", shared_bytes.clone())],
+            },
+            LpvmGoal::PrimOp {
+                op: "len_bytes".into(),
+                inputs: vec![LpvmVal::reg("out_0")],
+                outputs: vec![TypedReg::new("body_len_0", PlainType::int())],
+            },
+            LpvmGoal::AssertCmp {
+                op: CmpOp::Eq,
+                lhs: LpvmVal::reg("body_len_0"),
+                rhs: LpvmVal::reg("rem_0"),
+            },
+        ]);
+
+        let strip_proc = LpvmProc::new(
+            "strip_lam_header",
+            vec![TypedReg::new("pkt_0", shared_bytes.clone())],
+            vec![TypedReg::new("out_0", shared_bytes.clone())],
+            LpvmBody::switch_cmp(
+                vec![LpvmGoal::PrimOp {
+                    op: "len_bytes".into(),
+                    inputs: vec![LpvmVal::reg("pkt_0")],
+                    outputs: vec![TypedReg::new("plen_0", PlainType::int())],
+                }],
+                CmpOp::Lt,
+                LpvmVal::reg("plen_0"),
+                LpvmVal::IntLit(4),
+                LpvmBody::done(vec![LpvmGoal::PrimOp {
+                    op: "const_bytes".into(),
+                    inputs: vec![LpvmVal::bytes(b"".as_slice())],
+                    outputs: vec![TypedReg::new("out_0", shared_bytes.clone())],
+                }]),
+                LpvmBody::switch_cmp(
+                    vec![
+                        LpvmGoal::PrimOp {
+                            op: "slice_bytes".into(),
+                            inputs: vec![
+                                LpvmVal::reg("pkt_0"),
+                                LpvmVal::IntLit(0),
+                                LpvmVal::IntLit(4),
+                            ],
+                            outputs: vec![TypedReg::new("hdr_0", shared_bytes.clone())],
+                        },
+                        LpvmGoal::PrimOp {
+                            op: "len_bytes".into(),
+                            inputs: vec![LpvmVal::reg("hdr_0")],
+                            outputs: vec![TypedReg::new("hdr_len_0", PlainType::int())],
+                        },
+                        LpvmGoal::AssertCmp {
+                            op: CmpOp::Eq,
+                            lhs: LpvmVal::reg("hdr_len_0"),
+                            rhs: LpvmVal::IntLit(4),
+                        },
+                        LpvmGoal::PrimOp {
+                            op: "const_bytes".into(),
+                            inputs: vec![lam_v1],
+                            outputs: vec![TypedReg::new("magic_0", shared_bytes.clone())],
+                        },
+                        LpvmGoal::PrimOp {
+                            op: "eq_bytes".into(),
+                            inputs: vec![LpvmVal::reg("hdr_0"), LpvmVal::reg("magic_0")],
+                            outputs: vec![TypedReg::new("eq_0", PlainType::bool_ty())],
+                        },
+                    ],
+                    CmpOp::Eq,
+                    LpvmVal::reg("eq_0"),
+                    LpvmVal::BoolLit(true),
+                    eq_true_branch,
+                    LpvmBody::done(vec![LpvmGoal::PrimOp {
+                        op: "const_bytes".into(),
+                        inputs: vec![LpvmVal::bytes(b"".as_slice())],
+                        outputs: vec![TypedReg::new("out_0", shared_bytes)],
+                    }]),
+                ),
+            ),
+        )
+        .with_contracts(ProcContracts {
+            requires: vec![],
+            ensures: vec![
+                atom(CmpOp::Le, cst(0), meas("len", "out_0")),
+                atom(CmpOp::Le, meas("len", "out_0"), meas("len", "pkt_0")),
+            ],
+            decreases: None,
+        });
+
+        let opt = verify_and_optimize(
+            &LpvmModule {
+                procs: vec![strip_proc],
+            },
+            &["strip_lam_header"],
+        )
+        .expect("POS-01 strip_lam_header must verify and optimize");
+        assert_linear_single_use_invariants(&opt);
+
+        // Both assertions and both dead `len_bytes(hdr_0)` / `len_bytes(out_0)` observer goals are stripped!
+        let LpvmEnd::SwitchCmp { on_false, .. } = &opt.procs[0].body.end else {
+            panic!("expected outer switch_cmp");
+        };
+        assert!(!on_false.goals.iter().any(|g| {
+            matches!(g, LpvmGoal::AssertCmp { .. })
+                || matches!(g, LpvmGoal::PrimOp { op, outputs, .. } if op == "len_bytes" && outputs[0].name == "hdr_len_0")
+        }));
+        let LpvmEnd::SwitchCmp { on_true, .. } = &on_false.end else {
+            panic!("expected inner switch_cmp");
+        };
+        assert!(!on_true.goals.iter().any(|g| {
+            matches!(g, LpvmGoal::AssertCmp { .. })
+                || matches!(g, LpvmGoal::PrimOp { op, outputs, .. } if op == "len_bytes" && outputs[0].name == "body_len_0")
+        }));
+    }
+
+    #[test]
+    fn spec009_slice_bytes_cases_2_3a_3b_and_4() {
+        let shared_bytes = PlainType::shared(PlainType::resource("Bytes"));
+
+        // Case 2: Fixed-length slice `slice_bytes(pkt_0, off_0, 8)` at variable offset `off_0`.
+        let case2 = LpvmProc::new(
+            "slice_fixed_8",
+            vec![
+                TypedReg::new("pkt_0", shared_bytes.clone()),
+                TypedReg::new("off_0", PlainType::int()),
+            ],
+            vec![TypedReg::new("out_0", shared_bytes.clone())],
+            LpvmBody::done(vec![LpvmGoal::PrimOp {
+                op: "slice_bytes".into(),
+                inputs: vec![
+                    LpvmVal::reg("pkt_0"),
+                    LpvmVal::reg("off_0"),
+                    LpvmVal::IntLit(8),
+                ],
+                outputs: vec![TypedReg::new("out_0", shared_bytes.clone())],
+            }]),
+        )
+        .with_contracts(ProcContracts {
+            requires: vec![
+                atom(CmpOp::Le, cst(0), var("off_0")),
+                atom(
+                    CmpOp::Le,
+                    LinTerm::VarOffset {
+                        reg: "off_0".into(),
+                        offset: 8,
+                    },
+                    meas("len", "pkt_0"),
+                ),
+            ],
+            ensures: vec![
+                atom(CmpOp::Eq, meas("len", "out_0"), cst(8)),
+                atom(CmpOp::Le, meas("len", "out_0"), meas("len", "pkt_0")),
+            ],
+            decreases: None,
+        });
+
+        // Case 3a (`POS-02` TLV slicer): `let end = off + pay_len; if end <= len_bytes(frame)`.
+        let case3a = LpvmProc::new(
+            "tlv_first_payload_byte",
+            vec![
+                TypedReg::new("frame_0", shared_bytes.clone()),
+                TypedReg::new("off_0", PlainType::int()),
+                TypedReg::new("pay_len_0", PlainType::int()),
+            ],
+            vec![TypedReg::new("out_0", PlainType::int())],
+            LpvmBody::switch_cmp(
+                vec![
+                    LpvmGoal::PrimOp {
+                        op: "add_int".into(),
+                        inputs: vec![LpvmVal::reg("off_0"), LpvmVal::reg("pay_len_0")],
+                        outputs: vec![TypedReg::new("end_0", PlainType::int())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "copy_int".into(),
+                        inputs: vec![LpvmVal::reg("off_0")],
+                        outputs: vec![TypedReg::new("off_1", PlainType::int())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "len_bytes".into(),
+                        inputs: vec![LpvmVal::reg("frame_0")],
+                        outputs: vec![TypedReg::new("flen_0", PlainType::int())],
+                    },
+                ],
+                CmpOp::Le,
+                LpvmVal::reg("end_0"),
+                LpvmVal::reg("flen_0"),
+                LpvmBody::done(vec![
+                    LpvmGoal::PrimOp {
+                        op: "slice_bytes".into(),
+                        inputs: vec![
+                            LpvmVal::reg("frame_0"),
+                            LpvmVal::reg("off_1"),
+                            LpvmVal::reg("pay_len_0"),
+                        ],
+                        outputs: vec![TypedReg::new("body_0", shared_bytes.clone())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "len_bytes".into(),
+                        inputs: vec![LpvmVal::reg("body_0")],
+                        outputs: vec![TypedReg::new("blen_0", PlainType::int())],
+                    },
+                    LpvmGoal::AssertCmp {
+                        op: CmpOp::Eq,
+                        lhs: LpvmVal::reg("blen_0"),
+                        rhs: LpvmVal::reg("pay_len_0"),
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "get_byte".into(),
+                        inputs: vec![LpvmVal::reg("body_0"), LpvmVal::IntLit(0)],
+                        outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                    },
+                ]),
+                LpvmBody::done(vec![LpvmGoal::PrimOp {
+                    op: "const_int".into(),
+                    inputs: vec![LpvmVal::IntLit(0)],
+                    outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                }]),
+            ),
+        )
+        .with_contracts(ProcContracts {
+            requires: vec![
+                atom(CmpOp::Le, cst(0), var("off_0")),
+                atom(CmpOp::Le, cst(1), var("pay_len_0")),
+            ],
+            ensures: vec![
+                atom(CmpOp::Le, cst(0), var("out_0")),
+                atom(CmpOp::Le, var("out_0"), cst(255)),
+            ],
+            decreases: None,
+        });
+
+        // Case 3b: Complementary subtraction cancellation `let rem = len_bytes(frame) - off`.
+        let case3b = LpvmProc::new(
+            "slice_tail_sub_cancel",
+            vec![
+                TypedReg::new("frame_0", shared_bytes.clone()),
+                TypedReg::new("off_0", PlainType::int()),
+            ],
+            vec![TypedReg::new("out_0", shared_bytes.clone())],
+            LpvmBody::done(vec![
+                LpvmGoal::PrimOp {
+                    op: "len_bytes".into(),
+                    inputs: vec![LpvmVal::reg("frame_0")],
+                    outputs: vec![TypedReg::new("flen_0", PlainType::int())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "sub_int".into(),
+                    inputs: vec![LpvmVal::reg("flen_0"), LpvmVal::reg("off_0")],
+                    outputs: vec![TypedReg::new("rem_0", PlainType::int())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "slice_bytes".into(),
+                    inputs: vec![
+                        LpvmVal::reg("frame_0"),
+                        LpvmVal::reg("off_0"),
+                        LpvmVal::reg("rem_0"),
+                    ],
+                    outputs: vec![TypedReg::new("out_0", shared_bytes.clone())],
+                },
+            ]),
+        )
+        .with_contracts(ProcContracts {
+            requires: vec![
+                atom(CmpOp::Le, cst(0), var("off_0")),
+                atom(CmpOp::Le, var("off_0"), meas("len", "frame_0")),
+            ],
+            ensures: vec![atom(CmpOp::Le, meas("len", "out_0"), meas("len", "frame_0"))],
+            decreases: None,
+        });
+
+        // Case 4: General octagonal sum fallback `off <= 4 && n <= 8 && 12 <= len(s)`.
+        let case4 = LpvmProc::new(
+            "slice_independent_unary",
+            vec![
+                TypedReg::new("s_0", shared_bytes.clone()),
+                TypedReg::new("off_0", PlainType::int()),
+                TypedReg::new("n_0", PlainType::int()),
+            ],
+            vec![TypedReg::new("out_0", shared_bytes)],
+            LpvmBody::done(vec![LpvmGoal::PrimOp {
+                op: "slice_bytes".into(),
+                inputs: vec![
+                    LpvmVal::reg("s_0"),
+                    LpvmVal::reg("off_0"),
+                    LpvmVal::reg("n_0"),
+                ],
+                outputs: vec![TypedReg::new("out_0", PlainType::shared(PlainType::resource("Bytes")))],
+            }]),
+        )
+        .with_contracts(ProcContracts {
+            requires: vec![
+                atom(CmpOp::Le, cst(0), var("off_0")),
+                atom(CmpOp::Le, var("off_0"), cst(4)),
+                atom(CmpOp::Le, cst(0), var("n_0")),
+                atom(CmpOp::Le, var("n_0"), cst(8)),
+                atom(CmpOp::Le, cst(12), meas("len", "s_0")),
+            ],
+            ensures: vec![atom(CmpOp::Le, meas("len", "out_0"), cst(8))],
+            decreases: None,
+        });
+
+        let module = LpvmModule {
+            procs: vec![case2, case3a, case3b, case4],
+        };
+        let opt = verify_and_optimize(
+            &module,
+            &[
+                "slice_fixed_8",
+                "tlv_first_payload_byte",
+                "slice_tail_sub_cancel",
+                "slice_independent_unary",
+            ],
+        )
+        .expect("all 4 Slice-Bound-Check positive cases must verify");
+        assert_linear_single_use_invariants(&opt);
+    }
+
+    #[test]
+    fn spec009_neg_01_and_neg_02_and_case4_slice_bytes_failures() {
+        let shared_bytes = PlainType::shared(PlainType::resource("Bytes"));
+
+        // `NEG-01`: `requires 0 <= n && 4 <= len(pkt) && n + 4 <= len(pkt) + 1`, `slice_bytes(pkt, 4, n)`
+        let neg_01 = LpvmProc::new(
+            "slice_off_by_one",
+            vec![
+                TypedReg::new("pkt_0", shared_bytes.clone()),
+                TypedReg::new("n_0", PlainType::int()),
+            ],
+            vec![TypedReg::new("out_0", shared_bytes.clone())],
+            LpvmBody::done(vec![LpvmGoal::PrimOp {
+                op: "slice_bytes".into(),
+                inputs: vec![
+                    LpvmVal::reg("pkt_0"),
+                    LpvmVal::IntLit(4),
+                    LpvmVal::reg("n_0"),
+                ],
+                outputs: vec![TypedReg::new("out_0", shared_bytes.clone())],
+            }]),
+        )
+        .with_span(Span::point("bad_slice_len.lam", 4, 1))
+        .with_contracts(ProcContracts {
+            requires: vec![
+                atom(CmpOp::Le, cst(0), var("n_0")),
+                atom(CmpOp::Le, cst(4), meas("len", "pkt_0")),
+                atom(
+                    CmpOp::Le,
+                    LinTerm::VarOffset {
+                        reg: "n_0".into(),
+                        offset: 4,
+                    },
+                    LinTerm::MeasureOffset {
+                        measure: "len".into(),
+                        reg: "pkt_0".into(),
+                        offset: 1,
+                    },
+                ),
+            ],
+            ensures: vec![],
+            decreases: None,
+        });
+
+        let errs_01 = verify_module(&LpvmModule {
+            procs: vec![neg_01],
+        })
+        .expect_err("NEG-01 must fail");
+        assert_eq!(errs_01.len(), 1);
+        assert_eq!(errs_01[0].code, ERR_PRECOND_UNMET);
+        assert!(
+            errs_01[0].violation.contains("n_0 + 4 <= len(pkt_0)")
+                && errs_01[0].violation.contains("n_0 = 1, len(pkt_0) = 4"),
+            "unexpected NEG-01 violation: {}",
+            errs_01[0].violation
+        );
+
+        // `NEG-02 A`: Unguarded negative offset `off_0 = -1, len(pkt_0) = 4`.
+        let neg_02_a = LpvmProc::new(
+            "slice_unguarded_offset",
+            vec![
+                TypedReg::new("pkt_0", shared_bytes.clone()),
+                TypedReg::new("off_0", PlainType::int()),
+            ],
+            vec![TypedReg::new("out_0", shared_bytes.clone())],
+            LpvmBody::switch_cmp(
+                vec![
+                    LpvmGoal::PrimOp {
+                        op: "add_int".into(),
+                        inputs: vec![LpvmVal::reg("off_0"), LpvmVal::IntLit(4)],
+                        outputs: vec![TypedReg::new("end_0", PlainType::int())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "len_bytes".into(),
+                        inputs: vec![LpvmVal::reg("pkt_0")],
+                        outputs: vec![TypedReg::new("plen_0", PlainType::int())],
+                    },
+                ],
+                CmpOp::Le,
+                LpvmVal::reg("end_0"),
+                LpvmVal::reg("plen_0"),
+                LpvmBody::done(vec![LpvmGoal::PrimOp {
+                    op: "slice_bytes".into(),
+                    inputs: vec![
+                        LpvmVal::reg("pkt_0"),
+                        LpvmVal::reg("off_0"),
+                        LpvmVal::IntLit(4),
+                    ],
+                    outputs: vec![TypedReg::new("out_0", shared_bytes.clone())],
+                }]),
+                LpvmBody::done(vec![LpvmGoal::PrimOp {
+                    op: "const_bytes".into(),
+                    inputs: vec![LpvmVal::bytes(b"".as_slice())],
+                    outputs: vec![TypedReg::new("out_0", shared_bytes.clone())],
+                }]),
+            ),
+        )
+        .with_span(Span::point("unguarded_offset.lam", 5, 1))
+        .with_contracts(ProcContracts {
+            requires: vec![atom(CmpOp::Le, cst(4), meas("len", "pkt_0"))],
+            ensures: vec![],
+            decreases: None,
+        });
+
+        let errs_02a = verify_module(&LpvmModule {
+            procs: vec![neg_02_a],
+        })
+        .expect_err("NEG-02A must fail");
+        assert_eq!(errs_02a[0].code, ERR_PRECOND_UNMET);
+        assert!(
+            errs_02a[0].violation.contains("0 <= off_0")
+                && errs_02a[0]
+                    .violation
+                    .contains("off_0 = -1, len(pkt_0) = 4"),
+            "unexpected NEG-02A violation: {}",
+            errs_02a[0].violation
+        );
+
+        // `NEG-02 B`: Negative length `-1`.
+        let neg_02_b = LpvmProc::new(
+            "slice_negative_len",
+            vec![
+                TypedReg::new("pkt_0", shared_bytes.clone()),
+                TypedReg::new("off_0", PlainType::int()),
+            ],
+            vec![TypedReg::new("out_0", shared_bytes.clone())],
+            LpvmBody::done(vec![LpvmGoal::PrimOp {
+                op: "slice_bytes".into(),
+                inputs: vec![
+                    LpvmVal::reg("pkt_0"),
+                    LpvmVal::reg("off_0"),
+                    LpvmVal::IntLit(-1),
+                ],
+                outputs: vec![TypedReg::new("out_0", shared_bytes.clone())],
+            }]),
+        )
+        .with_contracts(ProcContracts {
+            requires: vec![
+                atom(CmpOp::Le, cst(0), var("off_0")),
+                atom(CmpOp::Le, var("off_0"), meas("len", "pkt_0")),
+            ],
+            ensures: vec![],
+            decreases: None,
+        });
+
+        let errs_02b = verify_module(&LpvmModule {
+            procs: vec![neg_02_b],
+        })
+        .expect_err("NEG-02B must fail");
+        assert_eq!(errs_02b[0].code, ERR_PRECOND_UNMET);
+        assert!(
+            errs_02b[0].violation.contains("0 <= -1")
+                && errs_02b[0].violation.contains("off_0 = 0, len(pkt_0) = 0"),
+            "unexpected NEG-02B violation: {}",
+            errs_02b[0].violation
+        );
+
+        // Case 4 failure: `off <= 4 && n <= 8 && 10 <= len(pkt)` (max 12 > 10) proposes `let end = off + n`.
+        let neg_case4 = LpvmProc::new(
+            "slice_case4_bad",
+            vec![
+                TypedReg::new("pkt_0", shared_bytes.clone()),
+                TypedReg::new("off_0", PlainType::int()),
+                TypedReg::new("n_0", PlainType::int()),
+            ],
+            vec![TypedReg::new("out_0", shared_bytes)],
+            LpvmBody::done(vec![LpvmGoal::PrimOp {
+                op: "slice_bytes".into(),
+                inputs: vec![
+                    LpvmVal::reg("pkt_0"),
+                    LpvmVal::reg("off_0"),
+                    LpvmVal::reg("n_0"),
+                ],
+                outputs: vec![TypedReg::new(
+                    "out_0",
+                    PlainType::shared(PlainType::resource("Bytes")),
+                )],
+            }]),
+        )
+        .with_contracts(ProcContracts {
+            requires: vec![
+                atom(CmpOp::Le, cst(0), var("off_0")),
+                atom(CmpOp::Le, var("off_0"), cst(4)),
+                atom(CmpOp::Le, cst(0), var("n_0")),
+                atom(CmpOp::Le, var("n_0"), cst(8)),
+                atom(CmpOp::Le, cst(10), meas("len", "pkt_0")),
+            ],
+            ensures: vec![],
+            decreases: None,
+        });
+
+        let errs_c4 = verify_module(&LpvmModule {
+            procs: vec![neg_case4],
+        })
+        .expect_err("Case 4 insufficient len must fail");
+        assert_eq!(errs_c4[0].code, ERR_PRECOND_UNMET);
+        assert!(
+            errs_c4[0].repair[0].contains("let end = off_0 + n_0; if end <= len_bytes(pkt_0)"),
+            "expected Case 4 sum-binding repair hint: {:?}",
+            errs_c4[0].repair
+        );
+    }
+
+    #[test]
+    fn spec009_generalized_add_sub_and_slice_bytes_backward_refinement() {
+        let shared_bytes = PlainType::shared(PlainType::resource("Bytes"));
+
+        // Generalized one-sided `add_int` backward witness: `assert x_0 + y_0 <= 10` fails with `x_0 + y_0 >= 11`.
+        let bad_add_upper = LpvmProc::new(
+            "bad_add_upper",
+            vec![
+                TypedReg::new("x_0", PlainType::int()),
+                TypedReg::new("y_0", PlainType::int()),
+            ],
+            vec![TypedReg::new("end_0", PlainType::int())],
+            LpvmBody::done(vec![
+                LpvmGoal::PrimOp {
+                    op: "add_int".into(),
+                    inputs: vec![LpvmVal::reg("x_0"), LpvmVal::reg("y_0")],
+                    outputs: vec![TypedReg::new("end_0", PlainType::int())],
+                },
+                LpvmGoal::AssertCmp {
+                    op: CmpOp::Le,
+                    lhs: LpvmVal::reg("end_0"),
+                    rhs: LpvmVal::IntLit(10),
+                },
+            ]),
+        )
+        .with_contracts(ProcContracts {
+            requires: vec![
+                atom(CmpOp::Ge, var("x_0"), cst(0)),
+                atom(CmpOp::Ge, var("y_0"), cst(0)),
+            ],
+            ensures: vec![],
+            decreases: None,
+        });
+        let errs_add = verify_module(&LpvmModule {
+            procs: vec![bad_add_upper],
+        })
+        .expect_err("unbounded sum <= 10 must fail");
+        assert_eq!(errs_add[0].code, ERR_UNPROVEN_ASSERT);
+        assert!(
+            errs_add[0].violation.contains("x_0 = 0, y_0 = 11")
+                || errs_add[0].violation.contains("x_0 = 11, y_0 = 0"),
+            "unexpected one-sided add_int witness: {}",
+            errs_add[0].violation
+        );
+
+        // `slice_bytes` backward refinement: `ensures len(out_0) <= 3` propagates `n_0 >= 4, len(pkt_0) >= 4`.
+        let bad_slice_post = LpvmProc::new(
+            "bad_slice_post",
+            vec![
+                TypedReg::new("pkt_0", shared_bytes.clone()),
+                TypedReg::new("n_0", PlainType::int()),
+            ],
+            vec![TypedReg::new("out_0", shared_bytes.clone())],
+            LpvmBody::done(vec![LpvmGoal::PrimOp {
+                op: "slice_bytes".into(),
+                inputs: vec![
+                    LpvmVal::reg("pkt_0"),
+                    LpvmVal::IntLit(0),
+                    LpvmVal::reg("n_0"),
+                ],
+                outputs: vec![TypedReg::new("out_0", shared_bytes)],
+            }]),
+        )
+        .with_contracts(ProcContracts {
+            requires: vec![
+                atom(CmpOp::Le, cst(0), var("n_0")),
+                atom(CmpOp::Le, var("n_0"), meas("len", "pkt_0")),
+            ],
+            ensures: vec![atom(CmpOp::Le, meas("len", "out_0"), cst(3))],
+            decreases: None,
+        });
+        let errs_slice_post = verify_module(&LpvmModule {
+            procs: vec![bad_slice_post],
+        })
+        .expect_err("slice_bytes postcondition can exceed 3");
+        assert_eq!(errs_slice_post[0].code, ERR_POSTCOND_UNMET);
+        assert!(
+            errs_slice_post[0]
+                .violation
+                .contains("n_0 = 4, len(pkt_0) = 4"),
+            "unexpected slice_bytes backward witness: {}",
+            errs_slice_post[0].violation
+        );
+    }
+
+    #[test]
+    fn spec009_pos_03_and_neg_03_eq_bytes_branch_length_refinement() {
+        let shared_bytes = PlainType::shared(PlainType::resource("Bytes"));
+        let auth_lit = LpvmVal::bytes(b"AUTH_OK!".as_slice());
+
+        // `POS-03`: `get_byte(tok, 7)` inside `if eq_bytes(tok, b"AUTH_OK!")` with zero `len_bytes` calls.
+        let pos_03 = LpvmProc::new(
+            "read_auth_suffix",
+            vec![TypedReg::new("tok_0", shared_bytes.clone())],
+            vec![TypedReg::new("out_0", PlainType::int())],
+            LpvmBody::switch_cmp(
+                vec![
+                    LpvmGoal::PrimOp {
+                        op: "const_bytes".into(),
+                        inputs: vec![auth_lit.clone()],
+                        outputs: vec![TypedReg::new("lit_0", shared_bytes.clone())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "eq_bytes".into(),
+                        inputs: vec![LpvmVal::reg("tok_0"), LpvmVal::reg("lit_0")],
+                        outputs: vec![TypedReg::new("eq_0", PlainType::bool_ty())],
+                    },
+                ],
+                CmpOp::Eq,
+                LpvmVal::reg("eq_0"),
+                LpvmVal::BoolLit(true),
+                LpvmBody::done(vec![LpvmGoal::PrimOp {
+                    op: "get_byte".into(),
+                    inputs: vec![LpvmVal::reg("tok_0"), LpvmVal::IntLit(7)],
+                    outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                }]),
+                LpvmBody::done(vec![LpvmGoal::PrimOp {
+                    op: "const_int".into(),
+                    inputs: vec![LpvmVal::IntLit(0)],
+                    outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                }]),
+            ),
+        )
+        .with_contracts(ProcContracts {
+            requires: vec![],
+            ensures: vec![
+                atom(CmpOp::Le, cst(0), var("out_0")),
+                atom(CmpOp::Le, var("out_0"), cst(255)),
+            ],
+            decreases: None,
+        });
+
+        // Inverted `== false` else-branch refinement via `copy_bool`.
+        let inverted_eq = LpvmProc::new(
+            "read_auth_suffix_inverted",
+            vec![TypedReg::new("tok_0", shared_bytes.clone())],
+            vec![TypedReg::new("out_0", PlainType::int())],
+            LpvmBody::switch_cmp(
+                vec![
+                    LpvmGoal::PrimOp {
+                        op: "const_bytes".into(),
+                        inputs: vec![auth_lit],
+                        outputs: vec![TypedReg::new("lit_0", shared_bytes.clone())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "eq_bytes".into(),
+                        inputs: vec![LpvmVal::reg("tok_0"), LpvmVal::reg("lit_0")],
+                        outputs: vec![TypedReg::new("eq_0", PlainType::bool_ty())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "copy_bool".into(),
+                        inputs: vec![LpvmVal::reg("eq_0")],
+                        outputs: vec![TypedReg::new("eq_1", PlainType::bool_ty())],
+                    },
+                ],
+                CmpOp::Eq,
+                LpvmVal::reg("eq_1"),
+                LpvmVal::BoolLit(false),
+                LpvmBody::done(vec![LpvmGoal::PrimOp {
+                    op: "const_int".into(),
+                    inputs: vec![LpvmVal::IntLit(0)],
+                    outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                }]),
+                LpvmBody::done(vec![LpvmGoal::PrimOp {
+                    op: "get_byte".into(),
+                    inputs: vec![LpvmVal::reg("tok_0"), LpvmVal::IntLit(7)],
+                    outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                }]),
+            ),
+        )
+        .with_contracts(ProcContracts {
+            requires: vec![],
+            ensures: vec![
+                atom(CmpOp::Le, cst(0), var("out_0")),
+                atom(CmpOp::Le, var("out_0"), cst(255)),
+            ],
+            decreases: None,
+        });
+
+        let opt_pos = verify_and_optimize(
+            &LpvmModule {
+                procs: vec![pos_03, inverted_eq],
+            },
+            &["read_auth_suffix", "read_auth_suffix_inverted"],
+        )
+        .expect("POS-03 and inverted eq_bytes refinement must verify");
+        assert_linear_single_use_invariants(&opt_pos);
+
+        // `NEG-03`: Unsound converse `assert len_bytes(pkt) != 4` in `else` branch rejected!
+        let neg_03 = LpvmProc::new(
+            "reject_eq_converse",
+            vec![TypedReg::new("pkt_0", shared_bytes.clone())],
+            vec![TypedReg::new("out_0", PlainType::int())],
+            LpvmBody::switch_cmp(
+                vec![
+                    LpvmGoal::PrimOp {
+                        op: "const_bytes".into(),
+                        inputs: vec![LpvmVal::bytes(b"LAM\x01".as_slice())],
+                        outputs: vec![TypedReg::new("lit_0", shared_bytes)],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "eq_bytes".into(),
+                        inputs: vec![LpvmVal::reg("pkt_0"), LpvmVal::reg("lit_0")],
+                        outputs: vec![TypedReg::new("eq_0", PlainType::bool_ty())],
+                    },
+                ],
+                CmpOp::Eq,
+                LpvmVal::reg("eq_0"),
+                LpvmVal::BoolLit(true),
+                LpvmBody::done(vec![LpvmGoal::PrimOp {
+                    op: "const_int".into(),
+                    inputs: vec![LpvmVal::IntLit(1)],
+                    outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                }]),
+                LpvmBody::done(vec![
+                    LpvmGoal::PrimOp {
+                        op: "len_bytes".into(),
+                        inputs: vec![LpvmVal::reg("pkt_0")],
+                        outputs: vec![TypedReg::new("plen_0", PlainType::int())],
+                    },
+                    LpvmGoal::AssertCmp {
+                        op: CmpOp::Ne,
+                        lhs: LpvmVal::reg("plen_0"),
+                        rhs: LpvmVal::IntLit(4),
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "const_int".into(),
+                        inputs: vec![LpvmVal::IntLit(0)],
+                        outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                    },
+                ]),
+            ),
+        )
+        .with_span(Span::point("bad_eq_converse.lam", 4, 1));
+
+        let errs_03 = verify_module(&LpvmModule {
+            procs: vec![neg_03],
+        })
+        .expect_err("NEG-03 unsound eq_bytes converse must be rejected");
+        assert_eq!(errs_03.len(), 1);
+        assert_eq!(errs_03[0].code, ERR_UNPROVEN_ASSERT);
+        assert!(
+            errs_03[0].violation.contains("len(pkt_0) = 4")
+                && errs_03[0].violation.contains("plen_0 = 4"),
+            "unexpected NEG-03 violation: {}",
+            errs_03[0].violation
+        );
+    }
+
+    #[test]
+    fn spec010_pos_01_retry_worker_and_pos_03_adaptive_backoff_zeno_verify() {
+        // `POS-01`: `RetryWorker` with `decreases 3 - attempts` and ZERO `invariant`.
+        let retry_step = LpvmProc::new(
+            "_zeno_step_RetryWorker",
+            vec![
+                TypedReg::new("attempts_0", PlainType::int()),
+                TypedReg::new("tag_retry_0", PlainType::bool_ty()),
+            ],
+            vec![
+                TypedReg::new("attempts_out", PlainType::int()),
+                TypedReg::new("zeno_fired", PlainType::int()),
+                TypedReg::new("zeno_cont", PlainType::int()),
+            ],
+            LpvmBody::switch_cmp(
+                vec![],
+                CmpOp::Eq,
+                LpvmVal::reg("tag_retry_0"),
+                LpvmVal::IntLit(0),
+                LpvmBody::done(vec![
+                    LpvmGoal::PrimOp {
+                        op: "copy_int".into(),
+                        inputs: vec![LpvmVal::reg("attempts_0")],
+                        outputs: vec![TypedReg::new("attempts_out", PlainType::int())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "const_int".into(),
+                        inputs: vec![LpvmVal::IntLit(0)],
+                        outputs: vec![TypedReg::new("zeno_fired", PlainType::int())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "const_int".into(),
+                        inputs: vec![LpvmVal::IntLit(0)],
+                        outputs: vec![TypedReg::new("zeno_cont", PlainType::int())],
+                    },
+                ]),
+                LpvmBody::switch_cmp(
+                    vec![],
+                    CmpOp::Ge,
+                    LpvmVal::reg("attempts_0"),
+                    LpvmVal::IntLit(3),
+                    LpvmBody::done(vec![
+                        LpvmGoal::PrimOp {
+                            op: "copy_int".into(),
+                            inputs: vec![LpvmVal::reg("attempts_0")],
+                            outputs: vec![TypedReg::new("attempts_out", PlainType::int())],
+                        },
+                        LpvmGoal::PrimOp {
+                            op: "const_int".into(),
+                            inputs: vec![LpvmVal::IntLit(1)],
+                            outputs: vec![TypedReg::new("zeno_fired", PlainType::int())],
+                        },
+                        LpvmGoal::PrimOp {
+                            op: "const_int".into(),
+                            inputs: vec![LpvmVal::IntLit(0)],
+                            outputs: vec![TypedReg::new("zeno_cont", PlainType::int())],
+                        },
+                    ]),
+                    LpvmBody::done(vec![
+                        LpvmGoal::PrimOp {
+                            op: "add_int".into(),
+                            inputs: vec![LpvmVal::reg("attempts_0"), LpvmVal::IntLit(1)],
+                            outputs: vec![TypedReg::new("attempts_out", PlainType::int())],
+                        },
+                        LpvmGoal::PrimOp {
+                            op: "const_int".into(),
+                            inputs: vec![LpvmVal::IntLit(1)],
+                            outputs: vec![TypedReg::new("zeno_fired", PlainType::int())],
+                        },
+                        LpvmGoal::PrimOp {
+                            op: "const_int".into(),
+                            inputs: vec![LpvmVal::IntLit(1)],
+                            outputs: vec![TypedReg::new("zeno_cont", PlainType::int())],
+                        },
+                    ]),
+                ),
+            ),
+        );
+
+        let retry_spec = ZenoSpec {
+            proc_name: "_zeno_step_RetryWorker".into(),
+            reactor_name: "RetryWorker".into(),
+            span: Span::point("retry_worker.lam", 8, 3),
+            variant_in: VarExpr::Diff(PosTerm::Const(3), PosTerm::Var("attempts_0".into())),
+            variant_out: VarExpr::Diff(PosTerm::Const(3), PosTerm::Var("attempts_out".into())),
+            fired_reg: "zeno_fired".into(),
+            cont_reg: "zeno_cont".into(),
+            cycle_desc: "`RetryWorker.step` -> `retry` -> `RetryWorker.step`".into(),
+        };
+
+        // `POS-03`: `AdaptiveBackoff` with dynamic delay `let d = if retries < 3 { 0 } else { 50 }; switch_cmp <=(d, 0)`.
+        let schedule_branch = |d_val: i64, out_reg: &str| {
+            LpvmBody::switch_cmp(
+                vec![LpvmGoal::PrimOp {
+                    op: "const_int".into(),
+                    inputs: vec![LpvmVal::IntLit(d_val)],
+                    outputs: vec![TypedReg::new("d_0", PlainType::int())],
+                }],
+                CmpOp::Le,
+                LpvmVal::reg("d_0"),
+                LpvmVal::IntLit(0),
+                LpvmBody::done(vec![
+                    LpvmGoal::PrimOp {
+                        op: "const_int".into(),
+                        inputs: vec![LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("zeno_fired", PlainType::int())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "const_int".into(),
+                        inputs: vec![LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("zeno_cont", PlainType::int())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "copy_int".into(),
+                        inputs: vec![LpvmVal::reg(out_reg)],
+                        outputs: vec![TypedReg::new("retries_out", PlainType::int())],
+                    },
+                ]),
+                LpvmBody::done(vec![
+                    LpvmGoal::PrimOp {
+                        op: "const_int".into(),
+                        inputs: vec![LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("zeno_fired", PlainType::int())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "const_int".into(),
+                        inputs: vec![LpvmVal::IntLit(0)],
+                        outputs: vec![TypedReg::new("zeno_cont", PlainType::int())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "copy_int".into(),
+                        inputs: vec![LpvmVal::reg(out_reg)],
+                        outputs: vec![TypedReg::new("retries_out", PlainType::int())],
+                    },
+                ]),
+            )
+        };
+
+        let adaptive_step = LpvmProc::new(
+            "_zeno_step_AdaptiveBackoff",
+            vec![TypedReg::new("retries_0", PlainType::int())],
+            vec![
+                TypedReg::new("retries_out", PlainType::int()),
+                TypedReg::new("zeno_fired", PlainType::int()),
+                TypedReg::new("zeno_cont", PlainType::int()),
+            ],
+            LpvmBody::switch_cmp(
+                vec![],
+                CmpOp::Lt,
+                LpvmVal::reg("retries_0"),
+                LpvmVal::IntLit(3),
+                LpvmBody::switch_cmp(
+                    vec![LpvmGoal::PrimOp {
+                        op: "add_int".into(),
+                        inputs: vec![LpvmVal::reg("retries_0"), LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("retries_1", PlainType::int())],
+                    }],
+                    CmpOp::Eq,
+                    LpvmVal::IntLit(0),
+                    LpvmVal::IntLit(0),
+                    schedule_branch(0, "retries_1"),
+                    schedule_branch(0, "retries_1"),
+                ),
+                schedule_branch(50, "retries_0"),
+            ),
+        );
+
+        let adaptive_spec = ZenoSpec {
+            proc_name: "_zeno_step_AdaptiveBackoff".into(),
+            reactor_name: "AdaptiveBackoff".into(),
+            span: Span::point("adaptive_backoff.lam", 5, 3),
+            variant_in: VarExpr::Diff(PosTerm::Const(3), PosTerm::Var("retries_0".into())),
+            variant_out: VarExpr::Diff(PosTerm::Const(3), PosTerm::Var("retries_out".into())),
+            fired_reg: "zeno_fired".into(),
+            cont_reg: "zeno_cont".into(),
+            cycle_desc: "`AdaptiveBackoff.attempt` -> `retry` -> `AdaptiveBackoff.attempt`".into(),
+        };
+
+        verify_zeno_specs(
+            &LpvmModule {
+                procs: vec![retry_step, adaptive_step],
+            },
+            &[retry_spec, adaptive_spec],
+            &PrimRegistry::with_builtins(),
+        )
+        .expect("POS-01 and POS-03 Zeno specs must verify");
+    }
+
+    #[test]
+    fn spec010_pos_04_batch_drainer_contracted_pop_head_and_diff_cross_state() {
+        let buf = PlainType::resource("Buf");
+        let list_buf = PlainType::resource("List(Buf)");
+
+        // Contracted `pop_head` helper (`requires 1 <= len(xs_0)`, `ensures len(xs_0) == len(xs_out) + 1`).
+        let pop_head = LpvmProc::new(
+            "pop_head",
+            vec![TypedReg::new("xs_0", list_buf.clone())],
+            vec![
+                TypedReg::new("h_out", buf),
+                TypedReg::new("xs_out", list_buf.clone()),
+            ],
+            LpvmBody::done(vec![LpvmGoal::PrimOp {
+                op: "unpack_cons".into(),
+                inputs: vec![LpvmVal::reg("xs_0")],
+                outputs: vec![
+                    TypedReg::new("h_out", PlainType::resource("Buf")),
+                    TypedReg::new("xs_out", list_buf.clone()),
+                ],
+            }]),
+        )
+        .with_contracts(ProcContracts {
+            requires: vec![atom(CmpOp::Le, cst(1), meas("len", "xs_0"))],
+            ensures: vec![atom(
+                CmpOp::Eq,
+                meas("len", "xs_0"),
+                LinTerm::MeasureOffset {
+                    measure: "len".into(),
+                    reg: "xs_out".into(),
+                    offset: 1,
+                },
+            )],
+            decreases: None,
+        });
+
+        let drainer_step = LpvmProc::new(
+            "_zeno_step_BatchDrainer",
+            vec![TypedReg::new("queue_buf_0", list_buf.clone())],
+            vec![
+                TypedReg::new("queue_buf_out", list_buf.clone()),
+                TypedReg::new("zeno_fired", PlainType::int()),
+                TypedReg::new("zeno_cont", PlainType::int()),
+            ],
+            LpvmBody::switch_cmp(
+                vec![LpvmGoal::PrimOp {
+                    op: "len_list".into(),
+                    inputs: vec![LpvmVal::reg("queue_buf_0")],
+                    outputs: vec![
+                        TypedReg::new("n_0", PlainType::int()),
+                        TypedReg::new("queue_buf_1", list_buf.clone()),
+                    ],
+                }],
+                CmpOp::Gt,
+                LpvmVal::reg("n_0"),
+                LpvmVal::IntLit(0),
+                LpvmBody::done(vec![
+                    LpvmGoal::Call {
+                        callee: "pop_head".into(),
+                        inputs: vec![LpvmVal::reg("queue_buf_1")],
+                        outputs: vec![
+                            TypedReg::new("pkt_0", PlainType::resource("Buf")),
+                            TypedReg::new("queue_buf_out", list_buf.clone()),
+                        ],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "close_handle".into(),
+                        inputs: vec![LpvmVal::reg("pkt_0")],
+                        outputs: vec![],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "const_int".into(),
+                        inputs: vec![LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("zeno_fired", PlainType::int())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "const_int".into(),
+                        inputs: vec![LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("zeno_cont", PlainType::int())],
+                    },
+                ]),
+                LpvmBody::done(vec![
+                    LpvmGoal::PrimOp {
+                        op: "len_list".into(),
+                        inputs: vec![LpvmVal::reg("queue_buf_1")],
+                        outputs: vec![
+                            TypedReg::new("unused_n", PlainType::int()),
+                            TypedReg::new("queue_buf_out", list_buf),
+                        ],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "const_int".into(),
+                        inputs: vec![LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("zeno_fired", PlainType::int())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "const_int".into(),
+                        inputs: vec![LpvmVal::IntLit(0)],
+                        outputs: vec![TypedReg::new("zeno_cont", PlainType::int())],
+                    },
+                ]),
+            ),
+        );
+
+        let drainer_spec = ZenoSpec {
+            proc_name: "_zeno_step_BatchDrainer".into(),
+            reactor_name: "BatchDrainer".into(),
+            span: Span::point("batch_drainer.lam", 42, 3),
+            variant_in: VarExpr::Term(meas("len", "queue_buf_0")),
+            variant_out: VarExpr::Term(meas("len", "queue_buf_out")),
+            fired_reg: "zeno_fired".into(),
+            cont_reg: "zeno_cont".into(),
+            cycle_desc: "`BatchDrainer.drain_step` -> `drain` -> `BatchDrainer.drain_step`".into(),
+        };
+
+        // 2-variable `Diff` cross-state variant `decreases limit - count`.
+        let diff_step = LpvmProc::new(
+            "_zeno_step_CrossDiff",
+            vec![
+                TypedReg::new("limit_0", PlainType::int()),
+                TypedReg::new("count_0", PlainType::int()),
+            ],
+            vec![
+                TypedReg::new("limit_out", PlainType::int()),
+                TypedReg::new("count_out", PlainType::int()),
+                TypedReg::new("zeno_fired", PlainType::int()),
+                TypedReg::new("zeno_cont", PlainType::int()),
+            ],
+            LpvmBody::switch_cmp(
+                vec![],
+                CmpOp::Lt,
+                LpvmVal::reg("count_0"),
+                LpvmVal::reg("limit_0"),
+                LpvmBody::done(vec![
+                    LpvmGoal::PrimOp {
+                        op: "copy_int".into(),
+                        inputs: vec![LpvmVal::reg("limit_0")],
+                        outputs: vec![TypedReg::new("limit_out", PlainType::int())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "add_int".into(),
+                        inputs: vec![LpvmVal::reg("count_0"), LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("count_out", PlainType::int())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "const_int".into(),
+                        inputs: vec![LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("zeno_fired", PlainType::int())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "const_int".into(),
+                        inputs: vec![LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("zeno_cont", PlainType::int())],
+                    },
+                ]),
+                LpvmBody::done(vec![
+                    LpvmGoal::PrimOp {
+                        op: "copy_int".into(),
+                        inputs: vec![LpvmVal::reg("limit_0")],
+                        outputs: vec![TypedReg::new("limit_out", PlainType::int())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "copy_int".into(),
+                        inputs: vec![LpvmVal::reg("count_0")],
+                        outputs: vec![TypedReg::new("count_out", PlainType::int())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "const_int".into(),
+                        inputs: vec![LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("zeno_fired", PlainType::int())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "const_int".into(),
+                        inputs: vec![LpvmVal::IntLit(0)],
+                        outputs: vec![TypedReg::new("zeno_cont", PlainType::int())],
+                    },
+                ]),
+            ),
+        );
+
+        let diff_spec = ZenoSpec {
+            proc_name: "_zeno_step_CrossDiff".into(),
+            reactor_name: "CrossDiff".into(),
+            span: Span::point("cross_diff.lam", 5, 3),
+            variant_in: VarExpr::Diff(PosTerm::Var("limit_0".into()), PosTerm::Var("count_0".into())),
+            variant_out: VarExpr::Diff(
+                PosTerm::Var("limit_out".into()),
+                PosTerm::Var("count_out".into()),
+            ),
+            fired_reg: "zeno_fired".into(),
+            cont_reg: "zeno_cont".into(),
+            cycle_desc: "`CrossDiff.step` -> `tick` -> `CrossDiff.step`".into(),
+        };
+
+        verify_zeno_specs(
+            &LpvmModule {
+                procs: vec![pop_head, drainer_step, diff_step],
+            },
+            &[drainer_spec, diff_spec],
+            &PrimRegistry::with_builtins(),
+        )
+        .expect("POS-04 BatchDrainer and 2-var Diff Zeno specs must verify");
+    }
+
+    #[test]
+    fn spec010_neg_02_neg_03_neg_04_and_diff_non_increase_failures() {
+        // `NEG-02`: Forgotten bump failing `(Zeno-Strict)` (`attempts_0 = 0`, `attempts_out = 0`).
+        let forgot_bump = LpvmProc::new(
+            "_zeno_step_ForgotBump",
+            vec![TypedReg::new("attempts_0", PlainType::int())],
+            vec![
+                TypedReg::new("attempts_out", PlainType::int()),
+                TypedReg::new("zeno_fired", PlainType::int()),
+                TypedReg::new("zeno_cont", PlainType::int()),
+            ],
+            LpvmBody::switch_cmp(
+                vec![],
+                CmpOp::Ge,
+                LpvmVal::reg("attempts_0"),
+                LpvmVal::IntLit(3),
+                LpvmBody::done(vec![
+                    LpvmGoal::PrimOp {
+                        op: "copy_int".into(),
+                        inputs: vec![LpvmVal::reg("attempts_0")],
+                        outputs: vec![TypedReg::new("attempts_out", PlainType::int())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "const_int".into(),
+                        inputs: vec![LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("zeno_fired", PlainType::int())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "const_int".into(),
+                        inputs: vec![LpvmVal::IntLit(0)],
+                        outputs: vec![TypedReg::new("zeno_cont", PlainType::int())],
+                    },
+                ]),
+                LpvmBody::done(vec![
+                    LpvmGoal::PrimOp {
+                        op: "copy_int".into(),
+                        inputs: vec![LpvmVal::reg("attempts_0")],
+                        outputs: vec![TypedReg::new("attempts_out", PlainType::int())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "const_int".into(),
+                        inputs: vec![LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("zeno_fired", PlainType::int())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "const_int".into(),
+                        inputs: vec![LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("zeno_cont", PlainType::int())],
+                    },
+                ]),
+            ),
+        );
+        let forgot_spec = ZenoSpec {
+            proc_name: "_zeno_step_ForgotBump".into(),
+            reactor_name: "ForgotBump".into(),
+            span: Span::point("forgot_bump.lam", 8, 3),
+            variant_in: VarExpr::Diff(PosTerm::Const(3), PosTerm::Var("attempts_0".into())),
+            variant_out: VarExpr::Diff(PosTerm::Const(3), PosTerm::Var("attempts_out".into())),
+            fired_reg: "zeno_fired".into(),
+            cont_reg: "zeno_cont".into(),
+            cycle_desc: "`ForgotBump.step` -> `retry` -> `ForgotBump.step`".into(),
+        };
+        let err_neg02 = verify_zeno_specs(
+            &LpvmModule {
+                procs: vec![forgot_bump],
+            },
+            &[forgot_spec],
+            &PrimRegistry::with_builtins(),
+        )
+        .expect_err("NEG-02 must fail (Zeno-Strict)");
+        assert_eq!(err_neg02[0].code, ERR_ZENO_MICROSTEP);
+        assert!(
+            err_neg02[0].violation.contains("(Zeno-Strict)")
+                && err_neg02[0].violation.contains("attempts_0 = 0")
+                && err_neg02[0].violation.contains("attempts_out = 0")
+                && err_neg02[0]
+                    .violation
+                    .contains("variant_curr = 3, variant_next = 3"),
+            "unexpected NEG-02 violation: {}",
+            err_neg02[0].violation
+        );
+
+        // `NEG-03`: Unbounded countdown failing `(Zeno-Bounded)` (`rem_0 = 0, rem_out = -1`).
+        let unbounded = LpvmProc::new(
+            "_zeno_step_UnboundedCountdown",
+            vec![TypedReg::new("rem_0", PlainType::int())],
+            vec![
+                TypedReg::new("rem_out", PlainType::int()),
+                TypedReg::new("zeno_fired", PlainType::int()),
+                TypedReg::new("zeno_cont", PlainType::int()),
+            ],
+            LpvmBody::done(vec![
+                LpvmGoal::PrimOp {
+                    op: "sub_int".into(),
+                    inputs: vec![LpvmVal::reg("rem_0"), LpvmVal::IntLit(1)],
+                    outputs: vec![TypedReg::new("rem_out", PlainType::int())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "const_int".into(),
+                    inputs: vec![LpvmVal::IntLit(1)],
+                    outputs: vec![TypedReg::new("zeno_fired", PlainType::int())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "const_int".into(),
+                    inputs: vec![LpvmVal::IntLit(1)],
+                    outputs: vec![TypedReg::new("zeno_cont", PlainType::int())],
+                },
+            ]),
+        );
+        let unbounded_spec = ZenoSpec {
+            proc_name: "_zeno_step_UnboundedCountdown".into(),
+            reactor_name: "UnboundedCountdown".into(),
+            span: Span::point("unbounded_countdown.lam", 4, 3),
+            variant_in: VarExpr::Term(var("rem_0")),
+            variant_out: VarExpr::Term(var("rem_out")),
+            fired_reg: "zeno_fired".into(),
+            cont_reg: "zeno_cont".into(),
+            cycle_desc: "`UnboundedCountdown.step` -> `tick` -> `UnboundedCountdown.step`".into(),
+        };
+        let err_neg03 = verify_zeno_specs(
+            &LpvmModule {
+                procs: vec![unbounded],
+            },
+            &[unbounded_spec],
+            &PrimRegistry::with_builtins(),
+        )
+        .expect_err("NEG-03 must fail (Zeno-Bounded)");
+        assert_eq!(err_neg03[0].code, ERR_ZENO_MICROSTEP);
+        assert!(
+            err_neg03[0].violation.contains("(Zeno-Bounded)")
+                && err_neg03[0].violation.contains("rem_0 = 0")
+                && err_neg03[0].violation.contains("rem_out = -1")
+                && err_neg03[0]
+                    .violation
+                    .contains("variant_curr = 0, variant_next = -1"),
+            "unexpected NEG-03 violation: {}",
+            err_neg03[0].violation
+        );
+
+        // `NEG-04`: Multi-schedule reset sneak attack `else { ~rem := 1; }` failing `(Zeno-NonIncrease)`.
+        let multi_sched = LpvmProc::new(
+            "_zeno_step_MultiSchedReset",
+            vec![TypedReg::new("rem_0", PlainType::int())],
+            vec![
+                TypedReg::new("rem_out", PlainType::int()),
+                TypedReg::new("zeno_fired", PlainType::int()),
+                TypedReg::new("zeno_cont", PlainType::int()),
+            ],
+            LpvmBody::switch_cmp(
+                vec![],
+                CmpOp::Gt,
+                LpvmVal::reg("rem_0"),
+                LpvmVal::IntLit(0),
+                LpvmBody::done(vec![
+                    LpvmGoal::PrimOp {
+                        op: "sub_int".into(),
+                        inputs: vec![LpvmVal::reg("rem_0"), LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("rem_out", PlainType::int())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "const_int".into(),
+                        inputs: vec![LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("zeno_fired", PlainType::int())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "const_int".into(),
+                        inputs: vec![LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("zeno_cont", PlainType::int())],
+                    },
+                ]),
+                LpvmBody::done(vec![
+                    LpvmGoal::PrimOp {
+                        op: "const_int".into(),
+                        inputs: vec![LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("rem_out", PlainType::int())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "const_int".into(),
+                        inputs: vec![LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("zeno_fired", PlainType::int())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "const_int".into(),
+                        inputs: vec![LpvmVal::IntLit(0)],
+                        outputs: vec![TypedReg::new("zeno_cont", PlainType::int())],
+                    },
+                ]),
+            ),
+        );
+        let multi_sched_spec = ZenoSpec {
+            proc_name: "_zeno_step_MultiSchedReset".into(),
+            reactor_name: "MultiSchedReset".into(),
+            span: Span::point("multi_sched_reset.lam", 4, 3),
+            variant_in: VarExpr::Term(var("rem_0")),
+            variant_out: VarExpr::Term(var("rem_out")),
+            fired_reg: "zeno_fired".into(),
+            cont_reg: "zeno_cont".into(),
+            cycle_desc: "`MultiSchedReset.step` -> `w` -> `MultiSchedReset.step`".into(),
+        };
+        let err_neg04 = verify_zeno_specs(
+            &LpvmModule {
+                procs: vec![multi_sched],
+            },
+            &[multi_sched_spec],
+            &PrimRegistry::with_builtins(),
+        )
+        .expect_err("NEG-04 must fail (Zeno-NonIncrease)");
+        assert_eq!(err_neg04[0].code, ERR_ZENO_MICROSTEP);
+        assert!(
+            err_neg04[0].violation.contains("(Zeno-NonIncrease)")
+                && err_neg04[0].violation.contains("rem_0 = 0")
+                && err_neg04[0].violation.contains("rem_out = 1")
+                && err_neg04[0]
+                    .violation
+                    .contains("variant_curr = 0, variant_next = 1"),
+            "unexpected NEG-04 violation: {}",
+            err_neg04[0].violation
+        );
+
+        // 2-variable `Diff` failing `(Zeno-NonIncrease)` (`limit_out = limit_0 + 1` when `zeno_cont == 0`).
+        let diff_bad = LpvmProc::new(
+            "_zeno_step_DiffNonIncBad",
+            vec![
+                TypedReg::new("limit_0", PlainType::int()),
+                TypedReg::new("count_0", PlainType::int()),
+            ],
+            vec![
+                TypedReg::new("limit_out", PlainType::int()),
+                TypedReg::new("count_out", PlainType::int()),
+                TypedReg::new("zeno_fired", PlainType::int()),
+                TypedReg::new("zeno_cont", PlainType::int()),
+            ],
+            LpvmBody::done(vec![
+                LpvmGoal::PrimOp {
+                    op: "add_int".into(),
+                    inputs: vec![LpvmVal::reg("limit_0"), LpvmVal::IntLit(1)],
+                    outputs: vec![TypedReg::new("limit_out", PlainType::int())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "copy_int".into(),
+                    inputs: vec![LpvmVal::reg("count_0")],
+                    outputs: vec![TypedReg::new("count_out", PlainType::int())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "const_int".into(),
+                    inputs: vec![LpvmVal::IntLit(1)],
+                    outputs: vec![TypedReg::new("zeno_fired", PlainType::int())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "const_int".into(),
+                    inputs: vec![LpvmVal::IntLit(0)],
+                    outputs: vec![TypedReg::new("zeno_cont", PlainType::int())],
+                },
+            ]),
+        );
+        let diff_bad_spec = ZenoSpec {
+            proc_name: "_zeno_step_DiffNonIncBad".into(),
+            reactor_name: "DiffNonIncBad".into(),
+            span: Span::point("diff_bad.lam", 3, 3),
+            variant_in: VarExpr::Diff(PosTerm::Var("limit_0".into()), PosTerm::Var("count_0".into())),
+            variant_out: VarExpr::Diff(
+                PosTerm::Var("limit_out".into()),
+                PosTerm::Var("count_out".into()),
+            ),
+            fired_reg: "zeno_fired".into(),
+            cont_reg: "zeno_cont".into(),
+            cycle_desc: "`DiffNonIncBad.step` -> `w` -> `DiffNonIncBad.step`".into(),
+        };
+        let err_diff_bad = verify_zeno_specs(
+            &LpvmModule {
+                procs: vec![diff_bad],
+            },
+            &[diff_bad_spec],
+            &PrimRegistry::with_builtins(),
+        )
+        .expect_err("2-var Diff (Zeno-NonIncrease) violation must fail");
+        assert_eq!(err_diff_bad[0].code, ERR_ZENO_MICROSTEP);
+        assert!(
+            err_diff_bad[0].violation.contains("(Zeno-NonIncrease)")
+                && err_diff_bad[0]
+                    .violation
+                    .contains("variant_curr = 0, variant_next = 1"),
+            "unexpected 2-var Diff violation: {}",
+            err_diff_bad[0].violation
+        );
+
+        // Adversarial 2-var `Diff` interval regression:
+        // Helper `jitter_limit` satisfies `limit_0 - 1 <= limit_out <= limit_0 + 2` while
+        // `count_out == count_0 + 2` (`B = -2`, `A in [-1, 2]`). At `limit_out = limit_0 + 2`,
+        // `limit_out - count_out == limit_0 - count_0` (`(Zeno-Strict)` fails at the upper endpoint
+        // even though `A = 1` inside `A >= 1` would be strictly decreasing!).
+        let jitter_limit = LpvmProc::new(
+            "jitter_limit",
+            vec![TypedReg::new("l_in", PlainType::int())],
+            vec![TypedReg::new("l_out", PlainType::int())],
+            LpvmBody::done(vec![LpvmGoal::PrimOp {
+                op: "add_int".into(),
+                inputs: vec![LpvmVal::reg("l_in"), LpvmVal::IntLit(2)],
+                outputs: vec![TypedReg::new("l_out", PlainType::int())],
+            }]),
+        )
+        .with_contracts(ProcContracts {
+            requires: vec![],
+            ensures: vec![
+                atom(
+                    CmpOp::Le,
+                    LinTerm::VarOffset {
+                        reg: "l_in".into(),
+                        offset: -1,
+                    },
+                    var("l_out"),
+                ),
+                atom(
+                    CmpOp::Le,
+                    var("l_out"),
+                    LinTerm::VarOffset {
+                        reg: "l_in".into(),
+                        offset: 2,
+                    },
+                ),
+            ],
+            decreases: None,
+        });
+        let mut reg_with_jitter = PrimRegistry::with_builtins();
+        reg_with_jitter.register(PrimSpec {
+            name: "ext_jitter_limit".into(),
+            inputs: vec!["l_in".into()],
+            outputs: vec!["l_out".into()],
+            requires: vec![],
+            ensures: jitter_limit.contracts.ensures.clone(),
+            effect_class: PrimEffectClass::Pure,
+        });
+        let adv_step = LpvmProc::new(
+            "_zeno_step_AdvDiffInterval",
+            vec![
+                TypedReg::new("limit_0", PlainType::int()),
+                TypedReg::new("count_0", PlainType::int()),
+            ],
+            vec![
+                TypedReg::new("limit_out", PlainType::int()),
+                TypedReg::new("count_out", PlainType::int()),
+                TypedReg::new("zeno_fired", PlainType::int()),
+                TypedReg::new("zeno_cont", PlainType::int()),
+            ],
+            LpvmBody::switch_cmp(
+                vec![LpvmGoal::PrimOp {
+                    op: "add_int".into(),
+                    inputs: vec![LpvmVal::reg("count_0"), LpvmVal::IntLit(3)],
+                    outputs: vec![TypedReg::new("thr_0", PlainType::int())],
+                }],
+                CmpOp::Ge,
+                LpvmVal::reg("limit_0"),
+                LpvmVal::reg("thr_0"),
+                LpvmBody::done(vec![
+                    LpvmGoal::Call {
+                        callee: "ext_jitter_limit".into(),
+                        inputs: vec![LpvmVal::reg("limit_0")],
+                        outputs: vec![TypedReg::new("limit_out", PlainType::int())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "add_int".into(),
+                        inputs: vec![LpvmVal::reg("count_0"), LpvmVal::IntLit(2)],
+                        outputs: vec![TypedReg::new("count_out", PlainType::int())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "const_int".into(),
+                        inputs: vec![LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("zeno_fired", PlainType::int())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "const_int".into(),
+                        inputs: vec![LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("zeno_cont", PlainType::int())],
+                    },
+                ]),
+                LpvmBody::done(vec![
+                    LpvmGoal::PrimOp {
+                        op: "copy_int".into(),
+                        inputs: vec![LpvmVal::reg("limit_0")],
+                        outputs: vec![TypedReg::new("limit_out", PlainType::int())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "copy_int".into(),
+                        inputs: vec![LpvmVal::reg("count_0")],
+                        outputs: vec![TypedReg::new("count_out", PlainType::int())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "const_int".into(),
+                        inputs: vec![LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("zeno_fired", PlainType::int())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "const_int".into(),
+                        inputs: vec![LpvmVal::IntLit(0)],
+                        outputs: vec![TypedReg::new("zeno_cont", PlainType::int())],
+                    },
+                ]),
+            ),
+        );
+        let adv_spec = ZenoSpec {
+            proc_name: "_zeno_step_AdvDiffInterval".into(),
+            reactor_name: "AdvDiffInterval".into(),
+            span: Span::point("adv_diff.lam", 4, 3),
+            variant_in: VarExpr::Diff(PosTerm::Var("limit_0".into()), PosTerm::Var("count_0".into())),
+            variant_out: VarExpr::Diff(
+                PosTerm::Var("limit_out".into()),
+                PosTerm::Var("count_out".into()),
+            ),
+            fired_reg: "zeno_fired".into(),
+            cont_reg: "zeno_cont".into(),
+            cycle_desc: "`AdvDiffInterval.step` -> `w` -> `AdvDiffInterval.step`".into(),
+        };
+        let err_adv = verify_zeno_specs(
+            &LpvmModule {
+                procs: vec![adv_step],
+            },
+            &[adv_spec],
+            &reg_with_jitter,
+        )
+        .expect_err("adversarial 2-var Diff interval failing at upper endpoint must be rejected");
+        assert_eq!(err_adv[0].code, ERR_ZENO_MICROSTEP);
+        assert!(
+            err_adv[0].violation.contains("(Zeno-Strict)")
+                && err_adv[0]
+                    .violation
+                    .contains("variant_curr = 3, variant_next = 3")
+                && !err_adv[0].violation.contains("len(limit_0)"),
+            "expected clean (Zeno-Strict) witness, got: {}",
+            err_adv[0].violation
         );
     }
 }

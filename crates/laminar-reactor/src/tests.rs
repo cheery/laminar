@@ -5,17 +5,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use laminar_core::{
-    CmpOp, FlowType, LpvmBody, LpvmEnd, LpvmModule, LpvmProc, LpvmVal, ParamType, PlainType,
-    RetType, Span, TypedReg,
+    CmpOp, FlowType, LinTerm, LpvmBody, LpvmEnd, LpvmModule, LpvmProc, LpvmVal, ParamType,
+    PlainType, PosTerm, RetType, Span, TypedReg, VarExpr,
 };
 
 use crate::{
-    can_run_now, clamp_physical_floor, codes, compile_module, compute_reactor_feedthrough,
-    verify_module, AccessKind, ActionCapBinding, ActionDecl, ActionOrigin, ChildDecl, Connection,
-    EffectBinding, EventQueue, PortDecl, PortRef, Priority, PushOutcome, ReactionBlock,
-    ReactionBody, ReactionDecl, ReactionOp, ReactionTarget, ReactorDecl, ReactorModule, ReaderKind,
-    ScheduleOutcome, SourceBinding, SpacingPolicy, StateDecl, Tag, TriggerBinding,
-    CAUSALITY_CYCLE_CODE, DEFAULT_PHYSICAL_CAPACITY,
+    can_run_now, clamp_physical_floor, codes, compile_module, compute_action_bases,
+    compute_reactor_feedthrough, compute_state_bases, is_zero_delay_logical_action,
+    resolve_decreases_for_scc, verify_module, AccessKind, ActionCapBinding, ActionDecl,
+    ActionOrigin, ChildDecl, Connection, EffectBinding, EventQueue, PortDecl, PortRef, Priority,
+    PushOutcome, ReactionBlock, ReactionBody, ReactionDecl, ReactionOp, ReactionTarget,
+    ReactorDecl, ReactorModule, ReaderKind, ScheduleOutcome, SourceBinding, SpacingPolicy,
+    StateDecl, Tag, TriggerBinding, CAUSALITY_CYCLE_CODE, DEFAULT_PHYSICAL_CAPACITY,
+    ZENO_MICROSTEP_CODE,
 };
 
 // ============================================================================
@@ -2623,5 +2625,758 @@ fn spec_007_pos_03_startup_origin_clamping_shutdown_seal_and_unrestricted_drop_r
         uq.push_physical("replace_in", Tag::new(6, 0), 40),
         PushOutcome::Scheduled(Tag::new(12, 0))
     );
+}
+
+// ============================================================================
+// Spec 010: Zero-Delay Microstep Graph (`G_0`), Tarjan SCCs, & Sink Cones `C*`
+// ============================================================================
+
+fn make_retry_worker_decl(file: &str, with_decreases: bool) -> ReactorDecl {
+    let mut worker = ReactorDecl::new("RetryWorker", Span::point(file, 5, 1));
+    worker.state = Some(StateDecl::with_init(
+        "attempts",
+        PlainType::int(),
+        Span::point(file, 6, 3),
+    ));
+    worker.outputs.push(PortDecl::new(
+        "done",
+        PlainType::int(),
+        Span::point(file, 7, 3),
+    ));
+    worker.actions.push(
+        ActionDecl::logical("retry", PlainType::int(), Span::point(file, 8, 3))
+            .with_min_delay(0)
+            .with_min_spacing(0)
+            .with_policy(SpacingPolicy::Defer),
+    );
+    if with_decreases {
+        worker = worker.with_decreases(
+            VarExpr::Diff(PosTerm::Const(3), PosTerm::Var("attempts".into())),
+            Span::point(file, 9, 3),
+        );
+    }
+
+    worker.reactions.push(ReactionDecl {
+        name: "boot".into(),
+        priority: Priority::Ordered(1),
+        state_flow: Some(FlowType::invariant(PlainType::int())),
+        triggers: vec![TriggerBinding::startup(Span::point(file, 11, 17))],
+        sources: vec![],
+        effects: vec![],
+        actions: vec![ActionCapBinding::new("retry", Span::point(file, 12, 17))],
+        body: ReactionBody::with_state_in(
+            "att_0",
+            ReactionBlock::done(vec![
+                ReactionOp::WriteState {
+                    val: LpvmVal::IntLit(1),
+                    span: Span::point(file, 13, 5),
+                },
+                ReactionOp::ScheduleAction {
+                    action: "retry".into(),
+                    delay: LpvmVal::IntLit(0),
+                    payload: Some(LpvmVal::IntLit(0)),
+                    span: Span::point(file, 14, 5),
+                },
+            ]),
+        ),
+        span: Span::point(file, 10, 3),
+    });
+
+    worker.reactions.push(ReactionDecl {
+        name: "step".into(),
+        priority: Priority::Ordered(2),
+        state_flow: Some(FlowType::invariant(PlainType::int())),
+        triggers: vec![TriggerBinding::action(
+            "x_ret",
+            "retry",
+            Span::point(file, 18, 17),
+        )],
+        sources: vec![],
+        effects: vec![EffectBinding::new(
+            PortRef::local("done"),
+            Span::point(file, 19, 17),
+        )],
+        actions: vec![ActionCapBinding::new("retry", Span::point(file, 20, 17))],
+        body: ReactionBody::with_state_in(
+            "att_0",
+            ReactionBlock::switch_cmp(
+                vec![],
+                CmpOp::Ge,
+                LpvmVal::reg("att_0"),
+                LpvmVal::IntLit(3),
+                ReactionBlock::done(vec![ReactionOp::SetSharedPort {
+                    port: PortRef::local("done"),
+                    val: Some(LpvmVal::reg("x_ret")),
+                    span: Span::point(file, 22, 7),
+                }]),
+                ReactionBlock::done(vec![
+                    ReactionOp::PrimOp {
+                        op: "add_int".into(),
+                        inputs: vec![LpvmVal::reg("att_0"), LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("att_1", PlainType::int())],
+                        span: Span::point(file, 24, 7),
+                    },
+                    ReactionOp::WriteState {
+                        val: LpvmVal::reg("att_1"),
+                        span: Span::point(file, 24, 7),
+                    },
+                    ReactionOp::ScheduleAction {
+                        action: "retry".into(),
+                        delay: LpvmVal::IntLit(0),
+                        payload: Some(LpvmVal::reg("x_ret")),
+                        span: Span::point(file, 25, 7),
+                    },
+                ]),
+                Span::point(file, 21, 5),
+            ),
+        ),
+        span: Span::point(file, 17, 3),
+    });
+
+    worker
+}
+
+#[test]
+fn spec_010_acyclic_fast_path_excludes_positive_delay_spacing_physical_and_dags() {
+    let f = "acyclic_zeno.lam";
+
+    // 1. `min_delay: 1` logical action self-loop is Zeno-free.
+    assert!(!is_zero_delay_logical_action(
+        &ActionDecl::logical("t", PlainType::int(), Span::point(f, 1, 1)).with_min_delay(1)
+    ));
+    let mut r_delay = make_retry_worker_decl(f, false);
+    r_delay.actions[0] = ActionDecl::logical("retry", PlainType::int(), Span::point(f, 8, 3))
+        .with_min_delay(1)
+        .with_min_spacing(0);
+    let v_delay = verify_module(&ReactorModule::new(vec![r_delay], "RetryWorker"))
+        .expect("min_delay >= 1 verifies");
+    assert!(v_delay.zeno.is_zeno_free_trivially());
+    assert!(!v_delay.zeno.has_unbounded_cycles());
+
+    // 2. `min_spacing: 1` logical action self-loop under `Defer`, `Drop`, and `Replace` is Zeno-free.
+    for policy in [
+        SpacingPolicy::Defer,
+        SpacingPolicy::Drop,
+        SpacingPolicy::Replace,
+    ] {
+        let act = ActionDecl::logical("retry", PlainType::int(), Span::point(f, 8, 3))
+            .with_min_delay(0)
+            .with_min_spacing(1)
+            .with_policy(policy);
+        assert!(!is_zero_delay_logical_action(&act));
+        let mut r_space = make_retry_worker_decl(f, false);
+        r_space.actions[0] = act;
+        let v_space = verify_module(&ReactorModule::new(vec![r_space], "RetryWorker"))
+            .expect("min_spacing >= 1 verifies");
+        assert!(v_space.zeno.is_zeno_free_trivially());
+    }
+
+    // 3. `physical action` triggers are excluded from `A_L^{0,0}`.
+    assert!(!is_zero_delay_logical_action(&ActionDecl::physical(
+        "irq",
+        PlainType::int(),
+        Span::point(f, 1, 1)
+    )));
+    let mut r_phys = ReactorDecl::new("PhysReactor", Span::point(f, 1, 1));
+    r_phys
+        .actions
+        .push(ActionDecl::physical("irq", PlainType::int(), Span::point(f, 2, 3)));
+    r_phys
+        .outputs
+        .push(PortDecl::new("out_v", PlainType::int(), Span::point(f, 3, 3)));
+    r_phys.reactions.push(ReactionDecl {
+        name: "on_irq".into(),
+        priority: Priority::Stateless,
+        state_flow: None,
+        triggers: vec![TriggerBinding::action("v", "irq", Span::point(f, 4, 15))],
+        sources: vec![],
+        effects: vec![EffectBinding::new(PortRef::local("out_v"), Span::point(f, 4, 30))],
+        actions: vec![],
+        body: ReactionBody::new(ReactionBlock::done(vec![ReactionOp::SetSharedPort {
+            port: PortRef::local("out_v"),
+            val: Some(LpvmVal::reg("v")),
+            span: Span::point(f, 5, 5),
+        }])),
+        span: Span::point(f, 4, 3),
+    });
+    let v_phys = verify_module(&ReactorModule::new(vec![r_phys], "PhysReactor"))
+        .expect("physical action reactor verifies");
+    assert!(v_phys.zeno.zero_delay_actions.is_empty());
+    assert!(v_phys.zeno.is_zeno_free_trivially());
+
+    // 4. Positive constant `schedule(~retry, 5, ...)` on `min_delay: 0, min_spacing: 0` induces no `G_0` edge.
+    let mut r_pos_const = make_retry_worker_decl(f, false);
+    r_pos_const.reactions[1].body = ReactionBody::with_state_in(
+        "att_0",
+        ReactionBlock::done(vec![ReactionOp::ScheduleAction {
+            action: "retry".into(),
+            delay: LpvmVal::IntLit(5),
+            payload: Some(LpvmVal::reg("x_ret")),
+            span: Span::point(f, 25, 7),
+        }]),
+    );
+    let v_pos = verify_module(&ReactorModule::new(vec![r_pos_const], "RetryWorker"))
+        .expect("positive constant delay verifies");
+    assert_eq!(v_pos.zeno.zero_delay_actions.len(), 1);
+    assert!(v_pos.zeno.edges.is_empty());
+    assert!(v_pos.zeno.is_zeno_free_trivially());
+
+    // 5. One-shot `a ->_0 b` DAG has edge `a ->_0 b` but zero recursive SCCs.
+    let mut r_dag = ReactorDecl::new("OneShotDag", Span::point(f, 1, 1));
+    r_dag.actions.push(ActionDecl::logical("a", PlainType::unit(), Span::point(f, 2, 3)));
+    r_dag.actions.push(ActionDecl::logical("b", PlainType::unit(), Span::point(f, 3, 3)));
+    r_dag.outputs.push(PortDecl::new("out", PlainType::int(), Span::point(f, 4, 3)));
+    r_dag.reactions.push(ReactionDecl {
+        name: "r1".into(),
+        priority: Priority::Stateless,
+        state_flow: None,
+        triggers: vec![TriggerBinding::unit_action("a", Span::point(f, 5, 15))],
+        sources: vec![],
+        effects: vec![],
+        actions: vec![ActionCapBinding::new("b", Span::point(f, 5, 25))],
+        body: ReactionBody::new(ReactionBlock::done(vec![ReactionOp::ScheduleAction {
+            action: "b".into(),
+            delay: LpvmVal::IntLit(0),
+            payload: None,
+            span: Span::point(f, 6, 5),
+        }])),
+        span: Span::point(f, 5, 3),
+    });
+    r_dag.reactions.push(ReactionDecl {
+        name: "r2".into(),
+        priority: Priority::Stateless,
+        state_flow: None,
+        triggers: vec![TriggerBinding::unit_action("b", Span::point(f, 8, 15))],
+        sources: vec![],
+        effects: vec![EffectBinding::new(PortRef::local("out"), Span::point(f, 8, 25))],
+        actions: vec![],
+        body: ReactionBody::new(ReactionBlock::done(vec![ReactionOp::SetSharedPort {
+            port: PortRef::local("out"),
+            val: Some(LpvmVal::IntLit(1)),
+            span: Span::point(f, 9, 5),
+        }])),
+        span: Span::point(f, 8, 3),
+    });
+    let v_dag = verify_module(&ReactorModule::new(vec![r_dag], "OneShotDag"))
+        .expect("one-shot DAG verifies");
+    assert_eq!(v_dag.zeno.edges.len(), 1);
+    assert!(v_dag.zeno.is_zeno_free_trivially());
+}
+
+#[test]
+fn spec_010_recursive_scc_detection_self_loop_mutual_dynamic_and_port_chain() {
+    // 1. Single-action self-loop (`RetryWorker` unannotated): passes Stage 3 `verify_module`
+    //    (for `laminar check`), records recursive SCC & `E-VERIFY-ZENO-MICROSTEP` diagnostic.
+    let unannotated = make_retry_worker_decl("retry_unannotated.lam", false);
+    let v_retry = verify_module(&ReactorModule::new(vec![unannotated], "RetryWorker"))
+        .expect("unannotated cycle passes Stage 3 check");
+    assert!(!v_retry.zeno.is_zeno_free_trivially());
+    assert!(v_retry.zeno.has_unbounded_cycles());
+    assert_eq!(v_retry.zeno.recursive_sccs.len(), 1);
+    let scc = &v_retry.zeno.recursive_sccs[0];
+    assert_eq!(
+        v_retry.zeno.format_cycle(&v_retry.hierarchy, scc),
+        "`RetryWorker.step` -> `retry` (`min_delay: 0, min_spacing: 0`) -> `RetryWorker.step`"
+    );
+    let diag = v_retry
+        .zeno
+        .missing_variant_diagnostic(&v_retry.hierarchy, scc);
+    assert_eq!(diag.code, ZENO_MICROSTEP_CODE);
+    assert!(diag.violation.contains("RetryWorker.step"));
+    assert!(diag.violation.contains("G_0(RetryWorker)"));
+
+    // 2. Mutual two-action cycle (`PingPong`: `ping ->_0 pong ->_0 ping`).
+    let f = "ping_pong.lam";
+    let mut pp = ReactorDecl::new("PingPong", Span::point(f, 1, 1))
+        .with_decreases(VarExpr::Term(LinTerm::Base(PosTerm::Var("credits".into()))), Span::point(f, 5, 3));
+    pp.state = Some(StateDecl::with_init("credits", PlainType::int(), Span::point(f, 2, 3)));
+    pp.actions.push(ActionDecl::logical("ping", PlainType::unit(), Span::point(f, 3, 3)));
+    pp.actions.push(ActionDecl::logical("pong", PlainType::unit(), Span::point(f, 4, 3)));
+    pp.reactions.push(ReactionDecl {
+        name: "on_ping".into(),
+        priority: Priority::Ordered(1),
+        state_flow: Some(FlowType::invariant(PlainType::int())),
+        triggers: vec![TriggerBinding::unit_action("ping", Span::point(f, 6, 15))],
+        sources: vec![],
+        effects: vec![],
+        actions: vec![ActionCapBinding::new("pong", Span::point(f, 6, 25))],
+        body: ReactionBody::new(ReactionBlock::done(vec![ReactionOp::ScheduleAction {
+            action: "pong".into(),
+            delay: LpvmVal::IntLit(0),
+            payload: None,
+            span: Span::point(f, 7, 5),
+        }])),
+        span: Span::point(f, 6, 3),
+    });
+    pp.reactions.push(ReactionDecl {
+        name: "on_pong".into(),
+        priority: Priority::Ordered(2),
+        state_flow: Some(FlowType::invariant(PlainType::int())),
+        triggers: vec![TriggerBinding::unit_action("pong", Span::point(f, 9, 15))],
+        sources: vec![],
+        effects: vec![],
+        actions: vec![ActionCapBinding::new("ping", Span::point(f, 9, 25))],
+        body: ReactionBody::new(ReactionBlock::done(vec![ReactionOp::ScheduleAction {
+            action: "ping".into(),
+            delay: LpvmVal::IntLit(0),
+            payload: None,
+            span: Span::point(f, 10, 5),
+        }])),
+        span: Span::point(f, 9, 3),
+    });
+    let v_pp = verify_module(&ReactorModule::new(vec![pp], "PingPong")).expect("PingPong verifies");
+    assert_eq!(v_pp.zeno.recursive_sccs.len(), 1);
+    assert_eq!(v_pp.zeno.recursive_sccs[0].members.len(), 2);
+    assert!(!v_pp.zeno.has_unbounded_cycles());
+    let pp_cycle = v_pp
+        .zeno
+        .format_cycle(&v_pp.hierarchy, &v_pp.zeno.recursive_sccs[0]);
+    assert!(pp_cycle.contains("PingPong.on_ping"));
+    assert!(pp_cycle.contains("PingPong.on_pong"));
+
+    // 3. Dynamic `LpvmVal::Reg` delay (`AdaptiveBackoff`) conservatively induces edge `retry ->_0 retry`.
+    let mut adapt = make_retry_worker_decl("adaptive.lam", true);
+    adapt.reactions[1].body = ReactionBody::with_state_in(
+        "att_0",
+        ReactionBlock::done(vec![
+            ReactionOp::PrimOp {
+                op: "copy_int".into(),
+                inputs: vec![LpvmVal::IntLit(0)],
+                outputs: vec![TypedReg::new("dyn_delay", PlainType::int())],
+                span: Span::point("adaptive.lam", 24, 7),
+            },
+            ReactionOp::ScheduleAction {
+                action: "retry".into(),
+                delay: LpvmVal::reg("dyn_delay"),
+                payload: Some(LpvmVal::reg("x_ret")),
+                span: Span::point("adaptive.lam", 25, 7),
+            },
+        ]),
+    );
+    let v_adapt =
+        verify_module(&ReactorModule::new(vec![adapt], "RetryWorker")).expect("adaptive verifies");
+    assert_eq!(v_adapt.zeno.recursive_sccs.len(), 1);
+
+    // 4. Two-reaction same-tag port chain: `r1` (triggered by `a`) -> `relay.in_p` -> `relay.fwd` -> `relay.out_p` -> `r2` -> `schedule(~a, 0)`.
+    let fc = "port_chain.lam";
+    let mut relay = ReactorDecl::new("Relay", Span::point(fc, 1, 1));
+    relay.inputs.push(PortDecl::new("in_p", PlainType::int(), Span::point(fc, 2, 3)));
+    relay.outputs.push(PortDecl::new("out_p", PlainType::int(), Span::point(fc, 3, 3)));
+    relay.reactions.push(ReactionDecl {
+        name: "fwd".into(),
+        priority: Priority::Stateless,
+        state_flow: None,
+        triggers: vec![TriggerBinding::port("x", PortRef::local("in_p"), Span::point(fc, 4, 15))],
+        sources: vec![],
+        effects: vec![EffectBinding::new(PortRef::local("out_p"), Span::point(fc, 4, 30))],
+        actions: vec![],
+        body: ReactionBody::new(ReactionBlock::done(vec![ReactionOp::SetSharedPort {
+            port: PortRef::local("out_p"),
+            val: Some(LpvmVal::reg("x")),
+            span: Span::point(fc, 5, 5),
+        }])),
+        span: Span::point(fc, 4, 3),
+    });
+
+    let mut parent = ReactorDecl::new("PortChainTop", Span::point(fc, 8, 1));
+    parent.children.push(ChildDecl::new("relay", "Relay", Span::point(fc, 9, 3)));
+    parent.actions.push(ActionDecl::logical("a", PlainType::int(), Span::point(fc, 10, 3)));
+    parent.reactions.push(ReactionDecl {
+        name: "r1".into(),
+        priority: Priority::Ordered(1),
+        state_flow: None,
+        triggers: vec![TriggerBinding::action("v", "a", Span::point(fc, 11, 15))],
+        sources: vec![],
+        effects: vec![EffectBinding::new(PortRef::child("relay", "in_p"), Span::point(fc, 11, 30))],
+        actions: vec![],
+        body: ReactionBody::new(ReactionBlock::done(vec![ReactionOp::SetSharedPort {
+            port: PortRef::child("relay", "in_p"),
+            val: Some(LpvmVal::reg("v")),
+            span: Span::point(fc, 12, 5),
+        }])),
+        span: Span::point(fc, 11, 3),
+    });
+    parent.reactions.push(ReactionDecl {
+        name: "r2".into(),
+        priority: Priority::Ordered(2),
+        state_flow: None,
+        triggers: vec![TriggerBinding::port(
+            "w",
+            PortRef::child("relay", "out_p"),
+            Span::point(fc, 14, 15),
+        )],
+        sources: vec![],
+        effects: vec![],
+        actions: vec![ActionCapBinding::new("a", Span::point(fc, 14, 40))],
+        body: ReactionBody::new(ReactionBlock::done(vec![ReactionOp::ScheduleAction {
+            action: "a".into(),
+            delay: LpvmVal::IntLit(0),
+            payload: Some(LpvmVal::reg("w")),
+            span: Span::point(fc, 15, 5),
+        }])),
+        span: Span::point(fc, 14, 3),
+    });
+
+    let v_chain = verify_module(&ReactorModule::new(vec![relay, parent], "PortChainTop"))
+        .expect("2-reaction port chain verifies");
+    assert_eq!(v_chain.zeno.recursive_sccs.len(), 1);
+    assert_eq!(v_chain.zeno.edges.len(), 1);
+    let edge = &v_chain.zeno.edges[0];
+    assert_ne!(edge.trig_reaction, edge.sched_reaction);
+    let chain_str = v_chain
+        .zeno
+        .format_cycle(&v_chain.hierarchy, &v_chain.zeno.recursive_sccs[0]);
+    assert!(chain_str.contains("PortChainTop.r1"));
+    assert!(chain_str.contains("relay.in_p"));
+    assert!(chain_str.contains("relay.fwd"));
+    assert!(chain_str.contains("relay.out_p"));
+    assert!(chain_str.contains("PortChainTop.r2"));
+}
+
+#[test]
+fn spec_010_priority_and_non_triggering_source_do_not_create_spurious_g0_edges() {
+    let f = "prio_non_trigger.lam";
+    let mut relay = ReactorDecl::new("Relay", Span::point(f, 1, 1));
+    relay.inputs.push(PortDecl::new("in_p", PlainType::int(), Span::point(f, 2, 3)));
+    relay.outputs.push(PortDecl::new("out_p", PlainType::int(), Span::point(f, 3, 3)));
+    relay.reactions.push(ReactionDecl {
+        name: "fwd".into(),
+        priority: Priority::Stateless,
+        state_flow: None,
+        triggers: vec![TriggerBinding::port("x", PortRef::local("in_p"), Span::point(f, 4, 15))],
+        sources: vec![],
+        effects: vec![EffectBinding::new(PortRef::local("out_p"), Span::point(f, 4, 30))],
+        actions: vec![],
+        body: ReactionBody::new(ReactionBlock::done(vec![ReactionOp::SetSharedPort {
+            port: PortRef::local("out_p"),
+            val: Some(LpvmVal::reg("x")),
+            span: Span::point(f, 5, 5),
+        }])),
+        span: Span::point(f, 4, 3),
+    });
+
+    let mut r = ReactorDecl::new("PrioOnly", Span::point(f, 8, 1));
+    r.state = Some(StateDecl::with_init("s", PlainType::int(), Span::point(f, 9, 3)));
+    r.inputs.push(PortDecl::new("ext", PlainType::int(), Span::point(f, 10, 3)));
+    r.children.push(ChildDecl::new("relay", "Relay", Span::point(f, 11, 3)));
+    r.actions.push(ActionDecl::logical("a", PlainType::int(), Span::point(f, 12, 3)));
+
+    // `r1` (`priority 1`) triggers on `a`, mutates state, and writes `relay.in_p`.
+    r.reactions.push(ReactionDecl {
+        name: "r1".into(),
+        priority: Priority::Ordered(1),
+        state_flow: Some(FlowType::invariant(PlainType::int())),
+        triggers: vec![TriggerBinding::action("x", "a", Span::point(f, 13, 15))],
+        sources: vec![],
+        effects: vec![EffectBinding::new(
+            PortRef::child("relay", "in_p"),
+            Span::point(f, 13, 30),
+        )],
+        actions: vec![],
+        body: ReactionBody::with_state_in(
+            "s_0",
+            ReactionBlock::done(vec![ReactionOp::SetSharedPort {
+                port: PortRef::child("relay", "in_p"),
+                val: Some(LpvmVal::reg("x")),
+                span: Span::point(f, 14, 5),
+            }]),
+        ),
+        span: Span::point(f, 13, 3),
+    });
+
+    // `r2` (`priority 2`) triggers ONLY on external `ext`, reads `relay.out_p` via non-triggering `sources`,
+    // and schedules `a` at delay 0. Because `priority` and `sources` do NOT trigger `r2`,
+    // `r1` does NOT same-tag activate `r2` (`r1 ≁* r2`), so `G_0` has NO edge `a ->_0 a`!
+    r.reactions.push(ReactionDecl {
+        name: "r2".into(),
+        priority: Priority::Ordered(2),
+        state_flow: Some(FlowType::invariant(PlainType::int())),
+        triggers: vec![TriggerBinding::port("e", PortRef::local("ext"), Span::point(f, 16, 15))],
+        sources: vec![SourceBinding::new(
+            "m",
+            PortRef::child("relay", "out_p"),
+            Span::point(f, 16, 35),
+        )],
+        effects: vec![],
+        actions: vec![ActionCapBinding::new("a", Span::point(f, 16, 60))],
+        body: ReactionBody::with_state_in(
+            "s_0",
+            ReactionBlock::done(vec![ReactionOp::ScheduleAction {
+                action: "a".into(),
+                delay: LpvmVal::IntLit(0),
+                payload: Some(LpvmVal::reg("e")),
+                span: Span::point(f, 17, 5),
+            }]),
+        ),
+        span: Span::point(f, 16, 3),
+    });
+
+    let verified = verify_module(&ReactorModule::new(vec![relay, r], "PrioOnly"))
+        .expect("priority-only + source reactor verifies");
+    assert!(verified.zeno.edges.is_empty());
+    assert!(verified.zeno.is_zeno_free_trivially());
+}
+
+#[test]
+fn spec_010_ancestor_governance_variant_resolution_and_undeclared_access() {
+    // 1. Local `RetryWorker` `decreases 3 - attempts;` -> `3 - attempts_0` / `3 - attempts_out`.
+    let rw = make_retry_worker_decl("rw.lam", true);
+    let v_rw = verify_module(&ReactorModule::new(vec![rw.clone()], "RetryWorker"))
+        .expect("annotated RetryWorker verifies");
+    assert_eq!(v_rw.zeno.recursive_sccs.len(), 1);
+    assert!(!v_rw.zeno.has_unbounded_cycles());
+    let state_bases = compute_state_bases(&v_rw.hierarchy);
+    let action_bases = compute_action_bases(&v_rw.hierarchy);
+    assert_eq!(state_bases.values().next().map(String::as_str), Some("attempts"));
+    assert_eq!(action_bases.values().next().map(String::as_str), Some("retry"));
+    let resolved = resolve_decreases_for_scc(
+        &v_rw.hierarchy,
+        &v_rw.zeno.recursive_sccs[0],
+        &state_bases,
+    )
+    .expect("resolves cleanly")
+    .expect("variant present");
+    assert_eq!(
+        resolved.variant_in,
+        VarExpr::Diff(PosTerm::Const(3), PosTerm::Var("attempts_0".into()))
+    );
+    assert_eq!(
+        resolved.variant_out,
+        VarExpr::Diff(PosTerm::Const(3), PosTerm::Var("attempts_out".into()))
+    );
+    assert_eq!(resolved.referenced_states.len(), 1);
+
+    // 2. `DualWorker` independent children: `C*(C_1) ∩ C*(C_2) == ∅`.
+    let mut dual = ReactorDecl::new("DualWorker", Span::point("dual.lam", 1, 1));
+    dual.children.push(ChildDecl::new("w1", "RetryWorker", Span::point("dual.lam", 2, 3)));
+    dual.children.push(ChildDecl::new("w2", "RetryWorker", Span::point("dual.lam", 3, 3)));
+    let v_dual = verify_module(&ReactorModule::new(vec![rw, dual], "DualWorker"))
+        .expect("DualWorker verifies");
+    assert_eq!(v_dual.zeno.recursive_sccs.len(), 2);
+    let dual_bases = compute_state_bases(&v_dual.hierarchy);
+    let var0 = resolve_decreases_for_scc(
+        &v_dual.hierarchy,
+        &v_dual.zeno.recursive_sccs[0],
+        &dual_bases,
+    )
+    .unwrap()
+    .unwrap();
+    let var1 = resolve_decreases_for_scc(
+        &v_dual.hierarchy,
+        &v_dual.zeno.recursive_sccs[1],
+        &dual_bases,
+    )
+    .unwrap()
+    .unwrap();
+    let cone0 = v_dual.zeno.compute_sink_cone(
+        &v_dual.hierarchy,
+        &v_dual.zeno.recursive_sccs[0],
+        &var0.referenced_states,
+    );
+    let cone1 = v_dual.zeno.compute_sink_cone(
+        &v_dual.hierarchy,
+        &v_dual.zeno.recursive_sccs[1],
+        &var1.referenced_states,
+    );
+    assert!(cone0.is_disjoint(&cone1));
+    assert_eq!(cone0.len(), 1);
+    assert_eq!(cone1.len(), 1);
+
+    // 3. Parent cross-child `decreases cfg.limit - worker.count;` governing unannotated child cycle.
+    let fp = "parent_gov.lam";
+    let mut cfg = ReactorDecl::new("Cfg", Span::point(fp, 1, 1));
+    cfg.state = Some(StateDecl::with_init("limit", PlainType::int(), Span::point(fp, 2, 3)));
+    let mut worker = ReactorDecl::new("Worker", Span::point(fp, 4, 1));
+    worker.state = Some(StateDecl::with_init("count", PlainType::int(), Span::point(fp, 5, 3)));
+    worker.actions.push(ActionDecl::logical("step", PlainType::unit(), Span::point(fp, 6, 3)));
+    worker.reactions.push(ReactionDecl {
+        name: "run".into(),
+        priority: Priority::Ordered(1),
+        state_flow: Some(FlowType::invariant(PlainType::int())),
+        triggers: vec![TriggerBinding::unit_action("step", Span::point(fp, 7, 15))],
+        sources: vec![],
+        effects: vec![],
+        actions: vec![ActionCapBinding::new("step", Span::point(fp, 7, 30))],
+        body: ReactionBody::with_state_in(
+            "c_0",
+            ReactionBlock::done(vec![ReactionOp::ScheduleAction {
+                action: "step".into(),
+                delay: LpvmVal::IntLit(0),
+                payload: None,
+                span: Span::point(fp, 8, 5),
+            }]),
+        ),
+        span: Span::point(fp, 7, 3),
+    });
+    let mut parent = ReactorDecl::new("Parent", Span::point(fp, 11, 1)).with_decreases(
+        VarExpr::Diff(
+            PosTerm::Var("cfg.limit".into()),
+            PosTerm::Var("worker.count".into()),
+        ),
+        Span::point(fp, 14, 3),
+    );
+    parent.children.push(ChildDecl::new("cfg", "Cfg", Span::point(fp, 12, 3)));
+    parent.children.push(ChildDecl::new("worker", "Worker", Span::point(fp, 13, 3)));
+    let v_parent = verify_module(&ReactorModule::new(vec![cfg, worker, parent], "Parent"))
+        .expect("Parent cross-child variant verifies");
+    assert_eq!(v_parent.zeno.recursive_sccs.len(), 1);
+    let p_scc = &v_parent.zeno.recursive_sccs[0];
+    assert_eq!(p_scc.governing_ancestor, Some(v_parent.hierarchy.root_id));
+    let p_bases = compute_state_bases(&v_parent.hierarchy);
+    let p_var = resolve_decreases_for_scc(&v_parent.hierarchy, p_scc, &p_bases)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        p_var.variant_in,
+        VarExpr::Diff(PosTerm::Var("limit_0".into()), PosTerm::Var("count_0".into()))
+    );
+    assert_eq!(
+        p_var.variant_out,
+        VarExpr::Diff(PosTerm::Var("limit_out".into()), PosTerm::Var("count_out".into()))
+    );
+    assert_eq!(p_var.referenced_states.len(), 2);
+
+    // 4. `NEG-04B`: `decreases` referencing an `input` port (`pkt`) emits `E-REACTOR-UNDECLARED-ACCESS` in `verify_module`.
+    let mut bad_port = ReactorDecl::new("BadVariantPort", Span::point("bad_port.lam", 1, 1))
+        .with_decreases(
+            VarExpr::Term(LinTerm::Base(PosTerm::Var("pkt".into()))),
+            Span::point("bad_port.lam", 5, 13),
+        );
+    bad_port.state = Some(StateDecl::with_init(
+        "count",
+        PlainType::int(),
+        Span::point("bad_port.lam", 2, 3),
+    ));
+    bad_port.inputs.push(PortDecl::new(
+        "pkt",
+        PlainType::int(),
+        Span::point("bad_port.lam", 3, 3),
+    ));
+    let err_diags = verify_module(&ReactorModule::new(vec![bad_port], "BadVariantPort"))
+        .expect_err("input port in decreases must fail verify_module");
+    assert!(err_diags.iter().any(|d| d.code == codes::UNDECLARED_ACCESS));
+    assert!(err_diags[0].violation.contains("input"));
+    assert!(err_diags[0].violation.contains("count"));
+
+    // 5. Procedure-only `result` inside `decreases` also emits `E-REACTOR-UNDECLARED-ACCESS`.
+    let mut bad_res = make_retry_worker_decl("bad_res.lam", false).with_decreases(
+        VarExpr::Term(LinTerm::Base(PosTerm::Var("result".into()))),
+        Span::point("bad_res.lam", 9, 3),
+    );
+    bad_res.name = "BadResult".into();
+    let res_diags = verify_module(&ReactorModule::new(vec![bad_res], "BadResult"))
+        .expect_err("result in decreases must fail verify_module");
+    assert!(res_diags.iter().any(|d| d.code == codes::UNDECLARED_ACCESS));
+}
+
+#[test]
+fn spec_010_sink_cone_closes_indirect_chains_and_shared_state_sccs() {
+    let f = "sink_cone.lam";
+    let mut r = ReactorDecl::new("ConeTest", Span::point(f, 1, 1)).with_decreases(
+        VarExpr::Term(LinTerm::Base(PosTerm::Var("rem".into()))),
+        Span::point(f, 2, 3),
+    );
+    r.state = Some(StateDecl::with_init("rem", PlainType::int(), Span::point(f, 3, 3)));
+    r.actions.push(ActionDecl::logical("w", PlainType::unit(), Span::point(f, 4, 3)));
+    r.actions.push(ActionDecl::logical("h1", PlainType::unit(), Span::point(f, 5, 3)));
+    r.actions.push(ActionDecl::logical("h2", PlainType::unit(), Span::point(f, 6, 3)));
+    r.actions.push(ActionDecl::logical("other", PlainType::unit(), Span::point(f, 7, 3)));
+
+    // `w` schedules `w` (recursive), `h1` (non-recursive); `h1` schedules `h2` (non-recursive).
+    r.reactions.push(ReactionDecl {
+        name: "on_w".into(),
+        priority: Priority::Ordered(1),
+        state_flow: Some(FlowType::invariant(PlainType::int())),
+        triggers: vec![TriggerBinding::unit_action("w", Span::point(f, 8, 15))],
+        sources: vec![],
+        effects: vec![],
+        actions: vec![
+            ActionCapBinding::new("w", Span::point(f, 8, 25)),
+            ActionCapBinding::new("h1", Span::point(f, 8, 30)),
+        ],
+        body: ReactionBody::with_state_in(
+            "rem_0",
+            ReactionBlock::done(vec![
+                ReactionOp::ScheduleAction {
+                    action: "w".into(),
+                    delay: LpvmVal::IntLit(0),
+                    payload: None,
+                    span: Span::point(f, 9, 5),
+                },
+                ReactionOp::ScheduleAction {
+                    action: "h1".into(),
+                    delay: LpvmVal::IntLit(0),
+                    payload: None,
+                    span: Span::point(f, 10, 5),
+                },
+            ]),
+        ),
+        span: Span::point(f, 8, 3),
+    });
+    r.reactions.push(ReactionDecl {
+        name: "on_h1".into(),
+        priority: Priority::Ordered(2),
+        state_flow: Some(FlowType::invariant(PlainType::int())),
+        triggers: vec![TriggerBinding::unit_action("h1", Span::point(f, 12, 15))],
+        sources: vec![],
+        effects: vec![],
+        actions: vec![ActionCapBinding::new("h2", Span::point(f, 12, 25))],
+        body: ReactionBody::with_state_in(
+            "rem_0",
+            ReactionBlock::done(vec![ReactionOp::ScheduleAction {
+                action: "h2".into(),
+                delay: LpvmVal::IntLit(0),
+                payload: None,
+                span: Span::point(f, 13, 5),
+            }]),
+        ),
+        span: Span::point(f, 12, 3),
+    });
+    // Separate recursive SCC `other` that ALSO mutates `rem`.
+    r.reactions.push(ReactionDecl {
+        name: "on_other".into(),
+        priority: Priority::Ordered(3),
+        state_flow: Some(FlowType::invariant(PlainType::int())),
+        triggers: vec![TriggerBinding::unit_action("other", Span::point(f, 15, 15))],
+        sources: vec![],
+        effects: vec![],
+        actions: vec![ActionCapBinding::new("other", Span::point(f, 15, 25))],
+        body: ReactionBody::with_state_in(
+            "rem_0",
+            ReactionBlock::done(vec![ReactionOp::ScheduleAction {
+                action: "other".into(),
+                delay: LpvmVal::IntLit(0),
+                payload: None,
+                span: Span::point(f, 16, 5),
+            }]),
+        ),
+        span: Span::point(f, 15, 3),
+    });
+
+    let v = verify_module(&ReactorModule::new(vec![r], "ConeTest")).expect("ConeTest verifies");
+    let root_inst = &v.hierarchy.instances[v.hierarchy.root_id.0];
+    let aid_w = root_inst.actions["w"];
+    let aid_h1 = root_inst.actions["h1"];
+    let aid_h2 = root_inst.actions["h2"];
+    let aid_other = root_inst.actions["other"];
+
+    let w_scc = v
+        .zeno
+        .recursive_sccs
+        .iter()
+        .find(|s| s.members == vec![aid_w])
+        .expect("SCC {w} exists");
+    let bases = compute_state_bases(&v.hierarchy);
+    let variant = resolve_decreases_for_scc(&v.hierarchy, w_scc, &bases)
+        .unwrap()
+        .unwrap();
+    let cone = v
+        .zeno
+        .compute_sink_cone(&v.hierarchy, w_scc, &variant.referenced_states);
+
+    assert!(cone.contains(&aid_w));
+    assert!(cone.contains(&aid_h1));
+    assert!(cone.contains(&aid_h2));
+    assert!(cone.contains(&aid_other));
 }
 

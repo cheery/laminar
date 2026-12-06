@@ -310,7 +310,7 @@ reactor RetryWorker {
             DEFAULT_STEP_BUDGET,
         )
         .expect("write_header_and_freeze must execute");
-        assert_eq!(outs, vec![RtVal::Shared(Box::new(RtVal::Bytes(vec![42, 5, 9])))]);
+        assert_eq!(outs, vec![RtVal::shared_bytes(vec![42, 5, 9])]);
         assert!(trace.live_bufs.is_empty());
         assert_eq!(trace.frozen_bufs, vec![7]);
     }

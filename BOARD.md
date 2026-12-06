@@ -12,30 +12,6 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Ready
 
-### C-025: Implement `BytesView` zero-copy `slice_bytes` and Layer-3 `HostCallCtx` `ensures` contract monitors (`E-FFI-CONTRACT-VIOLATION`) in `crates/laminar-lpvm/`
-
-- **depends_on**: C-022, C-023
-- **owns**: crates/laminar-lpvm/
-- **because**: Enforces `specs/008-host-contract-monitors.md` foreign `RelAtom` postconditions over zero-copy `PreCallSnapshot` and `specs/009-bytes-slicing.md` `O(1)` `Arc<[i64]>` range views without `unsafe`.
-- **postcondition**: `slice_bytes`, `BytesView`, and `HostRegistry` / `invoke_host_checked` `E-FFI-CONTRACT-VIOLATION` unit tests pass in `crates/laminar-lpvm/` with zero clippy warnings.
-- **verify**: `cargo test --offline -p laminar-lpvm && ./gate`
-
-### C-026: Implement `slice_bytes` 3-measure `Oct_≠` bounds, `eq_bytes` guard length refinement, and Zeno variant checking (`E-VERIFY-ZENO-MICROSTEP`) in `crates/laminar-verify/`
-
-- **depends_on**: C-023, C-024
-- **owns**: crates/laminar-verify/
-- **because**: Mechanizes `specs/009-bytes-slicing.md` (`Slice-Bound-Check`, `EqBytesWitness`) and `specs/010-reactor-zeno-bounds.md` (`Zeno-Bounded`, `Zeno-Strict`, `Zeno-NonIncrease`) in `Oct_≠`.
-- **postcondition**: Positive and negative `Oct_≠` unit tests for `slice_bytes`, `eq_bytes` refinement, and Zeno variant obligations pass in `crates/laminar-verify/`.
-- **verify**: `cargo test --offline -p laminar-verify && ./gate`
-
-### C-027: Implement zero-delay logical action graph (`G_0`) SCC analysis and `ReactorDecl::decreases` metadata in `crates/laminar-reactor/`
-
-- **depends_on**: C-024
-- **owns**: crates/laminar-reactor/
-- **because**: Identifies cyclic zero-delay, zero-spacing `logical action` SCCs and lowers pure-microstep verification metadata per `specs/010-reactor-zeno-bounds.md`.
-- **postcondition**: Acyclic fast-path (`min_delay >= 1`, `min_spacing >= 1`, DAG `G_0`) and cyclic `G_0` SCC unit tests pass in `crates/laminar-reactor/`.
-- **verify**: `cargo test --offline -p laminar-reactor && ./gate`
-
 ### C-028: Wire `CompiledArtifact` foreign contract monitors (fixing `BUG-006`), `slice_bytes`, and `_zeno_step_<root>` verification across `crates/laminar-pipeline/`
 
 - **depends_on**: C-025, C-026, C-027
@@ -54,6 +30,9 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Done
 
+- `C-027`: Implement `crates/laminar-reactor/` zero-delay logical action graph (`G_0`) Tarjan SCC analysis, lowest-governing-ancestor `ReactorDecl::decreases` resolution, and forward-closed sink cones `C*` (`30/30` tests, `2026-12-06`).
+- `C-026`: Implement `crates/laminar-verify/` 4-case `slice_bytes` `Oct_≠` bounds (`LinDef`), asymmetric `eq_bytes` branch length refinement (`EqBytesWitness`), and Zeno variant verifier (`E-VERIFY-ZENO-MICROSTEP`, `34/34` tests, `2026-12-06`).
+- `C-025`: Implement `crates/laminar-lpvm/` `O(1)` `Arc<[i64]>` `BytesView` (`slice_bytes`) and Layer-3 `PreCallSnapshot` / `i128` host `ensures` contract monitors (`E-FFI-CONTRACT-VIOLATION`, `19/19` tests, `2026-12-06`).
 - `C-024`: Specify cross-tag reactor ranking invariants (`decreases` on `Reactor⁰` state), zero-delay `G_0` cycle analysis, and `E-VERIFY-ZENO-MICROSTEP` in `specs/010-reactor-zeno-bounds.md` (`2026-12-06`).
 - `C-023`: Specify `O(1)` zero-copy `!Bytes` sub-slicing (`slice_bytes`, `BytesView`) and `eq_bytes` branch length refinement in `specs/009-bytes-slicing.md` (`2026-12-06`).
 - `C-022`: Specify Layer-3 runtime-monitored `extern proc` `ensures` contracts (`PreCallSnapshot`, `E-FFI-CONTRACT-VIOLATION`) in `specs/008-host-contract-monitors.md` (`2026-12-06`).

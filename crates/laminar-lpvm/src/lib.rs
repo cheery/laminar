@@ -11,13 +11,16 @@ pub mod prim;
 pub mod verify;
 
 pub use eval::{
-    eval_proc, eval_proc_in_state, eval_proc_with_host, val_matches_type, BranchRecord, EvalError,
-    ExecState, ExecTrace, RtVal, ZipVal,
+    eval_proc, eval_proc_in_state, eval_proc_in_state_with_contracts, eval_proc_with_host,
+    eval_proc_with_host_contracts, val_matches_type, BranchRecord, BytesView, EvalError, ExecState,
+    ExecTrace, HostContractViolation, RtVal, ZipVal,
 };
 pub use host::{
-    extract_capabilities, HostBuf, HostCallCtx, HostHandle, HostLinearityViolation, HostPurity,
-    HostRegistry, HostTrap, OwnedBuf, OwnedHandle, OwnedReceipt, ResTag, SharedBytes,
-    E_FFI_BUILTIN_SHADOW, E_FFI_INVALID_INGRESS, E_FFI_LINEAR_VIOLATION, E_FFI_SIG_MISMATCH,
+    eval_lin_term_i128, eval_pos_term_i128, eval_rel_atom_i128, extract_capabilities,
+    extract_val_measures, ContractBlame, ContractCheckMode, HostBuf, HostCallCtx, HostHandle,
+    HostLinearityViolation, HostPurity, HostRegistry, HostTrap, OwnedBuf, OwnedHandle,
+    OwnedReceipt, PreCallSnapshot, ResTag, SharedBytes, ValMeasures, E_FFI_BUILTIN_SHADOW,
+    E_FFI_CONTRACT_VIOLATION, E_FFI_INVALID_INGRESS, E_FFI_LINEAR_VIOLATION, E_FFI_SIG_MISMATCH,
     E_FFI_TYPE_MISMATCH, E_FFI_UNBOUND_EXTERN,
 };
 pub use prim::{

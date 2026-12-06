@@ -51,6 +51,7 @@ pub fn is_builtin_prim(name: &str) -> bool {
             | "len_bytes"
             | "get_byte"
             | "eq_bytes"
+            | "slice_bytes"
             | "freeze_buf"
             | "checksum_and_free"
             | "close_handle"

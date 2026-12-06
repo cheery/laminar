@@ -466,6 +466,67 @@ pub fn actq_type(payload_ty: &PlainType) -> PlainType {
     PlainType::resource(format!("ActQ<{}>", payload_ty))
 }
 
+/// Computes collision-free lowered register base identifiers for stateful reactor instances.
+pub fn compute_state_bases(hierarchy: &FlattenedHierarchy) -> BTreeMap<InstanceId, String> {
+    let mut state_name_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for inst in &hierarchy.instances {
+        if let Some(st) = &inst.state {
+            if !st.ty.is_unit_erased() {
+                *state_name_counts.entry(st.name.as_str()).or_default() += 1;
+            }
+        }
+    }
+    let mut state_bases = BTreeMap::new();
+    for inst in &hierarchy.instances {
+        if let Some(st) = &inst.state {
+            if !st.ty.is_unit_erased() {
+                let base = if state_name_counts.get(st.name.as_str()).copied().unwrap_or(0) <= 1
+                    || inst.path.is_empty()
+                {
+                    sanitize_ident(&st.name)
+                } else {
+                    format!(
+                        "{}_{}",
+                        sanitize_ident(&inst.path.join("_")),
+                        sanitize_ident(&st.name)
+                    )
+                };
+                state_bases.insert(inst.id, base);
+            }
+        }
+    }
+    state_bases
+}
+
+/// Computes collision-free lowered register base identifiers for instantiated actions.
+pub fn compute_action_bases(hierarchy: &FlattenedHierarchy) -> BTreeMap<ActionNodeId, String> {
+    let mut act_name_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for act in &hierarchy.actions {
+        *act_name_counts.entry(act.decl.name.as_str()).or_default() += 1;
+    }
+    let mut action_bases = BTreeMap::new();
+    for act in &hierarchy.actions {
+        let inst = &hierarchy.instances[act.owner.0];
+        let base = if act_name_counts
+            .get(act.decl.name.as_str())
+            .copied()
+            .unwrap_or(0)
+            <= 1
+            || inst.path.is_empty()
+        {
+            sanitize_ident(&act.decl.name)
+        } else {
+            format!(
+                "{}_{}",
+                sanitize_ident(&inst.path.join("_")),
+                sanitize_ident(&act.decl.name)
+            )
+        };
+        action_bases.insert(act.id, base);
+    }
+    action_bases
+}
+
 /// Lowers a verified `(hierarchy, ownership, schedule)` triple into a deterministic
 /// `LPVM_L` module containing:
 /// - First-order reaction procedures `react_<name>` for each regular reaction,
@@ -553,60 +614,8 @@ impl<'a> TagLowerer<'a> {
             })
             .collect();
 
-        // Compute collision-free state base names (bare `state.name` if unique, else `<path>_<name>`).
-        let mut state_name_counts: BTreeMap<&str, usize> = BTreeMap::new();
-        for inst in &hierarchy.instances {
-            if let Some(st) = &inst.state {
-                if !st.ty.is_unit_erased() {
-                    *state_name_counts.entry(st.name.as_str()).or_default() += 1;
-                }
-            }
-        }
-        let mut state_bases = BTreeMap::new();
-        for inst in &hierarchy.instances {
-            if let Some(st) = &inst.state {
-                if !st.ty.is_unit_erased() {
-                    let base = if state_name_counts.get(st.name.as_str()).copied().unwrap_or(0) <= 1
-                        || inst.path.is_empty()
-                    {
-                        sanitize_ident(&st.name)
-                    } else {
-                        format!(
-                            "{}_{}",
-                            sanitize_ident(&inst.path.join("_")),
-                            sanitize_ident(&st.name)
-                        )
-                    };
-                    state_bases.insert(inst.id, base);
-                }
-            }
-        }
-
-        // Compute collision-free action base names.
-        let mut act_name_counts: BTreeMap<&str, usize> = BTreeMap::new();
-        for act in &hierarchy.actions {
-            *act_name_counts.entry(act.decl.name.as_str()).or_default() += 1;
-        }
-        let mut action_bases = BTreeMap::new();
-        for act in &hierarchy.actions {
-            let inst = &hierarchy.instances[act.owner.0];
-            let base = if act_name_counts
-                .get(act.decl.name.as_str())
-                .copied()
-                .unwrap_or(0)
-                <= 1
-                || inst.path.is_empty()
-            {
-                sanitize_ident(&act.decl.name)
-            } else {
-                format!(
-                    "{}_{}",
-                    sanitize_ident(&inst.path.join("_")),
-                    sanitize_ident(&act.decl.name)
-                )
-            };
-            action_bases.insert(act.id, base);
-        }
+        let state_bases = compute_state_bases(hierarchy);
+        let action_bases = compute_action_bases(hierarchy);
 
         let mut triggered_actions = BTreeSet::new();
         let mut scheduled_actions = BTreeSet::new();

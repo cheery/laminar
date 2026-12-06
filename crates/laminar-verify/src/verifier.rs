@@ -21,6 +21,30 @@ pub const ERR_PRECOND_UNMET: &str = "E-VERIFY-PRECOND-UNMET";
 pub const ERR_POSTCOND_UNMET: &str = "E-VERIFY-POSTCOND-UNMET";
 /// Diagnostic code: missing or non-decreasing `decreases` variant on a recursive SCC.
 pub const ERR_NONTERMINATING_RECURSION: &str = "E-VERIFY-NONTERMINATING-RECURSION";
+/// Diagnostic code: unverified or missing superdense zero-delay microstep `decreases` variant (`T03`).
+pub const ERR_ZENO_MICROSTEP: &str = "E-VERIFY-ZENO-MICROSTEP";
+
+/// Verification specification for a zero-delay microstep SCC `_zeno_step` procedure
+/// (`specs/010-reactor-zeno-bounds.md` §4.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZenoSpec {
+    /// Verification-only procedure name in `LpvmModule` (e.g. `"_zeno_step_RetryWorker"`).
+    pub proc_name: String,
+    /// Reactor/component display name (e.g. `"RetryWorker"`).
+    pub reactor_name: String,
+    /// Source span of the `decreases` clause (or reactor header).
+    pub span: laminar_core::Span,
+    /// Entry variant `V(S_0)` over `_zeno_step` head inputs (`attempts_0`, `len(queue_buf_0)`).
+    pub variant_in: VarExpr,
+    /// Exit variant `V(S_out)` over `_zeno_step` head outputs (`attempts_out`, `len(queue_buf_out)`).
+    pub variant_out: VarExpr,
+    /// Scalar register indicating `>= 1` `C*` trigger fired (`zeno_fired == 1`).
+    pub fired_reg: String,
+    /// Scalar register indicating `>= 1` `C*` zero-delay schedule ran (`zeno_cont == 1`).
+    pub cont_reg: String,
+    /// Formatted cycle description for diagnostics (e.g. "`RetryWorker.step` -> `retry` -> `RetryWorker.step`").
+    pub cycle_desc: String,
+}
 
 /// Effect and capability-threading classification of an `LPVM_L` primitive
 /// (`specs/003-horn-verification.md` §1.3 & §3).
@@ -342,6 +366,22 @@ impl PrimRegistry {
             effect_class: PrimEffectClass::Pure,
         });
         self.register(PrimSpec {
+            name: "slice_bytes".into(),
+            inputs: vec!["s_0".into(), "off_0".into(), "n_0".into()],
+            outputs: vec!["out_0".into()],
+            requires: vec![
+                atom(CmpOp::Le, cst(0), var("off_0")),
+                atom(CmpOp::Le, cst(0), var("n_0")),
+            ],
+            ensures: vec![
+                atom(CmpOp::Eq, meas("len", "out_0"), var("n_0")),
+                atom(CmpOp::Le, cst(0), meas("len", "out_0")),
+                atom(CmpOp::Le, cst(0), meas("len", "s_0")),
+                atom(CmpOp::Le, meas("len", "out_0"), meas("len", "s_0")),
+            ],
+            effect_class: PrimEffectClass::Pure,
+        });
+        self.register(PrimSpec {
             name: "append_bytes".into(),
             inputs: vec!["b_0".into(), "s_0".into()],
             outputs: vec!["b_1".into()],
@@ -540,18 +580,17 @@ pub fn verify_module_with_registry(
         }
     }
 
+    let ctx_base = ModuleVerifyCtx {
+        module,
+        registry,
+        name_to_idx: &name_to_idx,
+        scc_of_proc: &scc_of_proc,
+        sccs: &sccs,
+    };
     let mut inferred_summaries: BTreeMap<usize, OctDomain> = BTreeMap::new();
     let mut diagnostics = Vec::new();
 
     for (scc_idx, scc) in sccs.iter().enumerate() {
-        let ctx_base = ModuleVerifyCtx {
-            module,
-            registry,
-            name_to_idx: &name_to_idx,
-            scc_of_proc: &scc_of_proc,
-            sccs: &sccs,
-        };
-
         if !scc.is_recursive {
             let p_idx = scc.members[0];
             let proc_ir = &module.procs[p_idx];
@@ -562,62 +601,13 @@ pub fn verify_module_with_registry(
                 scc_idx,
                 &inferred_summaries,
                 true,
+                None,
                 &mut proc_diags,
             );
             inferred_summaries.insert(p_idx, project_proc_summary(proc_ir, leaf_join));
             diagnostics.extend(proc_diags);
         } else {
-            // For recursive SCCs without explicit `ensures`, compute a sound
-            // Kleene + Octagon widening post-fixpoint before checking obligations.
-            let needs_kleene = scc
-                .members
-                .iter()
-                .any(|&idx| module.procs[idx].contracts.ensures.is_empty());
-            if needs_kleene {
-                for &p_idx in &scc.members {
-                    if module.procs[p_idx].contracts.ensures.is_empty() {
-                        inferred_summaries.insert(p_idx, OctDomain::bot());
-                    }
-                }
-                for iter in 0..6 {
-                    let mut any_changed = false;
-                    for &p_idx in &scc.members {
-                        let proc_ir = &module.procs[p_idx];
-                        if !proc_ir.contracts.ensures.is_empty() {
-                            continue;
-                        }
-                        let mut dummy_diags = Vec::new();
-                        let raw = verify_Or_summarize_proc(
-                            &ctx_base,
-                            p_idx,
-                            scc_idx,
-                            &inferred_summaries,
-                            false,
-                            &mut dummy_diags,
-                        );
-                        let next_sum = project_proc_summary(proc_ir, raw);
-                        let prev = inferred_summaries
-                            .get(&p_idx)
-                            .cloned()
-                            .unwrap_or_else(OctDomain::bot);
-                        let combined = if iter < 2 {
-                            prev.join(&next_sum)
-                        } else {
-                            let mut w = prev.widen(&prev.join(&next_sum));
-                            w.close();
-                            w
-                        };
-                        if combined != prev {
-                            inferred_summaries.insert(p_idx, combined);
-                            any_changed = true;
-                        }
-                    }
-                    if !any_changed {
-                        break;
-                    }
-                }
-            }
-
+            compute_kleene_scc_summary(&ctx_base, scc_idx, scc, &mut inferred_summaries);
             for &p_idx in &scc.members {
                 let mut proc_diags = Vec::new();
                 let _ = verify_Or_summarize_proc(
@@ -626,6 +616,7 @@ pub fn verify_module_with_registry(
                     scc_idx,
                     &inferred_summaries,
                     true,
+                    None,
                     &mut proc_diags,
                 );
                 diagnostics.extend(proc_diags);
@@ -640,12 +631,189 @@ pub fn verify_module_with_registry(
     }
 }
 
+/// Stage 1 Zeno Microstep Verification (`specs/010-reactor-zeno-bounds.md` §4.3):
+/// verifies `(Zeno-Bounded)`, `(Zeno-Strict)`, and `(Zeno-NonIncrease)` over every
+/// specialized `_zeno_step_*` procedure listed in `zeno_specs`.
+pub fn verify_zeno_specs(
+    module: &LpvmModule,
+    zeno_specs: &[ZenoSpec],
+    registry: &PrimRegistry,
+) -> Result<(), Vec<Diagnostic>> {
+    if zeno_specs.is_empty() {
+        return Ok(());
+    }
+
+    let sccs = compute_call_sccs(module);
+    let mut name_to_idx = BTreeMap::new();
+    let mut scc_of_proc = vec![0usize; module.procs.len()];
+    for (idx, p) in module.procs.iter().enumerate() {
+        name_to_idx.insert(p.name.as_str(), idx);
+    }
+    for (scc_idx, scc) in sccs.iter().enumerate() {
+        for &p_idx in &scc.members {
+            scc_of_proc[p_idx] = scc_idx;
+        }
+    }
+
+    let ctx_base = ModuleVerifyCtx {
+        module,
+        registry,
+        name_to_idx: &name_to_idx,
+        scc_of_proc: &scc_of_proc,
+        sccs: &sccs,
+    };
+    let zeno_names: BTreeSet<&str> = zeno_specs.iter().map(|z| z.proc_name.as_str()).collect();
+    let mut inferred_summaries: BTreeMap<usize, OctDomain> = BTreeMap::new();
+
+    // Compute bottom-up `Oct_≠` summaries for helper procedures before checking `_zeno_step_*`.
+    for (scc_idx, scc) in sccs.iter().enumerate() {
+        if !scc.is_recursive {
+            let p_idx = scc.members[0];
+            let proc_ir = &module.procs[p_idx];
+            if zeno_names.contains(proc_ir.name.as_str()) {
+                continue;
+            }
+            let mut dummy_diags = Vec::new();
+            let leaf_join = verify_Or_summarize_proc(
+                &ctx_base,
+                p_idx,
+                scc_idx,
+                &inferred_summaries,
+                false,
+                None,
+                &mut dummy_diags,
+            );
+            inferred_summaries.insert(p_idx, project_proc_summary(proc_ir, leaf_join));
+        } else {
+            compute_kleene_scc_summary(&ctx_base, scc_idx, scc, &mut inferred_summaries);
+        }
+    }
+
+    let mut diagnostics = Vec::new();
+    for zeno in zeno_specs {
+        let Some(&p_idx) = name_to_idx.get(zeno.proc_name.as_str()) else {
+            diagnostics.push(
+                Diagnostic::new(
+                    ERR_ZENO_MICROSTEP,
+                    zeno.span.clone(),
+                    format!(
+                        "Missing specialized Zeno step procedure `{}` for reactor `{}` (`{}`).",
+                        zeno.proc_name, zeno.reactor_name, zeno.cycle_desc
+                    ),
+                )
+                .with_repairs([
+                    format!(
+                        "Add a valid `decreases` state ranking variant on `{}`",
+                        zeno.reactor_name
+                    ),
+                    "or set `min_delay: 1` / `min_spacing: 1` on the cyclic logical action"
+                        .to_string(),
+                ])
+                .with_blind_spot(
+                    "Verifies unit-coefficient `Oct_≠` state variants at fixed metric timestamp `t`.",
+                ),
+            );
+            continue;
+        };
+        let scc_idx = scc_of_proc[p_idx];
+        let mut zeno_diags = Vec::new();
+        let _ = verify_Or_summarize_proc(
+            &ctx_base,
+            p_idx,
+            scc_idx,
+            &inferred_summaries,
+            false,
+            Some(zeno),
+            &mut zeno_diags,
+        );
+        diagnostics.extend(zeno_diags);
+    }
+
+    if diagnostics.is_empty() {
+        Ok(())
+    } else {
+        Err(diagnostics)
+    }
+}
+
+fn compute_kleene_scc_summary(
+    ctx_base: &ModuleVerifyCtx<'_>,
+    scc_idx: usize,
+    scc: &CallScc,
+    inferred_summaries: &mut BTreeMap<usize, OctDomain>,
+) {
+    let needs_kleene = scc
+        .members
+        .iter()
+        .any(|&idx| ctx_base.module.procs[idx].contracts.ensures.is_empty());
+    if !needs_kleene {
+        return;
+    }
+    for &p_idx in &scc.members {
+        if ctx_base.module.procs[p_idx].contracts.ensures.is_empty() {
+            inferred_summaries.insert(p_idx, OctDomain::bot());
+        }
+    }
+    for iter in 0..6 {
+        let mut any_changed = false;
+        for &p_idx in &scc.members {
+            let proc_ir = &ctx_base.module.procs[p_idx];
+            if !proc_ir.contracts.ensures.is_empty() {
+                continue;
+            }
+            let mut dummy_diags = Vec::new();
+            let raw = verify_Or_summarize_proc(
+                ctx_base,
+                p_idx,
+                scc_idx,
+                inferred_summaries,
+                false,
+                None,
+                &mut dummy_diags,
+            );
+            let next_sum = project_proc_summary(proc_ir, raw);
+            let prev = inferred_summaries
+                .get(&p_idx)
+                .cloned()
+                .unwrap_or_else(OctDomain::bot);
+            let combined = if iter < 2 {
+                prev.join(&next_sum)
+            } else {
+                let mut w = prev.widen(&prev.join(&next_sum));
+                w.close();
+                w
+            };
+            if combined != prev {
+                inferred_summaries.insert(p_idx, combined);
+                any_changed = true;
+            }
+        }
+        if !any_changed {
+            break;
+        }
+    }
+}
+
 struct ModuleVerifyCtx<'a> {
     module: &'a LpvmModule,
     registry: &'a PrimRegistry,
     name_to_idx: &'a BTreeMap<&'a str, usize>,
     scc_of_proc: &'a [usize],
     sccs: &'a [CallScc],
+}
+
+#[derive(Clone, Debug)]
+enum LinDef {
+    Add(LpvmVal, LpvmVal),
+    Sub(LpvmVal, LpvmVal),
+    Copy(LpvmVal),
+}
+
+#[derive(Clone, Debug)]
+struct EqBytesWitness {
+    eq_reg: String,
+    lhs: LpvmVal,
+    rhs: LpvmVal,
 }
 
 #[derive(Clone, Debug)]
@@ -657,6 +825,7 @@ enum AncestorStep {
         lhs_c: i128,
         rhs_var: Option<String>,
         rhs_c: i128,
+        eq_witnesses: Vec<EqBytesWitness>,
     },
     Goal {
         pre_state: OctDomain,
@@ -671,6 +840,7 @@ fn verify_Or_summarize_proc(
     scc_idx: usize,
     inferred_summaries: &BTreeMap<usize, OctDomain>,
     emit_diagnostics: bool,
+    zeno_spec: Option<&ZenoSpec>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> OctDomain {
     let proc_ir = &ctx.module.procs[proc_idx];
@@ -690,6 +860,10 @@ fn verify_Or_summarize_proc(
     }
     if let Some(dec) = &proc_ir.contracts.decreases {
         seed_var_expr_measure_axioms(&mut psi_0, dec);
+    }
+    if let Some(zeno) = zeno_spec {
+        seed_var_expr_measure_axioms(&mut psi_0, &zeno.variant_in);
+        ensure_var_expr_vars(&mut psi_0, &zeno.variant_in);
     }
 
     // Check if recursive SCC procedure has no recursive call vs missing `decreases`:
@@ -720,7 +894,15 @@ fn verify_Or_summarize_proc(
         );
     }
 
-    let entry_targets = collect_entry_witness_targets(proc_ir, &psi_0);
+    let mut entry_targets = collect_entry_witness_targets(proc_ir, &psi_0);
+    if let Some(zeno) = zeno_spec {
+        for tv in var_expr_target_names(&zeno.variant_in) {
+            if !entry_targets.contains(&tv) {
+                entry_targets.push(tv);
+            }
+        }
+    }
+
     let mut pctx = ProcVerifyWalker {
         mctx: ctx,
         proc_ir,
@@ -728,6 +910,9 @@ fn verify_Or_summarize_proc(
         inferred_summaries,
         entry_targets,
         emit_diagnostics,
+        zeno_spec,
+        lin_defs: BTreeMap::new(),
+        eq_witnesses: Vec::new(),
         diagnostics,
     };
 
@@ -742,6 +927,9 @@ struct ProcVerifyWalker<'a, 'b> {
     inferred_summaries: &'a BTreeMap<usize, OctDomain>,
     entry_targets: Vec<String>,
     emit_diagnostics: bool,
+    zeno_spec: Option<&'a ZenoSpec>,
+    lin_defs: BTreeMap<String, LinDef>,
+    eq_witnesses: Vec<EqBytesWitness>,
     diagnostics: &'b mut Vec<Diagnostic>,
 }
 
@@ -757,10 +945,14 @@ impl ProcVerifyWalker<'_, '_> {
         }
 
         let base_len = ancestors.len();
+        let base_eq_len = self.eq_witnesses.len();
+        let saved_lin_defs = self.lin_defs.clone();
 
         for goal in &body.goals {
             if psi.is_unsat_bounded(DEFAULT_MAX_SPLITS) {
                 ancestors.truncate(base_len);
+                self.eq_witnesses.truncate(base_eq_len);
+                self.lin_defs = saved_lin_defs;
                 return OctDomain::bot();
             }
 
@@ -778,8 +970,13 @@ impl ProcVerifyWalker<'_, '_> {
 
         let result = match &body.end {
             LpvmEnd::Done => {
-                if !psi.is_unsat_bounded(DEFAULT_MAX_SPLITS) && self.emit_diagnostics {
-                    self.check_leaf_ensures(&psi, ancestors);
+                if !psi.is_unsat_bounded(DEFAULT_MAX_SPLITS) {
+                    if self.emit_diagnostics {
+                        self.check_leaf_ensures(&psi, ancestors);
+                    }
+                    if let Some(zeno) = self.zeno_spec {
+                        self.check_zeno_leaf(zeno, &psi, ancestors);
+                    }
                 }
                 psi
             }
@@ -801,6 +998,7 @@ impl ProcVerifyWalker<'_, '_> {
                     rhs_var.as_deref(),
                     rhs_c,
                 );
+                apply_eq_bytes_refinements(&mut psi_pos, &self.eq_witnesses);
                 let out_pos = if psi_pos.is_unsat_bounded(DEFAULT_MAX_SPLITS) {
                     OctDomain::bot()
                 } else {
@@ -811,6 +1009,7 @@ impl ProcVerifyWalker<'_, '_> {
                         lhs_c,
                         rhs_var: rhs_var.clone(),
                         rhs_c,
+                        eq_witnesses: self.eq_witnesses.clone(),
                     });
                     let r = self.walk_body(on_true, psi_pos, ancestors);
                     ancestors.pop();
@@ -826,6 +1025,7 @@ impl ProcVerifyWalker<'_, '_> {
                     rhs_var.as_deref(),
                     rhs_c,
                 );
+                apply_eq_bytes_refinements(&mut psi_neg, &self.eq_witnesses);
                 let out_neg = if psi_neg.is_unsat_bounded(DEFAULT_MAX_SPLITS) {
                     OctDomain::bot()
                 } else {
@@ -836,6 +1036,7 @@ impl ProcVerifyWalker<'_, '_> {
                         lhs_c,
                         rhs_var,
                         rhs_c,
+                        eq_witnesses: self.eq_witnesses.clone(),
                     });
                     let r = self.walk_body(on_false, psi_neg, ancestors);
                     ancestors.pop();
@@ -847,6 +1048,8 @@ impl ProcVerifyWalker<'_, '_> {
         };
 
         ancestors.truncate(base_len);
+        self.eq_witnesses.truncate(base_eq_len);
+        self.lin_defs = saved_lin_defs;
         result
     }
 
@@ -945,6 +1148,11 @@ impl ProcVerifyWalker<'_, '_> {
         psi: &OctDomain,
         ancestors: &[AncestorStep],
     ) {
+        if op == "slice_bytes" && inputs.len() == 3 && outputs.len() == 1 {
+            self.check_slice_bytes_obligations(goal, inputs, psi, ancestors);
+            return;
+        }
+
         if op == "div_int" && inputs.len() >= 2 {
             let divisor = &inputs[1];
             let (dv, dc) = val_to_norm(divisor);
@@ -1176,70 +1384,15 @@ impl ProcVerifyWalker<'_, '_> {
         }
 
         // 3. Check strict decrease `next < curr` (`(next.pos - next.neg + next.off) < (curr.pos - curr.neg + curr.off)`).
-        match (&curr.neg_var, &next.neg_var) {
-            (None, None) => {
-                // Simple linear variant `X' + c_next < X + c_curr`.
-                if let Some((wit, site)) = self.find_counterexample(
-                    CmpOp::Lt,
-                    next.pos_var.as_deref(),
-                    next.offset,
-                    curr.pos_var.as_deref(),
-                    curr.offset,
-                    psi,
-                    ancestors,
-                ) {
-                    let vc = eval_symbolic_in_state(&curr, &site);
-                    let vn = eval_symbolic_in_state(&next, &site);
-                    return Some((
-                        wit,
-                        vc,
-                        vn,
-                        "`variant_next` is not strictly less than `variant_curr`",
-                    ));
-                }
-            }
-            _ => {
-                // Difference variant `E_curr = X - Y + c_curr`, `E_next = X' - Y' + c_next`
-                // (`specs/003-horn-verification.md` §2.1: `(X' - X) + (Y - Y') <= c_curr - c_next - 1`).
-                let rhs_bound = curr.offset - next.offset - 1;
-                if diff_variant_fast_proven(&curr, &next, rhs_bound, psi) {
-                    return None;
-                }
-
-                // Decompose negation of `(A <= 0 ∧ B <= -1 + dc) ∨ (A <= -1 + dc ∧ B <= 0)`
-                // where `A = X' - X` and `B = Y - Y'` (`dc = curr.offset - next.offset`):
-                // test failure cubes `(A >= 1 + dc_pos)`, `(B >= 1 + dc_pos)`, and `(A >= 0 ∧ B >= 0)`
-                // when `curr.offset == next.offset`.
-                let cubes = build_diff_failure_cubes(&curr, &next);
-                for cube in cubes {
-                    let mut err = psi.clone();
-                    for (op, lv, lc, rv, rc) in &cube {
-                        err.add_cmp_normalized(
-                            *op,
-                            lv.as_deref(),
-                            *lc,
-                            rv.as_deref(),
-                            *rc,
-                        );
-                    }
-                    // Also check that inside `err`, `A + B <= rhs_bound` does not already hold!
-                    if diff_variant_fast_proven(&curr, &next, rhs_bound, &err) {
-                        continue;
-                    }
-                    if let Some((wit, site)) = self.propagate_err_backward(err, ancestors) {
-                        let vc = eval_symbolic_in_state(&curr, &site);
-                        let vn = eval_symbolic_in_state(&next, &site);
-                        if vn >= vc {
-                            return Some((
-                                wit,
-                                vc,
-                                vn,
-                                "`variant_next` is not strictly less than `variant_curr`",
-                            ));
-                        }
-                    }
-                }
-            }
+        if let Some((wit, cond_site)) = self.check_zeno_order(&curr, &next, true, psi, ancestors) {
+            let vc = eval_symbolic_in_state(&curr, &cond_site);
+            let vn = eval_symbolic_in_state(&next, &cond_site);
+            return Some((
+                wit,
+                vc,
+                vn,
+                "`variant_next` is not strictly less than `variant_curr`",
+            ));
         }
 
         None
@@ -1352,6 +1505,7 @@ impl ProcVerifyWalker<'_, '_> {
                     lhs_c,
                     rhs_var,
                     rhs_c,
+                    eq_witnesses,
                 } => {
                     err.add_cmp_normalized(
                         *op,
@@ -1360,6 +1514,7 @@ impl ProcVerifyWalker<'_, '_> {
                         rhs_var.as_deref(),
                         *rhs_c,
                     );
+                    apply_eq_bytes_refinements(&mut err, eq_witnesses);
                     err = err.meet(pre_state);
                 }
                 AncestorStep::Goal { pre_state, goal } => {
@@ -1399,7 +1554,7 @@ impl ProcVerifyWalker<'_, '_> {
         Some((witness, site_conditioned))
     }
 
-    fn apply_goal_forward(&self, goal: &LpvmGoal, psi: &mut OctDomain) {
+    fn apply_goal_forward(&mut self, goal: &LpvmGoal, psi: &mut OctDomain) {
         if psi.is_bot() {
             return;
         }
@@ -1417,6 +1572,7 @@ impl ProcVerifyWalker<'_, '_> {
                 let (lv, lc) = val_to_norm(lhs);
                 let (rv, rc) = val_to_norm(rhs);
                 psi.add_cmp_normalized(*op, lv.as_deref(), lc, rv.as_deref(), rc);
+                apply_eq_bytes_refinements(psi, &self.eq_witnesses);
             }
             LpvmGoal::PrimOp {
                 op,
@@ -1424,6 +1580,7 @@ impl ProcVerifyWalker<'_, '_> {
                 outputs,
             } => {
                 self.apply_prim_post(op, inputs, outputs, psi);
+                self.record_goal_provenance(op, inputs, outputs);
             }
             LpvmGoal::Call {
                 callee,
@@ -1435,6 +1592,7 @@ impl ProcVerifyWalker<'_, '_> {
                 } else {
                     self.apply_prim_post(callee, inputs, outputs, psi);
                 }
+                self.record_goal_provenance(callee, inputs, outputs);
             }
             LpvmGoal::InspectTag { tag_out, .. } => {
                 psi.add_var_ge(&tag_out.name, 0);
@@ -1503,6 +1661,58 @@ impl ProcVerifyWalker<'_, '_> {
                     _ => {
                         psi.add_var_ge(&len_b1, 0);
                     }
+                }
+                return;
+            }
+            "slice_bytes" if inputs.len() == 3 && outputs.len() == 1 => {
+                let len_out = format!("len({})", outputs[0].name);
+                psi.forget_var(&len_out);
+                psi.add_var_ge(&len_out, 0);
+
+                let (s_var, s_c) = match &inputs[0] {
+                    LpvmVal::Reg(s_reg) => {
+                        let len_s = format!("len({})", s_reg);
+                        psi.add_var_ge(&len_s, 0);
+                        (Some(len_s), 0i128)
+                    }
+                    LpvmVal::Bytes(lit) => (
+                        None,
+                        i128::try_from(lit.len()).unwrap_or(i128::from(i64::MAX)),
+                    ),
+                    _ => (None, 0i128),
+                };
+
+                if let LpvmVal::Reg(off_reg) = &inputs[1] {
+                    psi.add_var_ge(off_reg, 0);
+                }
+                if let LpvmVal::Reg(n_reg) = &inputs[2] {
+                    psi.add_var_ge(n_reg, 0);
+                }
+
+                match &inputs[2] {
+                    LpvmVal::IntLit(k) => psi.add_var_eq(&len_out, i128::from(*k)),
+                    LpvmVal::BoolLit(b) => psi.add_var_eq(&len_out, i128::from(*b)),
+                    LpvmVal::Reg(n_reg) => psi.add_diff_eq(&len_out, n_reg, 0),
+                    LpvmVal::Bytes(_) => {}
+                }
+
+                let l_off = val_bounds(&inputs[1], psi).0.unwrap_or(0).max(0);
+                psi.add_cmp_normalized(
+                    CmpOp::Le,
+                    Some(&len_out),
+                    l_off,
+                    s_var.as_deref(),
+                    s_c,
+                );
+                return;
+            }
+            "_id_Int" | "_id_Bool" if inputs.len() == 1 && outputs.len() == 1 => {
+                let dst = &outputs[0].name;
+                match &inputs[0] {
+                    LpvmVal::Reg(src) => psi.add_diff_eq(dst, src, 0),
+                    LpvmVal::IntLit(c) => psi.add_var_eq(dst, i128::from(*c)),
+                    LpvmVal::BoolLit(b) => psi.add_var_eq(dst, i128::from(*b)),
+                    LpvmVal::Bytes(_) => {}
                 }
                 return;
             }
@@ -1623,17 +1833,42 @@ impl ProcVerifyWalker<'_, '_> {
         if op == "add_int" && inputs.len() == 2 && outputs.len() == 1 {
             let z = &outputs[0].name;
             if let (LpvmVal::Reg(x), LpvmVal::Reg(y)) = (&inputs[0], &inputs[1]) {
-                let (lz, uz) = err.var_bounds(z);
-                if lz.is_some() && lz == uz {
-                    err.add_sum_eq(x, y, lz.unwrap_or(0));
+                match err.var_bounds(z) {
+                    (Some(l), Some(u)) if l == u => err.add_sum_eq(x, y, l),
+                    (Some(l), Some(u)) => {
+                        err.add_neg_sum_le(x, y, -l);
+                        err.add_sum_le(x, y, u);
+                    }
+                    (Some(l), None) => err.add_neg_sum_le(x, y, -l),
+                    (None, Some(u)) => err.add_sum_le(x, y, u),
+                    (None, None) => {}
                 }
             }
         } else if op == "sub_int" && inputs.len() == 2 && outputs.len() == 1 {
             let z = &outputs[0].name;
             if let (LpvmVal::Reg(x), LpvmVal::Reg(y)) = (&inputs[0], &inputs[1]) {
-                let (lz, uz) = err.var_bounds(z);
-                if lz.is_some() && lz == uz {
-                    err.add_diff_eq(x, y, lz.unwrap_or(0));
+                match err.var_bounds(z) {
+                    (Some(l), Some(u)) if l == u => err.add_diff_eq(x, y, l),
+                    (Some(l), Some(u)) => {
+                        err.add_diff_le(y, x, -l);
+                        err.add_diff_le(x, y, u);
+                    }
+                    (Some(l), None) => err.add_diff_le(y, x, -l),
+                    (None, Some(u)) => err.add_diff_le(x, y, u),
+                    (None, None) => {}
+                }
+            }
+        } else if op == "slice_bytes" && inputs.len() == 3 && outputs.len() == 1 {
+            let len_out = format!("len({})", outputs[0].name);
+            let (lo, hi) = err.var_bounds(&len_out);
+            if lo.is_some() || hi.is_some() {
+                if let LpvmVal::Reg(n_reg) = &inputs[2] {
+                    err.add_diff_eq(&len_out, n_reg, 0);
+                }
+                if let LpvmVal::Reg(s_reg) = &inputs[0] {
+                    let len_s0 = format!("len({})", s_reg);
+                    err.add_var_ge(&len_s0, 0);
+                    err.add_diff_le(&len_out, &len_s0, 0);
                 }
             }
         } else if op == "append_bytes" && inputs.len() == 2 && outputs.len() == 1 {
@@ -1710,6 +1945,600 @@ impl ProcVerifyWalker<'_, '_> {
             parts.join(", ")
         }
     }
+
+    fn record_goal_provenance(&mut self, op: &str, inputs: &[LpvmVal], outputs: &[TypedReg]) {
+        if outputs.len() != 1 {
+            return;
+        }
+        let out_reg = &outputs[0].name;
+        match op {
+            "add_int" if inputs.len() == 2 => {
+                self.lin_defs
+                    .insert(out_reg.clone(), LinDef::Add(inputs[0].clone(), inputs[1].clone()));
+            }
+            "sub_int" if inputs.len() == 2 => {
+                self.lin_defs
+                    .insert(out_reg.clone(), LinDef::Sub(inputs[0].clone(), inputs[1].clone()));
+            }
+            "copy_int" | "mov" | "_id_Int" if inputs.len() == 1 => {
+                self.lin_defs
+                    .insert(out_reg.clone(), LinDef::Copy(inputs[0].clone()));
+            }
+            _ => {}
+        }
+
+        match op {
+            "eq_bytes" if inputs.len() == 2 => {
+                self.eq_witnesses.push(EqBytesWitness {
+                    eq_reg: out_reg.clone(),
+                    lhs: inputs[0].clone(),
+                    rhs: inputs[1].clone(),
+                });
+            }
+            "copy_bool" | "mov" | "_id_Bool" if inputs.len() == 1 => {
+                if let LpvmVal::Reg(src_reg) = &inputs[0] {
+                    let propagated: Vec<EqBytesWitness> = self
+                        .eq_witnesses
+                        .iter()
+                        .filter(|w| w.eq_reg == *src_reg)
+                        .map(|w| EqBytesWitness {
+                            eq_reg: out_reg.clone(),
+                            lhs: w.lhs.clone(),
+                            rhs: w.rhs.clone(),
+                        })
+                        .collect();
+                    self.eq_witnesses.extend(propagated);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn resolve_copy_val(&self, mut val: LpvmVal) -> LpvmVal {
+        let mut steps = 0usize;
+        while let LpvmVal::Reg(ref r) = val {
+            if steps >= 64 {
+                break;
+            }
+            if let Some(LinDef::Copy(src)) = self.lin_defs.get(r) {
+                val = src.clone();
+                steps += 1;
+            } else {
+                break;
+            }
+        }
+        val
+    }
+
+    fn singleton_val(&self, val: &LpvmVal, psi: &OctDomain) -> Option<i128> {
+        match val {
+            LpvmVal::IntLit(c) => Some(i128::from(*c)),
+            LpvmVal::BoolLit(b) => Some(i128::from(*b)),
+            LpvmVal::Bytes(_) => None,
+            LpvmVal::Reg(r) => match psi.var_bounds(r) {
+                (Some(l), Some(u)) if l == u => Some(l),
+                _ => None,
+            },
+        }
+    }
+
+    fn check_slice_bytes_obligations(
+        &mut self,
+        goal: &LpvmGoal,
+        inputs: &[LpvmVal],
+        psi: &OctDomain,
+        ancestors: &[AncestorStep],
+    ) {
+        let (off_var, off_c) = val_to_norm(&inputs[1]);
+        let (n_var, n_c) = val_to_norm(&inputs[2]);
+
+        // `(Slice-Pre-1)`: `0 <= off_0`
+        if let Some((witness, _)) = self.find_counterexample(
+            CmpOp::Le,
+            None,
+            0,
+            off_var.as_deref(),
+            off_c,
+            psi,
+            ancestors,
+        ) {
+            let req_str = format!("0 <= {}", inputs[1]);
+            self.emit_slice_precond_diag(goal, &req_str, &witness, false, inputs, false);
+            return;
+        }
+
+        // `(Slice-Pre-2)`: `0 <= n_0`
+        if let Some((witness, _)) = self.find_counterexample(
+            CmpOp::Le,
+            None,
+            0,
+            n_var.as_deref(),
+            n_c,
+            psi,
+            ancestors,
+        ) {
+            let req_str = format!("0 <= {}", inputs[2]);
+            let is_neg_lit_len = matches!(inputs[2], LpvmVal::IntLit(c) if c < 0);
+            self.emit_slice_precond_diag(goal, &req_str, &witness, false, inputs, is_neg_lit_len);
+            return;
+        }
+
+        // `(Slice-Pre-3)`: `off_0 + n_0 <= len(s_0)` via 4-case `Slice-Bound-Check` cascade.
+        let (s_var, s_c, s_disp) = match &inputs[0] {
+            LpvmVal::Reg(s_reg) => {
+                let sv = format!("len({})", s_reg);
+                (Some(sv.clone()), 0i128, sv)
+            }
+            LpvmVal::Bytes(lit) => {
+                let k = i128::try_from(lit.len()).unwrap_or(i128::from(i64::MAX));
+                (None, k, k.to_string())
+            }
+            _ => (None, 0i128, "0".to_string()),
+        };
+
+        // Case 1: Constant / singleton `off_0 = c` -> check `n_0 + c <= len(s_0)`.
+        if let Some(c) = self.singleton_val(&inputs[1], psi) {
+            if let Some((witness, _)) = self.find_counterexample(
+                CmpOp::Le,
+                n_var.as_deref(),
+                n_c + c,
+                s_var.as_deref(),
+                s_c,
+                psi,
+                ancestors,
+            ) {
+                let req_str = match (&n_var, c) {
+                    (Some(nr), 0) => format!("{} <= {}", nr, s_disp),
+                    (Some(nr), _) => format!("{} + {} <= {}", nr, c, s_disp),
+                    (None, _) => format!("{} <= {}", n_c + c, s_disp),
+                };
+                self.emit_slice_precond_diag(goal, &req_str, &witness, false, inputs, false);
+            }
+            return;
+        }
+
+        // Case 2: Constant / singleton `n_0 = k` -> check `off_0 + k <= len(s_0)`.
+        if let Some(k) = self.singleton_val(&inputs[2], psi) {
+            if let Some((witness, _)) = self.find_counterexample(
+                CmpOp::Le,
+                off_var.as_deref(),
+                off_c + k,
+                s_var.as_deref(),
+                s_c,
+                psi,
+                ancestors,
+            ) {
+                let req_str = match (&off_var, k) {
+                    (Some(or), 0) => format!("{} <= {}", or, s_disp),
+                    (Some(or), _) => format!("{} + {} <= {}", or, k, s_disp),
+                    (None, _) => format!("{} <= {}", off_c + k, s_disp),
+                };
+                self.emit_slice_precond_diag(goal, &req_str, &witness, false, inputs, false);
+            }
+            return;
+        }
+
+        // Case 3: Symbolic sum/difference provenance (`LinDef` alias reduction).
+        let off_canon = self.resolve_copy_val(inputs[1].clone());
+        let n_canon = self.resolve_copy_val(inputs[2].clone());
+        let mut candidate_cex: Option<(BTreeMap<String, i64>, String)> = None;
+
+        // Case 3a: Precomputed sum `end_r == off_0 + n_0` -> check `end_r <= len(s_0)`.
+        for (end_r, def) in &self.lin_defs {
+            if let LinDef::Add(a, b) = def {
+                let ac = self.resolve_copy_val(a.clone());
+                let bc = self.resolve_copy_val(b.clone());
+                if (ac == off_canon && bc == n_canon) || (ac == n_canon && bc == off_canon) {
+                    match self.find_counterexample(
+                        CmpOp::Le,
+                        Some(end_r.as_str()),
+                        0,
+                        s_var.as_deref(),
+                        s_c,
+                        psi,
+                        ancestors,
+                    ) {
+                        None => return,
+                        Some((wit, _)) => {
+                            if candidate_cex.is_none() {
+                                candidate_cex = Some((wit, format!("{} <= {}", end_r, s_disp)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Case 3b: Complementary subtraction cancellation (`n_0 == m - off_0` or `off_0 == m - n_0`).
+        for (sub_val, other_val) in [(&n_canon, &off_canon), (&off_canon, &n_canon)] {
+            if let LpvmVal::Reg(r) = sub_val {
+                if let Some(LinDef::Sub(m_val, arg)) = self.lin_defs.get(r) {
+                    if self.resolve_copy_val(arg.clone()) == *other_val {
+                        let m_canon = self.resolve_copy_val(m_val.clone());
+                        let (mv, mc) = val_to_norm(&m_canon);
+                        match self.find_counterexample(
+                            CmpOp::Le,
+                            mv.as_deref(),
+                            mc,
+                            s_var.as_deref(),
+                            s_c,
+                            psi,
+                            ancestors,
+                        ) {
+                            None => return,
+                            Some((wit, _)) => {
+                                if candidate_cex.is_none() {
+                                    candidate_cex =
+                                        Some((wit, format!("{} <= {}", m_canon, s_disp)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Case 4: General octagonal sum fallback via `_slice_end = assign_add_vars(off_reg, n_reg)`.
+        let (LpvmVal::Reg(off_reg), LpvmVal::Reg(n_reg)) = (&inputs[1], &inputs[2]) else {
+            return;
+        };
+        let mut probe = psi.clone();
+        if let Some(ref sv) = s_var {
+            probe.add_var_ge(sv, 0);
+        }
+        probe.assign_add_vars("_slice_end", off_reg, n_reg);
+        probe.add_cmp_normalized(CmpOp::Gt, Some("_slice_end"), 0, s_var.as_deref(), s_c);
+        if probe.is_unsat_bounded(DEFAULT_MAX_SPLITS) {
+            return;
+        }
+
+        let (witness, req_str) = if let Some((wit, req)) = candidate_cex {
+            (wit, req)
+        } else {
+            let req = format!("{} + {} <= {}", inputs[1], inputs[2], s_disp);
+            let wit = if let Some(ref sv) = s_var {
+                let s_val = probe
+                    .extract_witness_with_state(std::slice::from_ref(sv))
+                    .and_then(|(w, _)| w.get(sv).copied().map(i128::from))
+                    .unwrap_or(0);
+                let mut err = psi.clone();
+                err.add_var_ge(sv, 0);
+                err.add_var_le(sv, s_val);
+                err.add_neg_sum_le(off_reg, n_reg, -(s_val + 1));
+                self.propagate_err_backward(err, ancestors)
+                    .map(|(w, _)| w)
+                    .or_else(|| probe.extract_witness(&self.entry_targets))
+                    .unwrap_or_default()
+            } else {
+                let mut err = psi.clone();
+                err.add_neg_sum_le(off_reg, n_reg, -(s_c + 1));
+                self.propagate_err_backward(err, ancestors)
+                    .map(|(w, _)| w)
+                    .or_else(|| probe.extract_witness(&self.entry_targets))
+                    .unwrap_or_default()
+            };
+            (wit, req)
+        };
+        self.emit_slice_precond_diag(goal, &req_str, &witness, true, inputs, false);
+    }
+
+    fn emit_slice_precond_diag(
+        &mut self,
+        goal: &LpvmGoal,
+        req_str: &str,
+        witness: &BTreeMap<String, i64>,
+        is_case4: bool,
+        inputs: &[LpvmVal],
+        is_neg_lit_len: bool,
+    ) {
+        let wit_str = self.format_entry_witness(witness);
+        let repairs = if is_neg_lit_len {
+            [
+                "Pass a non-negative length `n >= 0` to `slice_bytes`".to_string(),
+                "guard dynamic length `n` with `if 0 <= n` before slicing".to_string(),
+            ]
+        } else if is_case4 {
+            [
+                format!(
+                    "Bind an explicit sum `let end = {} + {}; if end <= len_bytes({})` before calling `slice_bytes`",
+                    inputs[1], inputs[2], inputs[0]
+                ),
+                format!(
+                    "strengthen `{}`'s contract with tighter bounds establishing `{}`",
+                    self.proc_ir.name, req_str
+                ),
+            ]
+        } else {
+            [
+                format!(
+                    "Strengthen `{}`'s contract with `requires {}`",
+                    self.proc_ir.name, req_str
+                ),
+                format!(
+                    "guard `slice_bytes` behind a `switch_cmp` check establishing `{}`",
+                    req_str
+                ),
+            ]
+        };
+        self.diagnostics.push(
+            Diagnostic::new(
+                ERR_PRECOND_UNMET,
+                self.proc_ir.span.clone(),
+                format!(
+                    "Primitive `{}` violates precondition `{}` under entry witness `{}`.",
+                    goal, req_str, wit_str
+                ),
+            )
+            .with_repairs(repairs)
+            .with_blind_spot(
+                "Verifies structural bounds (`len`, `depth`) and octagonal arithmetic over `ℤ`.",
+            ),
+        );
+    }
+
+    fn check_zeno_leaf(&mut self, zeno: &ZenoSpec, psi: &OctDomain, ancestors: &[AncestorStep]) {
+        let mut psi_fired = psi.clone();
+        psi_fired.add_var_eq(&zeno.fired_reg, 1);
+        if psi_fired.is_unsat_bounded(DEFAULT_MAX_SPLITS) {
+            return;
+        }
+        seed_var_expr_measure_axioms(&mut psi_fired, &zeno.variant_in);
+        seed_var_expr_measure_axioms(&mut psi_fired, &zeno.variant_out);
+
+        let curr = eval_var_expr_symbolic(&zeno.variant_in, &[], &[]);
+        let next = eval_var_expr_symbolic(&zeno.variant_out, &[], &[]);
+
+        // 1. `zeno_fired == 1 ∧ zeno_cont == 1`: (Zeno-Bounded) and (Zeno-Strict).
+        let mut psi_cont1 = psi_fired.clone();
+        psi_cont1.add_var_eq(&zeno.cont_reg, 1);
+        if !psi_cont1.is_unsat_bounded(DEFAULT_MAX_SPLITS) {
+            if let Some((wit, site)) = self.find_counterexample(
+                CmpOp::Ge,
+                next.pos_var.as_deref(),
+                next.offset,
+                next.neg_var.as_deref(),
+                0,
+                &psi_cont1,
+                ancestors,
+            ) {
+                self.push_zeno_diagnostic(
+                    zeno,
+                    ZenoCheckKind::Bounded,
+                    &curr,
+                    &next,
+                    &wit,
+                    site,
+                );
+                return;
+            }
+            if let Some((wit, site)) =
+                self.check_zeno_order(&curr, &next, true, &psi_cont1, ancestors)
+            {
+                self.push_zeno_diagnostic(
+                    zeno,
+                    ZenoCheckKind::Strict,
+                    &curr,
+                    &next,
+                    &wit,
+                    site,
+                );
+                return;
+            }
+        }
+
+        // 2. `zeno_fired == 1 ∧ zeno_cont == 0`: (Zeno-NonIncrease).
+        let mut psi_cont0 = psi_fired;
+        psi_cont0.add_var_eq(&zeno.cont_reg, 0);
+        if !psi_cont0.is_unsat_bounded(DEFAULT_MAX_SPLITS) {
+            if let Some((wit, site)) =
+                self.check_zeno_order(&curr, &next, false, &psi_cont0, ancestors)
+            {
+                self.push_zeno_diagnostic(
+                    zeno,
+                    ZenoCheckKind::NonIncrease,
+                    &curr,
+                    &next,
+                    &wit,
+                    site,
+                );
+            }
+        }
+    }
+
+    fn check_zeno_order(
+        &self,
+        curr: &SymbolicDiff,
+        next: &SymbolicDiff,
+        strict: bool,
+        psi: &OctDomain,
+        ancestors: &[AncestorStep],
+    ) -> Option<(BTreeMap<String, i64>, OctDomain)> {
+        let cmp = if strict { CmpOp::Lt } else { CmpOp::Le };
+        if curr.neg_var.is_none() && next.neg_var.is_none() {
+            return self.find_counterexample(
+                cmp,
+                next.pos_var.as_deref(),
+                next.offset,
+                curr.pos_var.as_deref(),
+                curr.offset,
+                psi,
+                ancestors,
+            );
+        }
+        if curr.pos_var.is_none() && next.pos_var.is_none() {
+            // `c_next - Y_next <(=) c_curr - Y_curr`  <=>  `Y_curr - c_curr <(=) Y_next - c_next`.
+            return self.find_counterexample(
+                cmp,
+                curr.neg_var.as_deref(),
+                -curr.offset,
+                next.neg_var.as_deref(),
+                -next.offset,
+                psi,
+                ancestors,
+            );
+        }
+
+        let rhs_bound = if strict {
+            curr.offset - next.offset - 1
+        } else {
+            curr.offset - next.offset
+        };
+        if diff_variant_fast_proven(curr, next, rhs_bound, psi) {
+            return None;
+        }
+
+        let target = rhs_bound + 1;
+        let base_err = tighten_diff_violation_domain(curr, next, target, psi);
+        if base_err.is_unsat_bounded(DEFAULT_MAX_SPLITS)
+            || diff_variant_fast_proven(curr, next, rhs_bound, &base_err)
+        {
+            return None;
+        }
+
+        let cubes = build_diff_order_failure_cubes(curr, next, target, &base_err);
+        for cube in cubes {
+            let mut err = base_err.clone();
+            for (op, lv, lc, rv, rc) in &cube {
+                err.add_cmp_normalized(*op, lv.as_deref(), *lc, rv.as_deref(), *rc);
+            }
+            if diff_variant_fast_proven(curr, next, rhs_bound, &err) {
+                continue;
+            }
+            if let Some((wit, site)) = self.propagate_err_backward(err, ancestors) {
+                let (vc, vn, cond_site) = eval_curr_next_in_site(curr, next, site, Some(strict));
+                let fails = if strict { vn >= vc } else { vn > vc };
+                if fails {
+                    return Some((wit, cond_site));
+                }
+            }
+        }
+        None
+    }
+
+    fn push_zeno_diagnostic(
+        &mut self,
+        zeno: &ZenoSpec,
+        kind: ZenoCheckKind,
+        curr: &SymbolicDiff,
+        next: &SymbolicDiff,
+        witness: &BTreeMap<String, i64>,
+        site: OctDomain,
+    ) {
+        let strict_hint = match kind {
+            ZenoCheckKind::Bounded => None,
+            ZenoCheckKind::Strict => Some(true),
+            ZenoCheckKind::NonIncrease => Some(false),
+        };
+        let (v_curr, v_next, cond_site) = eval_curr_next_in_site(curr, next, site, strict_hint);
+        let wit_str = self.format_entry_witness(witness);
+        let mut out_parts = Vec::new();
+        for v in [&next.pos_var, &next.neg_var].into_iter().flatten() {
+            if !out_parts.iter().any(|(k, _): &(String, i64)| k == v) {
+                let val = eval_val_in_state(&LpvmVal::Reg(v.clone()), &cond_site).unwrap_or(0);
+                out_parts.push((v.clone(), val));
+            }
+        }
+        let out_str = if out_parts.is_empty() {
+            format!("V_out = {}", v_next)
+        } else {
+            out_parts
+                .into_iter()
+                .map(|(k, v)| format!("{} = {}", k, v))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+
+        let (violation, repairs) = match kind {
+            ZenoCheckKind::Bounded => (
+                format!(
+                    "Zero-delay microstep transition in `{}` (`{}`) fails `(Zeno-Bounded)` for `decreases {}`: under entry state witness `{}`, scheduling with delay `<= 0` yields `{} < 0` (`variant_curr = {}, variant_next = {}`).",
+                    zeno.reactor_name, zeno.cycle_desc, zeno.variant_in, wit_str, out_str, v_curr, v_next
+                ),
+                [
+                    "Guard state updates and zero-delay `schedule` calls so the ranking variant remains non-negative (`>= 0`)".to_string(),
+                    format!(
+                        "establish a state `invariant` on `{}` alongside a base-case exit before the variant reaches `0`",
+                        zeno.reactor_name
+                    ),
+                ],
+            ),
+            ZenoCheckKind::Strict => (
+                format!(
+                    "Zero-delay microstep transition in `{}` (`{}`) fails `(Zeno-Strict)` for `decreases {}`: under entry state witness `{}`, scheduling with delay `<= 0` yields `{}` (`variant_curr = {}, variant_next = {}`, not strictly decreasing).",
+                    zeno.reactor_name, zeno.cycle_desc, zeno.variant_in, wit_str, out_str, v_curr, v_next
+                ),
+                [
+                    format!(
+                        "Update state along every zero-delay path in `{}` so `{}` strictly decreases before rescheduling",
+                        zeno.reactor_name, zeno.variant_in
+                    ),
+                    "pass a positive metric delay `>= 1` at `schedule` (or set `min_delay: 1` / `min_spacing: 1`) on the non-decreasing path".to_string(),
+                ],
+            ),
+            ZenoCheckKind::NonIncrease => (
+                format!(
+                    "Zero-delay microstep transition in `{}` (`{}`) fails `(Zeno-NonIncrease)` for `decreases {}`: under entry state witness `{}`, executing without a zero-delay schedule yields `{}` (`variant_curr = {}, variant_next = {}`), permitting previously queued `Defer` events at timestamp `t` to refuel an infinite Zeno loop.",
+                    zeno.reactor_name, zeno.cycle_desc, zeno.variant_in, wit_str, out_str, v_curr, v_next
+                ),
+                [
+                    format!(
+                        "Keep `{}` non-increasing (`V_out <= V_0`) on branches that do not schedule a zero-delay continuation",
+                        zeno.variant_in
+                    ),
+                    "guard state resets exclusively behind external ports, `startup`, or `min_delay >= 1` actions".to_string(),
+                ],
+            ),
+        };
+
+        self.diagnostics.push(
+            Diagnostic::new(ERR_ZENO_MICROSTEP, zeno.span.clone(), violation)
+                .with_repairs(repairs)
+                .with_blind_spot(
+                    "Verifies unit-coefficient `Oct_≠` state variants at fixed metric timestamp `t`; non-linear variants and advancing-time loops (`min_delay >= 1`) are not bounded statically.",
+                ),
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ZenoCheckKind {
+    Bounded,
+    Strict,
+    NonIncrease,
+}
+
+fn apply_eq_bytes_refinements(psi: &mut OctDomain, witnesses: &[EqBytesWitness]) {
+    if psi.is_bot() {
+        return;
+    }
+    for w in witnesses {
+        if psi.var_bounds(&w.eq_reg) == (Some(1), Some(1)) {
+            match (&w.lhs, &w.rhs) {
+                (LpvmVal::Reg(a), LpvmVal::Reg(b)) => {
+                    let la = format!("len({})", a);
+                    let lb = format!("len({})", b);
+                    psi.add_var_ge(&la, 0);
+                    psi.add_var_ge(&lb, 0);
+                    psi.add_diff_eq(&la, &lb, 0);
+                }
+                (LpvmVal::Reg(a), LpvmVal::Bytes(lit))
+                | (LpvmVal::Bytes(lit), LpvmVal::Reg(a)) => {
+                    let la = format!("len({})", a);
+                    let k = i128::try_from(lit.len()).unwrap_or(i128::from(i64::MAX));
+                    psi.add_var_ge(&la, 0);
+                    psi.add_var_eq(&la, k);
+                }
+                (LpvmVal::Bytes(l1), LpvmVal::Bytes(l2)) if l1.len() != l2.len() => {
+                    *psi = OctDomain::bot();
+                    return;
+                }
+                _ => {}
+            }
+            if psi.is_bot() {
+                return;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1769,7 +2598,7 @@ fn diff_variant_fast_proven(
     if psi.is_bot() {
         return true;
     }
-    // Check `(X' - X) + (Y - Y') <= rhs_bound` using tight upper bounds in `psi`.
+    // Pairing 1: `(X' - X) + (Y - Y') <= rhs_bound`.
     let ua = term_diff_upper(next.pos_var.as_deref(), curr.pos_var.as_deref(), psi);
     let ub = term_diff_upper(curr.neg_var.as_deref(), next.neg_var.as_deref(), psi);
     if let (Some(a), Some(b)) = (ua, ub) {
@@ -1777,11 +2606,19 @@ fn diff_variant_fast_proven(
             return true;
         }
     }
-    // Also check `U(X' - Y') - L(X - Y) <= rhs_bound`.
+    // Pairing 2: `(X' - Y') - (X - Y) <= rhs_bound`.
     let u_next = term_diff_upper(next.pos_var.as_deref(), next.neg_var.as_deref(), psi);
     let l_curr = term_diff_lower(curr.pos_var.as_deref(), curr.neg_var.as_deref(), psi);
     if let (Some(un), Some(lc)) = (u_next, l_curr) {
         if un - lc <= rhs_bound {
+            return true;
+        }
+    }
+    // Pairing 3: `(X' + Y) - (X + Y') <= rhs_bound`.
+    let u_cross = term_sum_upper(next.pos_var.as_deref(), curr.neg_var.as_deref(), psi);
+    let l_cross = term_sum_lower(curr.pos_var.as_deref(), next.neg_var.as_deref(), psi);
+    if let (Some(uc), Some(lc)) = (u_cross, l_cross) {
+        if uc - lc <= rhs_bound {
             return true;
         }
     }
@@ -1806,38 +2643,285 @@ fn term_diff_lower(lhs: Option<&str>, rhs: Option<&str>, psi: &OctDomain) -> Opt
     }
 }
 
+fn term_sum_upper(lhs: Option<&str>, rhs: Option<&str>, psi: &OctDomain) -> Option<i128> {
+    match (lhs, rhs) {
+        (None, None) => Some(0),
+        (Some(u), None) => psi.var_bounds(u).1,
+        (None, Some(w)) => psi.var_bounds(w).1,
+        (Some(u), Some(w)) if u == w => psi.var_bounds(u).1.map(|h| 2 * h),
+        (Some(u), Some(w)) => psi.sum_bounds(u, w).1,
+    }
+}
+
+fn term_sum_lower(lhs: Option<&str>, rhs: Option<&str>, psi: &OctDomain) -> Option<i128> {
+    match (lhs, rhs) {
+        (None, None) => Some(0),
+        (Some(u), None) => psi.var_bounds(u).0,
+        (None, Some(w)) => psi.var_bounds(w).0,
+        (Some(u), Some(w)) if u == w => psi.var_bounds(u).0.map(|l| 2 * l),
+        (Some(u), Some(w)) => psi.sum_bounds(u, w).0,
+    }
+}
+
+fn add_term_sum_ge(oct: &mut OctDomain, lhs: Option<&str>, rhs: Option<&str>, k: i128) {
+    match (lhs, rhs) {
+        (None, None) => {
+            if 0 < k {
+                oct.add_cmp_normalized(CmpOp::Ge, None, 0, None, k);
+            }
+        }
+        (Some(u), None) => oct.add_var_ge(u, k),
+        (None, Some(w)) => oct.add_var_ge(w, k),
+        (Some(u), Some(w)) if u == w => oct.add_var_ge(u, (k + 1).div_euclid(2)),
+        (Some(u), Some(w)) => oct.add_neg_sum_le(u, w, -k),
+    }
+}
+
+fn add_term_sum_le(oct: &mut OctDomain, lhs: Option<&str>, rhs: Option<&str>, k: i128) {
+    match (lhs, rhs) {
+        (None, None) => {
+            if 0 > k {
+                oct.add_cmp_normalized(CmpOp::Le, None, 0, None, k);
+            }
+        }
+        (Some(u), None) => oct.add_var_le(u, k),
+        (None, Some(w)) => oct.add_var_le(w, k),
+        (Some(u), Some(w)) if u == w => oct.add_var_le(u, k.div_euclid(2)),
+        (Some(u), Some(w)) => oct.add_sum_le(u, w, k),
+    }
+}
+
+fn tighten_diff_violation_domain(
+    curr: &SymbolicDiff,
+    next: &SymbolicDiff,
+    target: i128,
+    psi: &OctDomain,
+) -> OctDomain {
+    let mut err = psi.clone();
+    for v in [&curr.pos_var, &curr.neg_var, &next.pos_var, &next.neg_var]
+        .into_iter()
+        .flatten()
+    {
+        if v.contains('(') {
+            err.add_var_ge(v, 0);
+        }
+    }
+
+    // Tighten `err` using sound necessary consequences of `(X' - X) + (Y - Y') >= target`.
+    let ua = term_diff_upper(next.pos_var.as_deref(), curr.pos_var.as_deref(), psi);
+    let ub = term_diff_upper(curr.neg_var.as_deref(), next.neg_var.as_deref(), psi);
+    if let Some(ub_v) = ub {
+        err.add_cmp_normalized(
+            CmpOp::Ge,
+            next.pos_var.as_deref(),
+            0,
+            curr.pos_var.as_deref(),
+            target - ub_v,
+        );
+    }
+    if let Some(ua_v) = ua {
+        err.add_cmp_normalized(
+            CmpOp::Ge,
+            curr.neg_var.as_deref(),
+            0,
+            next.neg_var.as_deref(),
+            target - ua_v,
+        );
+    }
+
+    let u_next = term_diff_upper(next.pos_var.as_deref(), next.neg_var.as_deref(), psi);
+    let l_curr = term_diff_lower(curr.pos_var.as_deref(), curr.neg_var.as_deref(), psi);
+    if let Some(lc_v) = l_curr {
+        err.add_cmp_normalized(
+            CmpOp::Ge,
+            next.pos_var.as_deref(),
+            0,
+            next.neg_var.as_deref(),
+            target + lc_v,
+        );
+    }
+    if let Some(un_v) = u_next {
+        err.add_cmp_normalized(
+            CmpOp::Le,
+            curr.pos_var.as_deref(),
+            0,
+            curr.neg_var.as_deref(),
+            un_v - target,
+        );
+    }
+
+    let u_cross = term_sum_upper(next.pos_var.as_deref(), curr.neg_var.as_deref(), psi);
+    let l_cross = term_sum_lower(curr.pos_var.as_deref(), next.neg_var.as_deref(), psi);
+    if let Some(lc_v) = l_cross {
+        add_term_sum_ge(
+            &mut err,
+            next.pos_var.as_deref(),
+            curr.neg_var.as_deref(),
+            target + lc_v,
+        );
+    }
+    if let Some(uc_v) = u_cross {
+        add_term_sum_le(
+            &mut err,
+            curr.pos_var.as_deref(),
+            next.neg_var.as_deref(),
+            uc_v - target,
+        );
+    }
+
+    err
+}
+
 type CubeAtoms = Vec<(CmpOp, Option<String>, i128, Option<String>, i128)>;
 
-fn build_diff_failure_cubes(curr: &SymbolicDiff, next: &SymbolicDiff) -> Vec<CubeAtoms> {
-    let dc = curr.offset - next.offset;
-    // Negation of `(A <= 0 ∧ B <= dc - 1) ∨ (A <= dc - 1 ∧ B <= 0)`
-    // where `A = X' - X` and `B = Y - Y'`:
-    // `(A >= 1 ∧ A >= dc) ∨ (B >= 1 ∧ B >= dc) ∨ (A >= 0 ∧ B >= 0 ∧ ...)`.
-    let bound_strict = 1i128.max(dc);
-    vec![
-        vec![(
-            CmpOp::Ge,
-            next.pos_var.clone(),
-            0,
-            curr.pos_var.clone(),
-            bound_strict,
-        )],
-        vec![(
-            CmpOp::Ge,
-            curr.neg_var.clone(),
-            0,
-            next.neg_var.clone(),
-            bound_strict,
-        )],
-        vec![
-            (CmpOp::Ge, next.pos_var.clone(), 0, curr.pos_var.clone(), 0),
-            (CmpOp::Ge, curr.neg_var.clone(), 0, next.neg_var.clone(), dc),
-        ],
-        vec![
-            (CmpOp::Ge, next.pos_var.clone(), 0, curr.pos_var.clone(), dc),
-            (CmpOp::Ge, curr.neg_var.clone(), 0, next.neg_var.clone(), 0),
-        ],
-    ]
+fn build_diff_order_failure_cubes(
+    curr: &SymbolicDiff,
+    next: &SymbolicDiff,
+    target: i128,
+    base_err: &OctDomain,
+) -> Vec<CubeAtoms> {
+    // Negate `A + B <= target - 1` (`A = X' - X`, `B = Y - Y'`), i.e. `A + B >= target`.
+    // 1. Pure failing quadrants `(A >= k ∧ B >= target - k)` contain zero safe points (`A + B >= target` everywhere).
+    let ua = term_diff_upper(next.pos_var.as_deref(), curr.pos_var.as_deref(), base_err);
+    let la = term_diff_lower(next.pos_var.as_deref(), curr.pos_var.as_deref(), base_err);
+    let ub = term_diff_upper(curr.neg_var.as_deref(), next.neg_var.as_deref(), base_err);
+    let lb = term_diff_lower(curr.neg_var.as_deref(), next.neg_var.as_deref(), base_err);
+
+    let h_a = (target + 1).div_euclid(2);
+    let h_b = target + 1 - h_a;
+
+    let mut ks = Vec::new();
+    let mut push_k = |k: i128| {
+        if !ks.contains(&k) {
+            ks.push(k);
+        }
+    };
+    if let Some(ub_v) = ub {
+        push_k(target - ub_v);
+    }
+    if let Some(ua_v) = ua {
+        push_k(ua_v);
+    }
+    if let Some(la_v) = la {
+        push_k(la_v);
+    }
+    if let Some(lb_v) = lb {
+        push_k(target - lb_v);
+    }
+    for delta in [0, 1, -1, 2, -2] {
+        push_k(h_a + delta);
+    }
+
+    let mut cubes: Vec<CubeAtoms> = ks
+        .into_iter()
+        .map(|k| {
+            vec![
+                (CmpOp::Ge, next.pos_var.clone(), 0, curr.pos_var.clone(), k),
+                (
+                    CmpOp::Ge,
+                    curr.neg_var.clone(),
+                    0,
+                    next.neg_var.clone(),
+                    target - k,
+                ),
+            ]
+        })
+        .collect();
+
+    // 2. Exhaustive 2-way integer pigeonhole cover `(A >= h_a) ∨ (B >= h_b)` (`h_a + h_b == target + 1`).
+    cubes.push(vec![(
+        CmpOp::Ge,
+        next.pos_var.clone(),
+        0,
+        curr.pos_var.clone(),
+        h_a,
+    )]);
+    cubes.push(vec![(
+        CmpOp::Ge,
+        curr.neg_var.clone(),
+        0,
+        next.neg_var.clone(),
+        h_b,
+    )]);
+    cubes
+}
+
+fn eval_curr_next_in_site(
+    curr: &SymbolicDiff,
+    next: &SymbolicDiff,
+    mut site: OctDomain,
+    strict_failure: Option<bool>,
+) -> (i64, i64, OctDomain) {
+    let mut curr_vars = Vec::new();
+    for v in [&curr.pos_var, &curr.neg_var].into_iter().flatten() {
+        if !curr_vars.contains(v) {
+            curr_vars.push(v.clone());
+        }
+    }
+    if !curr_vars.is_empty() {
+        if let Some((_, cond)) = site.extract_witness_with_state(&curr_vars) {
+            site = cond;
+        }
+    }
+    let vc = eval_symbolic_in_state(curr, &site);
+
+    // Condition `next` onto the exact 2-variable failure half-space (`next >= vc` or `next > vc`)
+    // when available so minimal-magnitude extraction never picks a safe point inside a wide cube.
+    if let Some(strict) = strict_failure {
+        let fail_cmp = if strict { CmpOp::Ge } else { CmpOp::Gt };
+        let mut site_fail = site.clone();
+        site_fail.add_cmp_normalized(
+            fail_cmp,
+            next.pos_var.as_deref(),
+            next.offset,
+            next.neg_var.as_deref(),
+            i128::from(vc),
+        );
+        if !site_fail.is_unsat_bounded(DEFAULT_MAX_SPLITS) {
+            site = site_fail;
+        }
+    }
+
+    let mut next_vars = Vec::new();
+    for v in [&next.pos_var, &next.neg_var].into_iter().flatten() {
+        if !next_vars.contains(v) {
+            next_vars.push(v.clone());
+        }
+    }
+    if !next_vars.is_empty() {
+        if let Some((_, cond)) = site.extract_witness_with_state(&next_vars) {
+            site = cond;
+        }
+    }
+    let vn = eval_symbolic_in_state(next, &site);
+    (vc, vn, site)
+}
+
+fn var_expr_target_names(expr: &VarExpr) -> Vec<String> {
+    let mut out = Vec::new();
+    match expr {
+        VarExpr::Term(lt) => {
+            if let (Some(v), _) = OctDomain::normalize_lin_term(lt) {
+                out.push(v);
+            }
+        }
+        VarExpr::Diff(a, b) => {
+            for p in [a, b] {
+                if let (Some(v), _) = OctDomain::normalize_pos_term(p) {
+                    if !out.contains(&v) {
+                        out.push(v);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn ensure_var_expr_vars(oct: &mut OctDomain, expr: &VarExpr) {
+    for v in var_expr_target_names(expr) {
+        oct.ensure_var(&v);
+    }
 }
 
 fn eval_symbolic_in_state(sym: &SymbolicDiff, state: &OctDomain) -> i64 {
@@ -1905,6 +2989,9 @@ fn collect_entry_witness_targets(proc_ir: &LpvmProc, psi_0: &OctDomain) -> Vec<S
     // 2. Relevant measures on input resource parameters in declaration order.
     let referenced = collect_proc_referenced_measures(proc_ir);
     for inp in &proc_ir.inputs {
+        if matches!(inp.ty, PlainType::Scalar(_)) {
+            continue;
+        }
         for m in ["len", "depth"] {
             let key = format!("{}({})", m, inp.name);
             if referenced.contains(&key) {
@@ -1968,7 +3055,7 @@ fn collect_body_measure_uses(body: &LpvmBody, set: &mut BTreeSet<String>) {
             LpvmGoal::PrimOp { op, inputs, .. } | LpvmGoal::Call { callee: op, inputs, .. } => {
                 match op.as_str() {
                     "len_buf" | "len_list" | "get_buf" | "set_buf" | "append_int"
-                    | "unpack_cons" | "len_bytes" | "get_byte" | "freeze_buf" => {
+                    | "unpack_cons" | "len_bytes" | "get_byte" | "freeze_buf" | "slice_bytes" => {
                         if let Some(LpvmVal::Reg(r)) = inputs.first() {
                             set.insert(format!("len({})", r));
                         }

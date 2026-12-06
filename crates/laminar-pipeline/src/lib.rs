@@ -2108,7 +2108,7 @@ mod tests {
 
         let wire_clone = Rc::clone(&wire_tx);
         host.register_shared_bytes_to_unit("emit_frame", move |_ctx, pkt: SharedBytes| {
-            wire_clone.borrow_mut().push(pkt.0);
+            wire_clone.borrow_mut().push(pkt.to_vec());
             Ok(())
         })
         .expect("register emit_frame");

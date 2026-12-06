@@ -1837,12 +1837,15 @@ impl<'a> Parser<'a> {
         let if_tok = self.expect_kw(Keyword::If)?;
         let cond = self.parse_expr(local_vars)?;
         let _ = self.eat_kw(Keyword::Then);
-        let (then_br, _) = self.parse_block(local_vars)?;
-        let _ = self.expect_kw(Keyword::Else)?;
-        let else_br = if self.peek() == &TokenKind::Kw(Keyword::If) {
-            self.parse_if_expr(local_vars)?
+        let (then_br, then_sp) = self.parse_block(local_vars)?;
+        let else_br = if self.eat_kw(Keyword::Else).is_some() {
+            if self.peek() == &TokenKind::Kw(Keyword::If) {
+                self.parse_if_expr(local_vars)?
+            } else {
+                self.parse_block(local_vars)?.0
+            }
         } else {
-            self.parse_block(local_vars)?.0
+            Expr::unit(Span::point(&then_sp.file, then_sp.end_line, then_sp.end_col))
         };
         let sp = if_tok.span.merge(&else_br.span);
         Ok(Expr::if_expr(cond, then_br, else_br, sp))
@@ -2201,6 +2204,7 @@ impl<'a> Parser<'a> {
         let mut children = Vec::new();
         let mut connections = Vec::new();
         let mut invariants = Vec::new();
+        let mut decreases: Option<(VarExpr, Span)> = None;
         let mut reactions = Vec::new();
 
         while self.peek() != &TokenKind::RBrace && self.peek() != &TokenKind::Eof {
@@ -2434,12 +2438,32 @@ impl<'a> Parser<'a> {
                         span: kw.span.merge(&semi.span),
                     });
                 }
+                TokenKind::Kw(Keyword::Decreases) => {
+                    let kw = self.advance();
+                    if decreases.is_some() {
+                        return Err(Box::new(
+                            Diagnostic::new(
+                                E_PARSE_UNEXPECTED_TOKEN,
+                                kw.span,
+                                format!("Duplicate `decreases` clause on reactor `{name}`."),
+                            )
+                            .with_repair(
+                                "Combine termination measures into a single `decreases` clause",
+                            )
+                            .with_blind_spot(UNEXPECTED_TOKEN_BLIND_SPOT),
+                        ));
+                    }
+                    let raw_vexpr = self.parse_var_expr()?;
+                    let semi = self.expect(&TokenKind::Semi, "`;`")?;
+                    let mapped = Self::map_var_expr(raw_vexpr, ContractTargetCtx::ReactorInvariant);
+                    decreases = Some((mapped, kw.span.merge(&semi.span)));
+                }
                 TokenKind::Kw(Keyword::Reaction) => {
                     reactions.push(self.parse_reaction_decl()?);
                 }
                 _ => {
                     return Err(self.unexpected(
-                        "reactor member (`state`, `input`, `output`, `logical action`, `physical action`, `child`, `connect`, `invariant`, or `reaction`)",
+                        "reactor member (`state`, `input`, `output`, `logical action`, `physical action`, `child`, `connect`, `invariant`, `decreases`, or `reaction`)",
                         [format!("Close `reactor {name}` with `}}` or add a valid reactor member declaration")],
                     ));
                 }
@@ -2457,6 +2481,7 @@ impl<'a> Parser<'a> {
                 children,
                 connections,
                 invariants,
+                decreases,
                 reactions,
                 span: r_tok.span.merge(&rb.span),
             },

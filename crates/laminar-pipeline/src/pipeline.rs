@@ -7,12 +7,16 @@ use laminar_core::{
     lower_proc_signature, Diagnostic, LpvmModule, PlainType, ProcContracts, RetType, Span,
 };
 use laminar_flow::{ExternProcDecl, FlowModule, FlowProcDecl};
-use laminar_lpvm::{ExternSig, HostPurity, HostRegistry, E_LPVM_REDEF};
+use laminar_lpvm::{
+    is_builtin_prim, ContractCheckMode, ExternSig, HostPurity, HostRegistry, E_LPVM_REDEF,
+};
 use laminar_reactor::{ReactorModule, VerifiedReactorModule};
 
 use crate::bridge::{
     build_pipeline_prim_registry_with_purities, canonicalize_flow_lpvm,
-    canonicalize_verified_reactor_lpvm, is_intrinsic_flow_extern, resolve_contracts_for_proc,
+    canonicalize_scalar_binops_and_moves, canonicalize_verified_reactor_lpvm,
+    is_intrinsic_flow_extern, resolve_contracts_for_extern, resolve_contracts_for_proc,
+    synthesize_zeno_step_procs, validate_canonical_extern_contract,
 };
 
 /// Diagnostic code emitted when `ProgramUnit::proc_contracts` names an
@@ -22,6 +26,11 @@ pub const E_PIPELINE_UNKNOWN_CONTRACT_TARGET: &str = "E-PIPELINE-UNKNOWN-CONTRAC
 /// Diagnostic code emitted when an external declaration uses a returned lens
 /// signature (`RetType::Flow`) without a concrete `FlowProcDecl` body.
 pub const E_PIPELINE_LENS_EXTERN_UNSUPPORTED: &str = "E-PIPELINE-LENS-EXTERN-UNSUPPORTED";
+
+/// Diagnostic code emitted when an `extern proc` relational contract references
+/// an undeclared register, post-state output inside `requires`, or invalid measure
+/// (`specs/008-host-contract-monitors.md` §2.3).
+pub const E_PIPELINE_INVALID_CONTRACT: &str = "E-PIPELINE-INVALID-CONTRACT";
 
 /// Unified compilation unit combining `λ_F⁰` Flow procedures, optional
 /// declarative relational contracts (`Oct_≠`), optional static-topology
@@ -157,6 +166,24 @@ pub struct CompiledArtifact {
     pub verified_reactors: Option<VerifiedReactorModule>,
     /// Canonical whole-tag entry procedure `step_tag_<root>` when `reactors` is `Some`.
     pub step_proc_name: Option<String>,
+    /// Canonical `in_i` / `out_j` relational contracts for non-builtin `extern proc`s
+    /// (`specs/008-host-contract-monitors.md` §2.3).
+    pub extern_contracts: BTreeMap<String, ProcContracts>,
+    /// Whether Stage 5 `Oct_≠` verification was enabled when compiling this artifact.
+    pub verify_horn: bool,
+}
+
+impl CompiledArtifact {
+    /// Default Layer-3 [`ContractCheckMode`] for this artifact:
+    /// [`ContractCheckMode::EnsuresOnly`] when `self.verify_horn` is `true`, otherwise
+    /// [`ContractCheckMode::RequiresAndEnsures`] (`specs/008-host-contract-monitors.md` §1.1).
+    pub const fn default_contract_mode(&self) -> ContractCheckMode {
+        if self.verify_horn {
+            ContractCheckMode::EnsuresOnly
+        } else {
+            ContractCheckMode::RequiresAndEnsures
+        }
+    }
 }
 
 /// Stage 5.5 pre-execution host link verifier (`specs/007-host-ffi.md` §1.2 & §2.1).
@@ -294,12 +321,18 @@ pub fn compile_and_verify(
         &unit.flow.externs,
         &unit.proc_contracts,
     )?;
+    let extern_contracts = resolve_and_validate_extern_contracts(
+        &unit.flow.externs,
+        &raw_extern_tuples,
+        &unit.proc_contracts,
+    )?;
 
     // Stage 4: Pre-Optimization Translation Validation via `laminar-lpvm`.
     laminar_lpvm::verify_module(&merged, &extern_sigs)?;
     let pre_opt_lpvm = merged.clone();
 
-    // Stage 5: Horn Safety Verification (`Oct_≠`), Assertion Erasure & 2-Phase DCE.
+    // Stage 5: Horn Safety Verification (`Oct_≠`), Zeno Microstep Verification,
+    // Assertion Erasure & 2-Phase DCE.
     let final_lpvm = if opts.verify_horn {
         let prim_registry = build_pipeline_prim_registry_with_purities(
             &raw_extern_tuples,
@@ -315,6 +348,17 @@ pub fn compile_and_verify(
             &prim_registry,
         )?;
 
+        if let Some(verified) = &verified_reactors {
+            let (zeno_procs, zeno_specs) = synthesize_zeno_step_procs(verified, &merged)?;
+            if !zeno_procs.is_empty() {
+                let mut zeno_mod = merged.clone();
+                zeno_mod.procs.extend(zeno_procs);
+                canonicalize_scalar_binops_and_moves(&mut zeno_mod);
+                laminar_lpvm::verify_module(&zeno_mod, &extern_sigs)?;
+                laminar_verify::verify_zeno_specs(&zeno_mod, &zeno_specs, &prim_registry)?;
+            }
+        }
+
         // Stage 6: Post-Optimization Translation Validation (Trusted Small Kernel!).
         laminar_lpvm::verify_module(&optimized, &extern_sigs)?;
         optimized
@@ -329,7 +373,59 @@ pub fn compile_and_verify(
         extern_spans,
         verified_reactors,
         step_proc_name,
+        extern_contracts,
+        verify_horn: opts.verify_horn,
     })
+}
+
+fn resolve_and_validate_extern_contracts(
+    extern_decls: &[ExternProcDecl],
+    raw_extern_tuples: &[(String, Vec<PlainType>, Vec<PlainType>)],
+    contracts_map: &BTreeMap<String, ProcContracts>,
+) -> Result<BTreeMap<String, ProcContracts>, Vec<Diagnostic>> {
+    let mut out = BTreeMap::new();
+    if contracts_map.is_empty() {
+        return Ok(out);
+    }
+
+    let ext_by_name: BTreeMap<&str, &ExternProcDecl> = extern_decls
+        .iter()
+        .map(|e| (e.name.as_str(), e))
+        .collect();
+    let mut diags = Vec::new();
+
+    for (name, ins, outs) in raw_extern_tuples {
+        if is_builtin_prim(name) {
+            continue;
+        }
+        let (Some(raw_c), Some(&ext_decl)) = (
+            contracts_map.get(name.as_str()),
+            ext_by_name.get(name.as_str()),
+        ) else {
+            continue;
+        };
+        if raw_c.requires.is_empty() && raw_c.ensures.is_empty() {
+            continue;
+        }
+        let resolved = resolve_contracts_for_extern(raw_c, ext_decl, ins, outs);
+        if let Err(err_diags) = validate_canonical_extern_contract(
+            ext_decl,
+            ins,
+            outs,
+            &resolved,
+            E_PIPELINE_INVALID_CONTRACT,
+        ) {
+            diags.extend(err_diags);
+        } else {
+            out.insert(name.clone(), resolved);
+        }
+    }
+
+    if diags.is_empty() {
+        Ok(out)
+    } else {
+        Err(diags)
+    }
 }
 
 type LoweredExternList = (

@@ -259,6 +259,7 @@ reactor RetryWorker {
   state attempts : Int = 0;
   output done    : Int;
   logical action retry : Buf [min_delay: 0, min_spacing: 0, policy: Defer];
+  decreases 3 - attempts;
 
   reaction boot priority 1 (
     state:    attempts : Int / Int,
@@ -1621,5 +1622,461 @@ reactor LeakyNic {
         assert!(errs_drop
             .iter()
             .any(|d| d.code == "E-REACTOR-LINEAR-DROP-POLICY"));
+    }
+
+    // =========================================================================
+    // Specifications 008, 009, and 010 (Horizon-3 `.lam` Surface & Elaborator)
+    // =========================================================================
+
+    #[test]
+    fn spec_008_009_surface_extern_contracts_slice_bytes_and_eq_bytes_end_to_end() {
+        use laminar_lpvm::{
+            frozen_bytes_type, ContractBlame, EvalError, ExternSig, HostPurity, HostRegistry,
+            E_FFI_CONTRACT_VIOLATION,
+        };
+        use laminar_pipeline::run_proc_with_host;
+
+        // 1. Spec 008 POS-01 & NEG-01 + BUG-006 (`out`/`ret` parameter names in `.lam` surface):
+        let spec008_src = "\
+extern proc read_u16_be(pkt: !Bytes, off: Int) -> Int
+  requires 0 <= off && off + 2 <= len(pkt)
+  ensures  0 <= result && result <= 65535;
+
+requires 0 <= off && off + 2 <= len(pkt)
+ensures  0 <= result && result <= 65535
+proc parse_port(pkt: !Bytes, off: Int) -> Int {
+  let port = read_u16_be(pkt, off);
+  assert 0 <= port;
+  assert port <= 65535;
+  port
+}
+";
+        let (_, art08) = compile_source("decode_u16.lam", spec008_src, &CompileOptions::new(), None)
+            .expect("specs/008 POS-01 .lam surface must compile and verify");
+        assert!(!format_lpvm_module(&art08.lpvm).contains("assert_cmp"));
+        assert!(art08.extern_contracts.contains_key("read_u16_be"));
+
+        let mut bad_host = HostRegistry::new();
+        bad_host
+            .register_raw(
+                ExternSig::new(
+                    "read_u16_be",
+                    vec![frozen_bytes_type(), laminar_core::PlainType::int()],
+                    vec![laminar_core::PlainType::int()],
+                ),
+                HostPurity::EffectRoot,
+                |_ctx, _args| Ok(vec![RtVal::Int(-1)]),
+            )
+            .expect("register bad read_u16_be");
+        let err08 = run_proc_with_host(
+            &art08,
+            "parse_port",
+            vec![RtVal::shared_bytes(vec![0x01, 0xBB]), RtVal::Int(0)],
+            DEFAULT_STEP_BUDGET,
+            &mut bad_host,
+        )
+        .expect_err("HostContractViolation expected");
+        match &err08 {
+            EvalError::HostContractViolation(v) => assert_eq!(v.blame, ContractBlame::Host),
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert_eq!(
+            err08
+                .to_ffi_diagnostic(art08.extern_spans["read_u16_be"].clone())
+                .unwrap()
+                .code,
+            E_FFI_CONTRACT_VIOLATION
+        );
+
+        // BUG-006 surface check: `proc dec_bad(ret: Int) -> Int { ret - 1 }` with `ensures result >= ret` fails!
+        let bug006_src = "\
+ensures result >= ret
+proc dec_bad(ret: Int) -> Int {
+  ret - 1
+}
+";
+        let bug006_errs =
+            compile_source("bug006.lam", bug006_src, &CompileOptions::new(), None)
+                .expect_err("BUG-006 dec_bad(ret) must fail postcondition");
+        assert_eq!(bug006_errs[0].code, "E-VERIFY-POSTCOND-UNMET");
+
+        // 2. Spec 009 POS-01 (`strip_lam_header`), POS-02 (`tlv_first_payload_byte`), POS-03 (`read_auth_suffix`), POS-04 (`PacketRouter`):
+        let spec009_src = "\
+extern proc len_bytes(s: !Bytes) -> Int;
+extern proc eq_bytes(a: !Bytes, b: !Bytes) -> Bool;
+extern proc slice_bytes(s: !Bytes, off: Int, n: Int) -> !Bytes;
+extern proc get_byte(s: !Bytes, idx: Int) -> Int;
+
+ensures 0 <= len(result) && len(result) <= len(pkt)
+proc strip_lam_header(pkt: !Bytes) -> !Bytes {
+  if len_bytes(pkt) < 4 {
+    b\"\"
+  } else {
+    let hdr = slice_bytes(pkt, 0, 4);
+    assert len_bytes(hdr) == 4;
+    if eq_bytes(hdr, b\"LAM\\x01\") {
+      let plen = len_bytes(pkt);
+      let body = slice_bytes(pkt, 4, plen - 4);
+      assert len_bytes(body) == plen - 4;
+      body
+    } else {
+      b\"\"
+    }
+  }
+}
+
+requires 0 <= off && 1 <= pay_len
+ensures  0 <= result && result <= 255
+proc tlv_first_payload_byte(frame: !Bytes, off: Int, pay_len: Int) -> Int {
+  let end = off + pay_len;
+  if end <= len_bytes(frame) {
+    let body = slice_bytes(frame, off, pay_len);
+    assert len_bytes(body) == pay_len;
+    get_byte(body, 0)
+  } else {
+    0
+  }
+}
+
+ensures 0 <= result && result <= 255
+proc read_auth_suffix(tok: !Bytes) -> Int {
+  if eq_bytes(tok, b\"AUTH_OK!\") {
+    get_byte(tok, 7)
+  } else {
+    0
+  }
+}
+";
+        let (_, art09) = compile_source("spec009.lam", spec009_src, &CompileOptions::new(), None)
+            .expect("specs/009 POS-01..POS-03 surface must verify");
+        assert!(!format_lpvm_module(&art09.lpvm).contains("assert_cmp"));
+
+        let router_src = "\
+extern proc len_bytes(s: !Bytes) -> Int;
+extern proc slice_bytes(s: !Bytes, off: Int, n: Int) -> !Bytes;
+extern proc eq_bytes(a: !Bytes, b: !Bytes) -> Bool;
+
+reactor FrameSplitter {
+  input  frame : !Bytes;
+  output hdr   : !Bytes;
+  output body  : !Bytes;
+
+  reaction demux stateless (
+    triggers: (pkt : frame),
+    effects:  (hdr : OutShare(!Bytes), body : OutShare(!Bytes))
+  ) -> 1 {
+    let total = len_bytes(pkt);
+    if total >= 4 {
+      let h = slice_bytes(pkt, 0, 4);
+      let b = slice_bytes(pkt, 4, total - 4);
+      set(~hdr, h);
+      set(~body, b);
+    }
+  }
+}
+
+reactor HeaderSink {
+  state auth_hits : Int = 0;
+  input hdr       : !Bytes;
+
+  reaction check_hdr priority 1 (
+    state:    auth_hits : Int / Int,
+    triggers: (h : hdr)
+  ) -> 1 {
+    if eq_bytes(h, b\"LAM\\x01\") {
+      ~auth_hits := auth_hits + 1;
+    }
+  }
+}
+
+reactor BodySink {
+  state bytes_seen : Int = 0;
+  input body       : !Bytes;
+
+  reaction ingest priority 1 (
+    state:    bytes_seen : Int / Int,
+    triggers: (b : body)
+  ) -> 1 {
+    ~bytes_seen := bytes_seen + len_bytes(b);
+  }
+}
+
+reactor PacketRouter {
+  input frame : !Bytes;
+  child split = FrameSplitter;
+  child audit = HeaderSink;
+  child s1    = BodySink;
+  child s2    = BodySink;
+  connect frame -> split.frame;
+  connect split.hdr -> audit.hdr;
+  connect split.body -> s1.body;
+  connect split.body -> s2.body;
+  invariant s1.bytes_seen - s2.bytes_seen == 0;
+}
+";
+        let (parsed_r, art_r) =
+            compile_source("packet_router.lam", router_src, &CompileOptions::new(), None)
+                .expect("specs/009 POS-04 PacketRouter must verify");
+        let init_r = parsed_r.initial_states_for(&art_r);
+        let mut sim_r = ReactorSim::new(&art_r, init_r, DEFAULT_STEP_BUDGET).expect("router sim");
+        let tr_r = sim_r
+            .run_timed(vec![(
+                Tag::ORIGIN,
+                vec![port_present(RtVal::shared_bytes(vec![
+                    76, 65, 77, 1, 0xCA, 0xFE,
+                ]))],
+            )])
+            .expect("PacketRouter step");
+        assert_eq!(
+            tr_r.final_state,
+            vec![RtVal::Int(1), RtVal::Int(2), RtVal::Int(2)]
+        );
+
+        // Spec 009 NEG-04 A: Passing linear `Buf` to `slice_bytes` (`E-FLOW-TYPE-MISMATCH`)
+        let neg04a = "\
+extern proc slice_bytes(s: !Bytes, off: Int, n: Int) -> !Bytes;
+proc slice_mutable_buf(b: Buf) -> !Bytes {
+  slice_bytes(b, 0, 2)
+}
+";
+        let e04a = compile_source(
+            "slice_linear_buf.lam",
+            neg04a,
+            &CompileOptions::without_horn_verify(),
+            None,
+        )
+        .expect_err("linear Buf to slice_bytes must fail");
+        assert_eq!(e04a[0].code, "E-FLOW-TYPE-MISMATCH");
+    }
+
+    #[test]
+    fn spec_010_surface_reactor_decreases_pos_01_04_and_neg_01_04() {
+        // 1. Duplicate `decreases` on same reactor rejected with `E-PARSE-UNEXPECTED-TOKEN`:
+        let dup_dec = "\
+reactor DupDec {
+  state rem : Int = 0;
+  decreases rem;
+  decreases rem;
+}
+";
+        let dup_errs = parse_program("dup_dec.lam", dup_dec).expect_err("duplicate decreases");
+        assert_eq!(dup_errs[0].code, E_PARSE_UNEXPECTED_TOKEN);
+
+        // 2. POS-03: `AdaptiveBackoff` (`let delay = if retries < 3 { 0 } else { 50 };`)
+        let pos_03 = "\
+reactor AdaptiveBackoff {
+  state retries : Int = 0;
+  output sent_at_retry : Int;
+  logical action retry : 1 [min_delay: 0, min_spacing: 0, policy: Defer];
+  decreases 3 - retries;
+
+  reaction boot priority 1 (
+    triggers: (startup),
+    actions:  (retry : ActCap(1))
+  ) -> 1 {
+    schedule(~retry, 0);
+  }
+
+  reaction attempt priority 2 (
+    state:    retries : Int / Int,
+    triggers: (retry),
+    effects:  (sent_at_retry : OutShare(Int)),
+    actions:  (retry : ActCap(1))
+  ) -> 1 {
+    set(~sent_at_retry, retries);
+    let delay = if retries < 3 { 0 } else { 50 };
+    if retries < 3 {
+      ~retries := retries + 1;
+      schedule(~retry, delay);
+    } else {
+      schedule(~retry, delay);
+    }
+  }
+}
+";
+        compile_source(
+            "adaptive_backoff.lam",
+            pos_03,
+            &CompileOptions::new(),
+            None,
+        )
+        .expect("specs/010 POS-03 AdaptiveBackoff surface must verify Zeno-free");
+
+        // 3. POS-04: `BatchDrainer` (`decreases len(queue_buf);` with omitted `else` block!)
+        let pos_04 = "\
+extern proc pack_nil() -> List(Buf);
+extern proc len_list(xs: List(Buf) / List(Buf)) -> Int;
+extern proc uncons_buf(xs: List(Buf)) -> Buf * List(Buf)
+  requires 1 <= len(xs)
+  ensures  len(xs) >= 1;
+extern proc cons_buf(h: Buf, t: List(Buf)) -> List(Buf);
+extern proc checksum_and_free(b: Buf) -> Int;
+extern proc free_empty_buf_list(xs: List(Buf)) -> 1
+  requires len(xs) == 0;
+
+requires 1 <= len(xs)
+ensures  len(xs) == len(post(xs)) + 1
+proc pop_head(xs: List(Buf) / List(Buf)) -> Buf {
+  let (h, t) = uncons_buf(xs);
+  ~xs := t;
+  h
+}
+
+ensures len(post(xs)) == len(xs) + 1
+proc push_head(xs: List(Buf) / List(Buf), b: Buf) -> 1 {
+  ~xs := cons_buf(b, xs);
+}
+
+decreases len(xs)
+proc free_all_bufs(xs: List(Buf)) -> 1 {
+  let n = len_list(~xs);
+  if n > 0 {
+    let (h, t) = uncons_buf(xs);
+    let _ = checksum_and_free(h);
+    free_all_bufs(t)
+  } else {
+    free_empty_buf_list(xs)
+  }
+}
+
+reactor BatchDrainer {
+  state queue_buf : List(Buf);
+  input ingest    : Buf;
+  output sum_out  : Int;
+  logical action drain : 1 [min_delay: 0, min_spacing: 0, policy: Defer];
+  decreases len(queue_buf);
+
+  reaction boot priority 1 (
+    state:    queue_buf : 1 / List(Buf),
+    triggers: (startup)
+  ) -> 1 {
+    ~queue_buf := pack_nil();
+  }
+
+  reaction on_ingest priority 2 (
+    state:    queue_buf : List(Buf) / List(Buf),
+    triggers: (b : ingest),
+    actions:  (drain : ActCap(1))
+  ) -> 1 {
+    push_head(~queue_buf, b);
+    schedule(~drain, 0);
+  }
+
+  reaction drain_step priority 3 (
+    state:    queue_buf : List(Buf) / List(Buf),
+    triggers: (drain),
+    effects:  (sum_out : OutShare(Int)),
+    actions:  (drain : ActCap(1))
+  ) -> 1 {
+    let n = len_list(~queue_buf);
+    if n > 0 {
+      let pkt = pop_head(~queue_buf);
+      let c = checksum_and_free(pkt);
+      set(~sum_out, c);
+      schedule(~drain, 0);
+    }
+  }
+
+  reaction teardown priority 4 (
+    state:    queue_buf : List(Buf) / 1,
+    triggers: (shutdown)
+  ) -> 1 {
+    free_all_bufs(queue_buf);
+  }
+}
+";
+        compile_source("batch_drainer.lam", pos_04, &CompileOptions::new(), None)
+            .expect("specs/010 POS-04 BatchDrainer verbatim .lam must verify Zeno-free");
+
+        // 4. Cross-child governing ancestor (`Parent` declaring `decreases cfg.limit - worker.count;` + multi-file import):
+        let child_mod = "\
+reactor ConfigHolder {
+  state limit : Int = 3;
+  output max_out : Int;
+  reaction publish priority 1 (
+    state:    limit : Int / Int,
+    triggers: (startup),
+    effects:  (max_out : OutShare(Int))
+  ) -> 1 {
+    set(~max_out, limit);
+  }
+}
+
+reactor StepWorker {
+  state count : Int = 0;
+  input lim   : Int;
+  logical action step_act : 1 [min_delay: 0, min_spacing: 0, policy: Defer];
+
+  reaction arm priority 1 (
+    triggers: (m : lim),
+    actions:  (step_act : ActCap(1))
+  ) -> 1 {
+    if m > 0 {
+      schedule(~step_act, 0);
+    }
+  }
+
+  reaction run_step priority 2 (
+    state:    count : Int / Int,
+    triggers: (step_act),
+    actions:  (step_act : ActCap(1))
+  ) -> 1 {
+    if count < 2 {
+      ~count := count + 1;
+      schedule(~step_act, 0);
+    }
+  }
+}
+";
+        let parent_mod = "\
+import \"workers.lam\" exposing (ConfigHolder, StepWorker);
+
+reactor Supervisor {
+  child cfg    = ConfigHolder;
+  child worker = StepWorker;
+  connect cfg.max_out -> worker.lim;
+  invariant cfg.limit >= 3;
+  decreases cfg.limit - worker.count;
+}
+";
+        let pkg_loader = super::InMemoryLoader::from_files([
+            ("workers.lam", child_mod),
+            ("supervisor.lam", parent_mod),
+        ]);
+        super::compile_package("supervisor.lam", &pkg_loader, &CompileOptions::new(), None)
+            .expect("multi-file cross-child `decreases cfg.limit - worker.count;` must verify");
+
+        // 5. NEG-01: Unannotated `RetryWorker` passes `without_horn_verify()` (`check`) and fails `CompileOptions::new()` (`verify`)!
+        let neg_01 = POS_04_SRC.replace("  decreases 3 - attempts;\n", "");
+        compile_source(
+            "retry_unannotated.lam",
+            &neg_01,
+            &CompileOptions::without_horn_verify(),
+            None,
+        )
+        .expect("laminar check boundary skips Stage 4 Zeno check");
+        let e_neg01 = compile_source("retry_unannotated.lam", &neg_01, &CompileOptions::new(), None)
+            .expect_err("unannotated RetryWorker must fail verify with E-VERIFY-ZENO-MICROSTEP");
+        assert_eq!(e_neg01[0].code, "E-VERIFY-ZENO-MICROSTEP");
+
+        // 6. NEG-04 B: Referencing a port (`pkt`) in `decreases pkt;` fails with `E-REACTOR-UNDECLARED-ACCESS`!
+        let neg_04b = "\
+reactor BadVariantPort {
+  state count : Int = 0;
+  input pkt   : Int;
+  logical action retry : 1 [min_delay: 0, min_spacing: 0, policy: Defer];
+  decreases pkt;
+
+  reaction r priority 1 (triggers: (x : pkt)) -> 1 {}
+}
+";
+        let e_neg04b = compile_source(
+            "bad_decreases_port.lam",
+            neg_04b,
+            &CompileOptions::without_horn_verify(),
+            None,
+        )
+        .expect_err("decreases referencing port must fail in Stage 2");
+        assert_eq!(e_neg04b[0].code, "E-REACTOR-UNDECLARED-ACCESS");
     }
 }

@@ -25,13 +25,14 @@ pub mod runtime;
 
 pub use pipeline::{
     compile_and_verify, render_diagnostics, validate_host_bindings, CompileOptions,
-    CompiledArtifact, DiagnosticFormat, ProgramUnit, E_PIPELINE_LENS_EXTERN_UNSUPPORTED,
-    E_PIPELINE_UNKNOWN_CONTRACT_TARGET,
+    CompiledArtifact, DiagnosticFormat, ProgramUnit, E_PIPELINE_INVALID_CONTRACT,
+    E_PIPELINE_LENS_EXTERN_UNSUPPORTED, E_PIPELINE_UNKNOWN_CONTRACT_TARGET,
 };
 pub use runtime::{
-    port_absent, port_present, port_present_unit, run_proc, run_proc_with_host, IngressError,
-    IngressErrorKind, PendingQueueEntry, PushOutcome, ReactorSim, ReactorSimError, ReactorSimTrace,
-    ShutdownMode, ShutdownReport, TagStepRecord, DEFAULT_MAX_TAG_STEPS, DEFAULT_STEP_BUDGET,
+    port_absent, port_present, port_present_unit, run_proc, run_proc_with_host,
+    run_proc_with_host_mode, IngressError, IngressErrorKind, PendingQueueEntry, PushOutcome,
+    ReactorSim, ReactorSimError, ReactorSimTrace, ShutdownMode, ShutdownReport, TagStepRecord,
+    DEFAULT_MAX_TAG_STEPS, DEFAULT_STEP_BUDGET,
 };
 
 #[cfg(test)]
@@ -51,7 +52,10 @@ mod tests {
         ReactorDecl, ReactorModule, SpacingPolicy, StateDecl, Tag, TriggerBinding,
         CAUSALITY_CYCLE_CODE,
     };
-    use laminar_verify::{ERR_DIV_BY_ZERO, ERR_POSTCOND_UNMET};
+    use laminar_verify::{
+        ERR_DIV_BY_ZERO, ERR_POSTCOND_UNMET, ERR_PRECOND_UNMET, ERR_UNPROVEN_ASSERT,
+        ERR_ZENO_MICROSTEP,
+    };
 
     use crate::{
         compile_and_verify, port_absent, port_present, port_present_unit, render_diagnostics,
@@ -1588,10 +1592,22 @@ mod tests {
             span: pt(f, 20, 3),
         });
 
+        let unannotated_unit = ProgramUnit::from_flow(FlowModule::new(externs.clone(), vec![]))
+            .with_reactors(ReactorModule::new(vec![worker.clone()], "RetryWorker"));
+        let zeno_diags = compile_and_verify(&unannotated_unit, &CompileOptions::new())
+            .expect_err("unannotated RetryWorker must be rejected by Stage 4 Zeno verification");
+        assert_eq!(zeno_diags[0].code, ERR_ZENO_MICROSTEP);
+        compile_and_verify(&unannotated_unit, &CompileOptions::without_horn_verify())
+            .expect("without_horn_verify skips Stage 4 Zeno check (`laminar check` boundary)");
+
+        let worker = worker.with_decreases(
+            VarExpr::Diff(PosTerm::Const(3), PosTerm::Var("attempts".into())),
+            pt(f, 9, 3),
+        );
         let unit = ProgramUnit::from_flow(FlowModule::new(externs, vec![]))
             .with_reactors(ReactorModule::new(vec![worker], "RetryWorker"));
         let artifact = compile_and_verify(&unit, &CompileOptions::new())
-            .expect("RetryWorker with startup reaction must compile and validate");
+            .expect("RetryWorker with decreases 3 - attempts must compile and validate");
 
         let mut sim = ReactorSim::with_default_states(&artifact, DEFAULT_STEP_BUDGET)
             .expect("default attempts = 0")
@@ -2870,6 +2886,1987 @@ mod tests {
                 .expect_err("aliased in-queue Buf ID must fail");
             assert_eq!(err_alias.code, E_FFI_INVALID_INGRESS);
             assert_eq!(err_alias.kind, IngressErrorKind::AliasedCapability { id: 1 });
+        }
+    }
+
+    // =========================================================================
+    // BUG-006 — `resolve_contracts_for_proc` / `resolve_contracts_for_extern`
+    // Must Never Shadow Parameters Named `out` or `ret` with Return Slot `out_0`
+    // =========================================================================
+
+    #[test]
+    fn bug_006_contract_resolution_preserves_out_and_ret_parameter_names() {
+        let f = "bug_006_shadowing.lam";
+
+        // 1. `dec_bad(ret: Int) -> Int` with `ensures result >= ret` (`ret - 1`) MUST FAIL!
+        //    Before BUG-006 fix, `ret` resolved to `out_0`, tautologizing `out_0 >= out_0`.
+        {
+            let dec_bad = FlowProcDecl::plain(
+                "dec_bad",
+                vec![ProcParam::value("ret", PlainType::int(), pt(f, 2, 14))],
+                PlainType::int(),
+                Expr::bin_op(
+                    BinOp::Sub,
+                    Expr::var("ret", pt(f, 3, 3)),
+                    Expr::int(1, pt(f, 3, 9)),
+                    pt(f, 3, 3),
+                ),
+                pt(f, 2, 1),
+            );
+            let unit = ProgramUnit::from_flow(FlowModule::new(vec![], vec![dec_bad]))
+                .with_contract(
+                    "dec_bad",
+                    ProcContracts {
+                        requires: vec![],
+                        ensures: vec![atom(CmpOp::Ge, var("result"), var("ret"))],
+                        decreases: None,
+                    },
+                )
+                .with_public_roots(["dec_bad"]);
+            let diags = compile_and_verify(&unit, &CompileOptions::new())
+                .expect_err("dec_bad(ret) returning ret - 1 must fail ensures result >= ret");
+            assert_eq!(diags.len(), 1);
+            assert_eq!(diags[0].code, ERR_POSTCOND_UNMET);
+            assert!(
+                diags[0].violation.contains("ret_0"),
+                "expected parameter `ret_0` in postcondition violation, got: {}",
+                diags[0].violation
+            );
+        }
+
+        // 2. `pass_bad(out: Int) -> Int` with `ensures result > out` (`out`) MUST FAIL!
+        //    Before BUG-006 fix, `out` resolved to `out_0`, checking `out_0 > out_0` instead of `out_0 > in_out_reg`.
+        {
+            let pass_bad = FlowProcDecl::plain(
+                "pass_bad",
+                vec![ProcParam::value("out", PlainType::int(), pt(f, 6, 15))],
+                PlainType::int(),
+                Expr::var("out", pt(f, 7, 3)),
+                pt(f, 6, 1),
+            );
+            let unit = ProgramUnit::from_flow(FlowModule::new(vec![], vec![pass_bad]))
+                .with_contract(
+                    "pass_bad",
+                    ProcContracts {
+                        requires: vec![],
+                        ensures: vec![atom(CmpOp::Gt, var("result"), var("out"))],
+                        decreases: None,
+                    },
+                )
+                .with_public_roots(["pass_bad"]);
+            let diags = compile_and_verify(&unit, &CompileOptions::new())
+                .expect_err("pass_bad(out) returning out must fail ensures result > out");
+            assert_eq!(diags.len(), 1);
+            assert_eq!(diags[0].code, ERR_POSTCOND_UNMET);
+        }
+
+        // 3. Valid Flow & `extern proc` declarations with `out` and `ret` parameters map
+        //    cleanly onto `in_0`/`in_1` while `result` maps onto `out_0`!
+        {
+            let externs = vec![ExternProcDecl::plain(
+                "step_cursor",
+                vec![
+                    ProcParam::value("out", PlainType::int(), pt(f, 10, 25)),
+                    ProcParam::value("ret", PlainType::int(), pt(f, 10, 35)),
+                ],
+                PlainType::int(),
+                pt(f, 10, 1),
+            )];
+            let advance = FlowProcDecl::plain(
+                "advance",
+                vec![
+                    ProcParam::value("out", PlainType::int(), pt(f, 14, 14)),
+                    ProcParam::value("ret", PlainType::int(), pt(f, 14, 24)),
+                ],
+                PlainType::int(),
+                Expr::call(
+                    "step_cursor",
+                    vec![
+                        CallArg::Val(Expr::var("out", pt(f, 15, 15))),
+                        CallArg::Val(Expr::var("ret", pt(f, 15, 20))),
+                    ],
+                    pt(f, 15, 3),
+                ),
+                pt(f, 14, 1),
+            );
+            let unit = ProgramUnit::from_flow(FlowModule::new(externs, vec![advance]))
+                .with_contract(
+                    "step_cursor",
+                    ProcContracts {
+                        requires: vec![
+                            atom(CmpOp::Le, cst(0), var("out")),
+                            atom(CmpOp::Le, var("out"), var("ret")),
+                        ],
+                        ensures: vec![atom(
+                            CmpOp::Eq,
+                            var("result"),
+                            LinTerm::VarOffset {
+                                reg: "out".into(),
+                                offset: 1,
+                            },
+                        )],
+                        decreases: None,
+                    },
+                )
+                .with_contract(
+                    "advance",
+                    ProcContracts {
+                        requires: vec![
+                            atom(CmpOp::Le, cst(0), var("out")),
+                            atom(CmpOp::Le, var("out"), var("ret")),
+                        ],
+                        ensures: vec![atom(
+                            CmpOp::Eq,
+                            var("result"),
+                            LinTerm::VarOffset {
+                                reg: "out".into(),
+                                offset: 1,
+                            },
+                        )],
+                        decreases: None,
+                    },
+                )
+                .with_public_roots(["advance"]);
+
+            let art = compile_and_verify(&unit, &CompileOptions::new())
+                .expect("step_cursor + advance with `out` and `ret` params must verify");
+            let ext_c = art
+                .extern_contracts
+                .get("step_cursor")
+                .expect("canonical extern contract present");
+            assert_eq!(
+                ext_c.requires,
+                vec![
+                    atom(CmpOp::Le, cst(0), var("in_0")),
+                    atom(CmpOp::Le, var("in_0"), var("in_1")),
+                ]
+            );
+            assert_eq!(
+                ext_c.ensures,
+                vec![atom(
+                    CmpOp::Eq,
+                    var("out_0"),
+                    LinTerm::VarOffset {
+                        reg: "in_0".into(),
+                        offset: 1,
+                    },
+                )]
+            );
+        }
+    }
+
+    // =========================================================================
+    // Spec 008 — Monitored Foreign Contracts (`E-FFI-CONTRACT-VIOLATION`),
+    // Stage-3 Contract Well-Formedness (`E-PIPELINE-INVALID-CONTRACT`),
+    // Layer-2/Layer-3 Precedence, and `ReactorSim` Atomic Trap Propagation
+    // =========================================================================
+
+    #[test]
+    fn spec_008_host_contract_monitors_pipeline_and_reactor_sim() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        use laminar_lpvm::{
+            frozen_bytes_type, ContractBlame, ContractCheckMode, EvalError, ExternSig, HostPurity,
+            HostRegistry, E_FFI_CONTRACT_VIOLATION, E_FFI_LINEAR_VIOLATION,
+        };
+
+        use crate::{
+            run_proc_with_host, run_proc_with_host_mode, PushOutcome, E_PIPELINE_INVALID_CONTRACT,
+        };
+
+        let buf = PlainType::resource("Buf");
+        let shared_bytes = frozen_bytes_type();
+
+        // ---------------------------------------------------------------------
+        // Stage-3 Validation: `E-PIPELINE-INVALID-CONTRACT` when `requires`
+        // references `result` (`out_0`) or measures `len` on scalar `Int`
+        // ---------------------------------------------------------------------
+        {
+            let f = "invalid_ext_contract.lam";
+            let unit_res_in_req = ProgramUnit::from_flow(FlowModule::new(
+                vec![ExternProcDecl::plain(
+                    "bad_req",
+                    vec![ProcParam::value("x", PlainType::int(), pt(f, 1, 21))],
+                    PlainType::int(),
+                    pt(f, 1, 1),
+                )],
+                vec![],
+            ))
+            .with_contract(
+                "bad_req",
+                ProcContracts {
+                    requires: vec![atom(CmpOp::Le, cst(0), var("result"))],
+                    ensures: vec![],
+                    decreases: None,
+                },
+            );
+            let diags = compile_and_verify(&unit_res_in_req, &CompileOptions::without_horn_verify())
+                .expect_err("requires referencing `result` must fail in Stage 3 even without Horn verify");
+            assert_eq!(diags[0].code, E_PIPELINE_INVALID_CONTRACT);
+
+            let unit_bad_meas = ProgramUnit::from_flow(FlowModule::new(
+                vec![ExternProcDecl::plain(
+                    "bad_meas",
+                    vec![ProcParam::value("x", PlainType::int(), pt(f, 2, 22))],
+                    PlainType::int(),
+                    pt(f, 2, 1),
+                )],
+                vec![],
+            ))
+            .with_contract(
+                "bad_meas",
+                ProcContracts {
+                    requires: vec![atom(CmpOp::Le, cst(0), meas("len", "x"))],
+                    ensures: vec![],
+                    decreases: None,
+                },
+            );
+            let diags2 = compile_and_verify(&unit_bad_meas, &CompileOptions::new())
+                .expect_err("len(x) on Int must fail Stage-3 contract validation");
+            assert_eq!(diags2[0].code, E_PIPELINE_INVALID_CONTRACT);
+        }
+
+        // ---------------------------------------------------------------------
+        // POS-01, NEG-01, and NEG-04: `read_u16_be` Static `assert` Erasure,
+        // Host Postcondition Trap (`ContractBlame::Host`), and Unverified Caller
+        // Precondition Trap (`ContractBlame::Caller` BEFORE callback invocation)
+        // ---------------------------------------------------------------------
+        {
+            let f = "decode_u16.lam";
+            let externs = vec![
+                ExternProcDecl::plain(
+                    "read_u16_be",
+                    vec![
+                        ProcParam::value("pkt", shared_bytes.clone(), pt(f, 1, 25)),
+                        ProcParam::value("off", PlainType::int(), pt(f, 1, 38)),
+                    ],
+                    PlainType::int(),
+                    pt(f, 1, 1),
+                ),
+                ExternProcDecl::plain(
+                    "assert_le",
+                    vec![
+                        ProcParam::value("a", PlainType::int(), pt(f, 2, 23)),
+                        ProcParam::value("b", PlainType::int(), pt(f, 2, 31)),
+                    ],
+                    PlainType::unit(),
+                    pt(f, 2, 1),
+                ),
+            ];
+            let parse_port = FlowProcDecl::plain(
+                "parse_port",
+                vec![
+                    ProcParam::value("pkt", shared_bytes.clone(), pt(f, 5, 17)),
+                    ProcParam::value("off", PlainType::int(), pt(f, 5, 30)),
+                ],
+                PlainType::int(),
+                Expr::let_in(
+                    "port",
+                    Expr::call(
+                        "read_u16_be",
+                        vec![
+                            CallArg::Val(Expr::var("pkt", pt(f, 6, 26))),
+                            CallArg::Val(Expr::var("off", pt(f, 6, 31))),
+                        ],
+                        pt(f, 6, 14),
+                    ),
+                    Expr::let_in(
+                        "_",
+                        Expr::call(
+                            "assert_le",
+                            vec![
+                                CallArg::Val(Expr::int(0, pt(f, 7, 21))),
+                                CallArg::Val(Expr::var("port", pt(f, 7, 24))),
+                            ],
+                            pt(f, 7, 11),
+                        ),
+                        Expr::let_in(
+                            "_",
+                            Expr::call(
+                                "assert_le",
+                                vec![
+                                    CallArg::Val(Expr::var("port", pt(f, 8, 21))),
+                                    CallArg::Val(Expr::int(65535, pt(f, 8, 27))),
+                                ],
+                                pt(f, 8, 11),
+                            ),
+                            Expr::var("port", pt(f, 9, 3)),
+                            pt(f, 8, 3),
+                        ),
+                        pt(f, 7, 3),
+                    ),
+                    pt(f, 6, 3),
+                ),
+                pt(f, 5, 1),
+            );
+
+            let unit = ProgramUnit::from_flow(FlowModule::new(externs.clone(), vec![parse_port]))
+                .with_contract(
+                    "read_u16_be",
+                    ProcContracts {
+                        requires: vec![
+                            atom(CmpOp::Le, cst(0), var("off")),
+                            atom(
+                                CmpOp::Le,
+                                LinTerm::VarOffset {
+                                    reg: "off".into(),
+                                    offset: 2,
+                                },
+                                meas("len", "pkt"),
+                            ),
+                        ],
+                        ensures: vec![
+                            atom(CmpOp::Le, cst(0), var("result")),
+                            atom(CmpOp::Le, var("result"), cst(65535)),
+                        ],
+                        decreases: None,
+                    },
+                )
+                .with_contract(
+                    "parse_port",
+                    ProcContracts {
+                        requires: vec![
+                            atom(CmpOp::Le, cst(0), var("off")),
+                            atom(
+                                CmpOp::Le,
+                                LinTerm::VarOffset {
+                                    reg: "off".into(),
+                                    offset: 2,
+                                },
+                                meas("len", "pkt"),
+                            ),
+                        ],
+                        ensures: vec![
+                            atom(CmpOp::Le, cst(0), var("result")),
+                            atom(CmpOp::Le, var("result"), cst(65535)),
+                        ],
+                        decreases: None,
+                    },
+                )
+                .with_public_roots(["parse_port"]);
+
+            let art = compile_and_verify(&unit, &CompileOptions::new())
+                .expect("POS-01 parse_port must verify");
+            assert!(art.verify_horn);
+            assert_eq!(art.default_contract_mode(), ContractCheckMode::EnsuresOnly);
+            // Both `assert_cmp` goals erased in final Stage-5 IR:
+            assert!(!body_contains_assert(&art.lpvm.procs[0].body));
+
+            // POS-01 valid host execution (`0x01BB == 443`):
+            let mut good_host = HostRegistry::new();
+            good_host
+                .register_raw(
+                    ExternSig::new(
+                        "read_u16_be",
+                        vec![shared_bytes.clone(), PlainType::int()],
+                        vec![PlainType::int()],
+                    ),
+                    HostPurity::EffectRoot,
+                    |_ctx, args| match (&args[0], &args[1]) {
+                        (RtVal::Shared(inner), RtVal::Int(off)) => match inner.as_ref() {
+                            RtVal::Bytes(bv) => {
+                                let s = bv.as_slice();
+                                let idx = *off as usize;
+                                Ok(vec![RtVal::Int((s[idx] << 8) | s[idx + 1])])
+                            }
+                            _ => unreachable!(),
+                        },
+                        _ => unreachable!(),
+                    },
+                )
+                .expect("register good read_u16_be");
+            let (outs, _) = run_proc_with_host(
+                &art,
+                "parse_port",
+                vec![RtVal::shared_bytes(vec![0x01, 0xBB]), RtVal::Int(0)],
+                DEFAULT_STEP_BUDGET,
+                &mut good_host,
+            )
+            .expect("valid host return 443 must pass Layer-3 monitor");
+            assert_eq!(outs, vec![RtVal::Int(443)]);
+
+            // NEG-01 faulty host callback returning `-1`:
+            let mut bad_host = HostRegistry::new();
+            bad_host
+                .register_raw(
+                    ExternSig::new(
+                        "read_u16_be",
+                        vec![shared_bytes.clone(), PlainType::int()],
+                        vec![PlainType::int()],
+                    ),
+                    HostPurity::EffectRoot,
+                    |_ctx, _args| Ok(vec![RtVal::Int(-1)]),
+                )
+                .expect("register bad read_u16_be");
+            let err = run_proc_with_host(
+                &art,
+                "parse_port",
+                vec![RtVal::shared_bytes(vec![0x01, 0xBB]), RtVal::Int(0)],
+                DEFAULT_STEP_BUDGET,
+                &mut bad_host,
+            )
+            .expect_err("negative return from read_u16_be must trap with E-FFI-CONTRACT-VIOLATION");
+            match &err {
+                EvalError::HostContractViolation(v) => {
+                    assert_eq!(v.blame, ContractBlame::Host);
+                    assert_eq!(v.extern_name, "read_u16_be");
+                    assert_eq!(v.proc_name, "parse_port");
+                    assert_eq!(v.lhs_val, 0);
+                    assert_eq!(v.rhs_val, -1);
+                }
+                other => panic!("expected HostContractViolation, got {other:?}"),
+            }
+            let diag = err
+                .to_ffi_diagnostic(art.extern_spans.get("read_u16_be").unwrap().clone())
+                .expect("structured FFI diagnostic");
+            assert_eq!(diag.code, E_FFI_CONTRACT_VIOLATION);
+            let txt = render_diagnostics(std::slice::from_ref(&diag), DiagnosticFormat::Text);
+            let json = render_diagnostics(std::slice::from_ref(&diag), DiagnosticFormat::JsonLines);
+            assert!(txt.contains("FAIL [E-FFI-CONTRACT-VIOLATION] decode_u16.lam:1:1"));
+            assert!(json.contains("\"code\":\"E-FFI-CONTRACT-VIOLATION\""));
+
+            // NEG-04 unverified caller (`without_horn_verify()`) violating `requires`:
+            let unsafe_caller = FlowProcDecl::plain(
+                "unsafe_read_tail",
+                vec![ProcParam::value("pkt", shared_bytes.clone(), pt(f, 12, 23))],
+                PlainType::int(),
+                Expr::call(
+                    "read_u16_be",
+                    vec![
+                        CallArg::Val(Expr::var("pkt", pt(f, 13, 15))),
+                        CallArg::Val(Expr::int(10, pt(f, 13, 20))),
+                    ],
+                    pt(f, 13, 3),
+                ),
+                pt(f, 12, 1),
+            );
+            let unverified_unit =
+                ProgramUnit::from_flow(FlowModule::new(vec![externs[0].clone()], vec![unsafe_caller]))
+                    .with_contract(
+                        "read_u16_be",
+                        ProcContracts {
+                            requires: vec![
+                                atom(CmpOp::Le, cst(0), var("off")),
+                                atom(
+                                    CmpOp::Le,
+                                    LinTerm::VarOffset {
+                                        reg: "off".into(),
+                                        offset: 2,
+                                    },
+                                    meas("len", "pkt"),
+                                ),
+                            ],
+                            ensures: vec![
+                                atom(CmpOp::Le, cst(0), var("result")),
+                                atom(CmpOp::Le, var("result"), cst(65535)),
+                            ],
+                            decreases: None,
+                        },
+                    )
+                    .with_public_roots(["unsafe_read_tail"]);
+
+            // Stage 4 catches it statically under `CompileOptions::new()`:
+            let static_diags = compile_and_verify(&unverified_unit, &CompileOptions::new())
+                .expect_err("Stage 4 must reject unverified caller statically");
+            assert_eq!(static_diags[0].code, ERR_PRECOND_UNMET);
+
+            // Under `without_horn_verify()`, `default_contract_mode()` is `RequiresAndEnsures`,
+            // trapping at Step 3 BEFORE `host.invoke` executes!
+            let unverified_art =
+                compile_and_verify(&unverified_unit, &CompileOptions::without_horn_verify())
+                    .expect("without_horn_verify compiles");
+            assert!(!unverified_art.verify_horn);
+            assert_eq!(
+                unverified_art.default_contract_mode(),
+                ContractCheckMode::RequiresAndEnsures
+            );
+            let called_flag = Arc::new(AtomicBool::new(false));
+            let flag_clone = Arc::clone(&called_flag);
+            let mut spy_host = HostRegistry::new();
+            spy_host
+                .register_raw(
+                    ExternSig::new(
+                        "read_u16_be",
+                        vec![shared_bytes, PlainType::int()],
+                        vec![PlainType::int()],
+                    ),
+                    HostPurity::EffectRoot,
+                    move |_ctx, _args| {
+                        flag_clone.store(true, Ordering::SeqCst);
+                        Ok(vec![RtVal::Int(0)])
+                    },
+                )
+                .expect("register spy");
+            let caller_err = run_proc_with_host(
+                &unverified_art,
+                "unsafe_read_tail",
+                vec![RtVal::shared_bytes(vec![b'H' as i64, b'I' as i64])],
+                DEFAULT_STEP_BUDGET,
+                &mut spy_host,
+            )
+            .expect_err("Step 3 must catch unverified caller precondition violation");
+            assert!(
+                !called_flag.load(Ordering::SeqCst),
+                "host callback MUST NOT run when Step 3 Caller precondition check fails"
+            );
+            match caller_err {
+                EvalError::HostContractViolation(v) => {
+                    assert_eq!(v.blame, ContractBlame::Caller);
+                    assert_eq!(v.proc_name, "unsafe_read_tail");
+                    assert_eq!(v.extern_name, "read_u16_be");
+                }
+                other => panic!("expected Caller HostContractViolation, got {other:?}"),
+            }
+            // Explicit `ContractCheckMode::Disabled` skips Layer-3 checks when requested:
+            let _ = run_proc_with_host_mode(
+                &unverified_art,
+                "unsafe_read_tail",
+                vec![RtVal::shared_bytes(vec![1, 2])],
+                DEFAULT_STEP_BUDGET,
+                &mut spy_host,
+                ContractCheckMode::Disabled,
+            )
+            .expect("Disabled mode skips Step 3 check");
+            assert!(called_flag.load(Ordering::SeqCst));
+        }
+
+        // ---------------------------------------------------------------------
+        // NEG-02 (`PreCallSnapshot` `Buf / Buf` lens growth mismatch) &
+        // NEG-03 (Layer-2 `E-FFI-LINEAR-VIOLATION` takes precedence over Layer-3!)
+        // ---------------------------------------------------------------------
+        {
+            let f = "lens_and_precedence.lam";
+            let externs = vec![
+                ExternProcDecl::plain(
+                    "append_u32_be",
+                    vec![
+                        ProcParam::borrow("b", buf.clone(), pt(f, 1, 27)),
+                        ProcParam::value("x", PlainType::int(), pt(f, 1, 41)),
+                    ],
+                    PlainType::int(),
+                    pt(f, 1, 1),
+                ),
+                ExternProcDecl::plain(
+                    "buggy_consume_and_score",
+                    vec![ProcParam::value("b", buf.clone(), pt(f, 2, 37))],
+                    PlainType::int(),
+                    pt(f, 2, 1),
+                ),
+            ];
+            let encode_into = FlowProcDecl::plain(
+                "encode_into",
+                vec![
+                    ProcParam::value("b", buf.clone(), pt(f, 4, 18)),
+                    ProcParam::value("x", PlainType::int(), pt(f, 4, 26)),
+                ],
+                buf.clone(),
+                Expr::let_in(
+                    "_",
+                    Expr::call(
+                        "append_u32_be",
+                        vec![
+                            CallArg::Lens(LensExpr::var("b", pt(f, 5, 25))),
+                            CallArg::Val(Expr::var("x", pt(f, 5, 29))),
+                        ],
+                        pt(f, 5, 11),
+                    ),
+                    Expr::var("b", pt(f, 6, 3)),
+                    pt(f, 5, 3),
+                ),
+                pt(f, 4, 1),
+            );
+            let run_buggy = FlowProcDecl::plain(
+                "run_buggy",
+                vec![ProcParam::value("b", buf.clone(), pt(f, 9, 16))],
+                PlainType::int(),
+                Expr::call(
+                    "buggy_consume_and_score",
+                    vec![CallArg::Val(Expr::var("b", pt(f, 10, 27)))],
+                    pt(f, 10, 3),
+                ),
+                pt(f, 9, 1),
+            );
+
+            let unit =
+                ProgramUnit::from_flow(FlowModule::new(externs, vec![encode_into, run_buggy]))
+                    .with_contract(
+                        "append_u32_be",
+                        ProcContracts {
+                            requires: vec![atom(CmpOp::Le, cst(0), var("x"))],
+                            ensures: vec![
+                                atom(CmpOp::Eq, var("result"), cst(4)),
+                                atom(
+                                    CmpOp::Eq,
+                                    meas("len", "b_out"),
+                                    LinTerm::MeasureOffset {
+                                        measure: "len".into(),
+                                        reg: "b".into(),
+                                        offset: 4,
+                                    },
+                                ),
+                            ],
+                            decreases: None,
+                        },
+                    )
+                    .with_contract(
+                        "encode_into",
+                        ProcContracts {
+                            requires: vec![atom(CmpOp::Le, cst(0), var("x"))],
+                            ensures: vec![],
+                            decreases: None,
+                        },
+                    )
+                    .with_contract(
+                        "buggy_consume_and_score",
+                        ProcContracts {
+                            requires: vec![],
+                            ensures: vec![atom(CmpOp::Le, cst(1), var("result"))],
+                            decreases: None,
+                        },
+                    )
+                    .with_public_roots(["encode_into", "run_buggy"]);
+            let art = compile_and_verify(&unit, &CompileOptions::new()).expect("compiles");
+
+            let mut host = HostRegistry::new();
+            host.register_raw(
+                ExternSig::new(
+                    "append_u32_be",
+                    vec![buf.clone(), PlainType::int()],
+                    vec![PlainType::int(), buf.clone()],
+                ),
+                HostPurity::EffectRoot,
+                |_ctx, mut args| {
+                    let _x = args.pop().unwrap();
+                    match args.pop().unwrap() {
+                        RtVal::Buf { id, mut data } => {
+                            // BUG: pushes only 2 elements instead of 4, while returning 4!
+                            data.extend_from_slice(&[0xDE, 0xAD]);
+                            Ok(vec![RtVal::Int(4), RtVal::Buf { id, data }])
+                        }
+                        _ => unreachable!(),
+                    }
+                },
+            )
+            .expect("register append_u32_be");
+            host.register_raw(
+                ExternSig::new("buggy_consume_and_score", vec![buf.clone()], vec![PlainType::int()]),
+                HostPurity::EffectRoot,
+                |_ctx, _args| {
+                    // Drops `Buf#1` (Layer-2 violation) AND returns `-5` (Layer-3 violation)!
+                    Ok(vec![RtVal::Int(-5)])
+                },
+            )
+            .expect("register buggy_consume_and_score");
+
+            let lens_err = run_proc_with_host(
+                &art,
+                "encode_into",
+                vec![RtVal::buf(1, vec![1, 2, 3]), RtVal::Int(300)],
+                DEFAULT_STEP_BUDGET,
+                &mut host,
+            )
+            .expect_err("PreCallSnapshot must catch len(out_1) == 5 != 3 + 4");
+            match lens_err {
+                EvalError::HostContractViolation(v) => {
+                    assert_eq!(v.blame, ContractBlame::Host);
+                    assert_eq!(v.lhs_val, 5);
+                    assert_eq!(v.rhs_val, 7);
+                }
+                other => panic!("expected HostContractViolation, got {other:?}"),
+            }
+
+            let prec_err = run_proc_with_host(
+                &art,
+                "run_buggy",
+                vec![RtVal::buf(1, vec![7])],
+                DEFAULT_STEP_BUDGET,
+                &mut host,
+            )
+            .expect_err("must trap");
+            assert!(
+                matches!(prec_err, EvalError::HostLinearityViolation { .. }),
+                "Layer-2 E-FFI-LINEAR-VIOLATION must fire BEFORE Layer-3 E-FFI-CONTRACT-VIOLATION, got {prec_err:?}"
+            );
+            assert_eq!(
+                prec_err.to_ffi_diagnostic(pt(f, 2, 1)).unwrap().code,
+                E_FFI_LINEAR_VIOLATION
+            );
+        }
+
+        // ---------------------------------------------------------------------
+        // POS-04 + Atomic Trap: `MeterNode` `ReactorSim` Proving Inductive
+        // Invariant from `decode_delta` `ensures` & Halting Atomically on Fault
+        // ---------------------------------------------------------------------
+        {
+            let f = "telemetry_meter.lam";
+            let externs = vec![ExternProcDecl::plain(
+                "decode_delta",
+                vec![ProcParam::value("b", buf.clone(), pt(f, 1, 26))],
+                PlainType::int(),
+                pt(f, 1, 1),
+            )];
+
+            let mut meter = ReactorDecl::new("IngressMeter", pt(f, 3, 1));
+            meter.state = Some(StateDecl::with_init("total_bytes", PlainType::int(), pt(f, 4, 3)));
+            meter
+                .outputs
+                .push(PortDecl::new("pkt_bytes", PlainType::int(), pt(f, 5, 3)));
+            meter.actions.push(
+                ActionDecl::physical("rx_pkt", buf.clone(), pt(f, 6, 3))
+                    .with_min_delay(1)
+                    .with_min_spacing(2)
+                    .with_policy(SpacingPolicy::Defer)
+                    .with_capacity(4),
+            );
+            meter.reactions.push(ReactionDecl {
+                name: "on_packet".into(),
+                priority: Priority::Ordered(1),
+                state_flow: Some(FlowType::invariant(PlainType::int())),
+                triggers: vec![TriggerBinding::action("pkt", "rx_pkt", pt(f, 9, 17))],
+                sources: vec![],
+                effects: vec![EffectBinding::new(PortRef::local("pkt_bytes"), pt(f, 10, 17))],
+                actions: vec![],
+                body: ReactionBody::with_state_in(
+                    "tot_0",
+                    ReactionBlock::done(vec![
+                        ReactionOp::PrimOp {
+                            op: "decode_delta".into(),
+                            inputs: vec![LpvmVal::reg("pkt")],
+                            outputs: vec![TypedReg::new("n_0", PlainType::int())],
+                            span: pt(f, 12, 5),
+                        },
+                        ReactionOp::PrimOp {
+                            op: "add_int".into(),
+                            inputs: vec![LpvmVal::reg("tot_0"), LpvmVal::reg("n_0")],
+                            outputs: vec![TypedReg::new("tot_1", PlainType::int())],
+                            span: pt(f, 13, 5),
+                        },
+                        ReactionOp::WriteState {
+                            val: LpvmVal::reg("tot_1"),
+                            span: pt(f, 13, 5),
+                        },
+                        ReactionOp::SetSharedPort {
+                            port: PortRef::local("pkt_bytes"),
+                            val: Some(LpvmVal::reg("n_0")),
+                            span: pt(f, 14, 5),
+                        },
+                    ]),
+                ),
+                span: pt(f, 8, 3),
+            });
+
+            let mut last = ReactorDecl::new("LastReading", pt(f, 17, 1));
+            last.state = Some(StateDecl::with_init("last_len", PlainType::int(), pt(f, 18, 3)));
+            last.inputs
+                .push(PortDecl::new("pkt_bytes", PlainType::int(), pt(f, 19, 3)));
+            last.reactions.push(ReactionDecl {
+                name: "update".into(),
+                priority: Priority::Ordered(1),
+                state_flow: Some(FlowType::invariant(PlainType::int())),
+                triggers: vec![TriggerBinding::port(
+                    "n_in",
+                    PortRef::local("pkt_bytes"),
+                    pt(f, 21, 17),
+                )],
+                sources: vec![],
+                effects: vec![],
+                actions: vec![],
+                body: ReactionBody::with_state_in(
+                    "last_0",
+                    ReactionBlock::done(vec![ReactionOp::WriteState {
+                        val: LpvmVal::reg("n_in"),
+                        span: pt(f, 23, 5),
+                    }]),
+                ),
+                span: pt(f, 20, 3),
+            });
+
+            let mut node = ReactorDecl::new("MeterNode", pt(f, 26, 1));
+            node.children
+                .push(ChildDecl::new("meter", "IngressMeter", pt(f, 27, 3)));
+            node.children
+                .push(ChildDecl::new("last", "LastReading", pt(f, 28, 3)));
+            node.connections.push(Connection::new(
+                PortRef::child("meter", "pkt_bytes"),
+                PortRef::child("last", "pkt_bytes"),
+                pt(f, 29, 3),
+            ));
+
+            let unit = ProgramUnit::from_flow(FlowModule::new(externs, vec![]))
+                .with_contract(
+                    "decode_delta",
+                    ProcContracts {
+                        requires: vec![],
+                        ensures: vec![
+                            atom(CmpOp::Le, cst(0), var("result")),
+                            atom(CmpOp::Le, var("result"), cst(1500)),
+                        ],
+                        decreases: None,
+                    },
+                )
+                .with_contract(
+                    "step_tag_MeterNode",
+                    ProcContracts {
+                        requires: vec![
+                            atom(CmpOp::Ge, var("total_bytes_0"), var("last_len_0")),
+                            atom(CmpOp::Ge, var("last_len_0"), cst(0)),
+                        ],
+                        ensures: vec![
+                            atom(CmpOp::Ge, var("total_bytes_1"), var("last_len_1")),
+                            atom(CmpOp::Ge, var("last_len_1"), cst(0)),
+                        ],
+                        decreases: None,
+                    },
+                )
+                .with_reactors(ReactorModule::new(vec![meter, last, node], "MeterNode"));
+
+            let art = compile_and_verify(&unit, &CompileOptions::new())
+                .expect("MeterNode inductive invariant must verify via decode_delta ensures");
+
+            // Valid host execution:
+            let mut good_host = HostRegistry::new();
+            good_host
+                .register_owned_buf_to_int("decode_delta", |ctx, b| {
+                    Ok((ctx.consume_buf(b).len() as i64).min(1500))
+                })
+                .expect("register decode_delta");
+            let mut sim =
+                ReactorSim::with_default_states(&art, DEFAULT_STEP_BUDGET).expect("sim init");
+            let b1 = sim.alloc_host_buf(vec![0; 40]);
+            let b2 = sim.alloc_host_buf(vec![0; 25]);
+            assert_eq!(
+                sim.try_push_physical("meter.rx_pkt", 0, b1).unwrap(),
+                PushOutcome::Scheduled(Tag::new(1, 0))
+            );
+            assert_eq!(
+                sim.try_push_physical("meter.rx_pkt", 1, b2).unwrap(),
+                PushOutcome::Scheduled(Tag::new(3, 0))
+            );
+            let trace = sim
+                .run_until_quiescent(&mut good_host)
+                .expect("valid host satisfies ensures at (1,0) and (3,0)");
+            assert_eq!(trace.steps.len(), 2);
+            assert_eq!(sim.state(), &[RtVal::Int(65), RtVal::Int(25)]);
+
+            // Faulty host returning `-10` halts `ReactorSim` atomically BEFORE mutating state_slots!
+            let mut bad_host = HostRegistry::new();
+            bad_host
+                .register_owned_buf_to_int("decode_delta", |ctx, b| {
+                    let _ = ctx.consume_buf(b);
+                    Ok(-10)
+                })
+                .expect("register bad decode_delta");
+            let b3 = sim.alloc_host_buf(vec![0; 10]);
+            assert_eq!(
+                sim.try_push_physical("meter.rx_pkt", 10, b3).unwrap(),
+                PushOutcome::Scheduled(Tag::new(11, 0))
+            );
+            let sim_err = sim
+                .run_until_quiescent(&mut bad_host)
+                .expect_err("out-of-contract decode_delta must abort ReactorSim");
+            assert_eq!(
+                sim_err.to_ffi_diagnostic(pt(f, 1, 1)).unwrap().code,
+                E_FFI_CONTRACT_VIOLATION
+            );
+            assert_eq!(
+                sim.state(),
+                &[RtVal::Int(65), RtVal::Int(25)],
+                "ReactorSim state_slots must remain unchanged when Layer-3 traps at (11, 0)"
+            );
+        }
+    }
+
+    // =========================================================================
+    // Spec 009 — Verified Zero-Copy `!Bytes` Sub-Slicing (`slice_bytes`) &
+    // `eq_bytes` Branch Length-Equality Refinement Through Pipeline & Runtime
+    // =========================================================================
+
+    #[test]
+    fn spec_009_bytes_slicing_and_eq_bytes_refinement_pipeline() {
+        use laminar_lpvm::{
+            frozen_bytes_type, ExternSig, HostPurity, HostRegistry, E_FFI_BUILTIN_SHADOW,
+        };
+
+        let shared_bytes = frozen_bytes_type();
+        let f = "spec_009_pipeline.lam";
+
+        let externs = vec![
+            ExternProcDecl::plain(
+                "len_bytes",
+                vec![ProcParam::value("s", shared_bytes.clone(), pt(f, 1, 23))],
+                PlainType::int(),
+                pt(f, 1, 1),
+            ),
+            ExternProcDecl::plain(
+                "eq_bytes",
+                vec![
+                    ProcParam::value("a", shared_bytes.clone(), pt(f, 2, 22)),
+                    ProcParam::value("b", shared_bytes.clone(), pt(f, 2, 35)),
+                ],
+                PlainType::bool_ty(),
+                pt(f, 2, 1),
+            ),
+            ExternProcDecl::plain(
+                "slice_bytes",
+                vec![
+                    ProcParam::value("s", shared_bytes.clone(), pt(f, 3, 25)),
+                    ProcParam::value("off", PlainType::int(), pt(f, 3, 38)),
+                    ProcParam::value("n", PlainType::int(), pt(f, 3, 49)),
+                ],
+                shared_bytes.clone(),
+                pt(f, 3, 1),
+            ),
+            ExternProcDecl::plain(
+                "get_byte",
+                vec![
+                    ProcParam::value("s", shared_bytes.clone(), pt(f, 4, 22)),
+                    ProcParam::value("idx", PlainType::int(), pt(f, 4, 35)),
+                ],
+                PlainType::int(),
+                pt(f, 4, 1),
+            ),
+            ExternProcDecl::plain(
+                "assert_eq",
+                vec![
+                    ProcParam::value("a", PlainType::int(), pt(f, 5, 23)),
+                    ProcParam::value("b", PlainType::int(), pt(f, 5, 31)),
+                ],
+                PlainType::unit(),
+                pt(f, 5, 1),
+            ),
+            ExternProcDecl::plain(
+                "assert_ne",
+                vec![
+                    ProcParam::value("a", PlainType::int(), pt(f, 6, 23)),
+                    ProcParam::value("b", PlainType::int(), pt(f, 6, 31)),
+                ],
+                PlainType::unit(),
+                pt(f, 6, 1),
+            ),
+        ];
+
+        // 1. POS-01: `strip_lam_header(pkt: !Bytes) -> !Bytes`
+        let strip_hdr = FlowProcDecl::plain(
+            "strip_lam_header",
+            vec![ProcParam::value("pkt", shared_bytes.clone(), pt(f, 8, 23))],
+            shared_bytes.clone(),
+            Expr::if_expr(
+                Expr::bin_op(
+                    BinOp::Lt,
+                    Expr::call(
+                        "len_bytes",
+                        vec![CallArg::Val(Expr::var("pkt", pt(f, 9, 16)))],
+                        pt(f, 9, 6),
+                    ),
+                    Expr::int(4, pt(f, 9, 23)),
+                    pt(f, 9, 6),
+                ),
+                Expr::bytes(vec![], pt(f, 10, 5)),
+                Expr::let_in(
+                    "hdr",
+                    Expr::call(
+                        "slice_bytes",
+                        vec![
+                            CallArg::Val(Expr::var("pkt", pt(f, 12, 27))),
+                            CallArg::Val(Expr::int(0, pt(f, 12, 32))),
+                            CallArg::Val(Expr::int(4, pt(f, 12, 35))),
+                        ],
+                        pt(f, 12, 15),
+                    ),
+                    Expr::let_in(
+                        "_",
+                        Expr::call(
+                            "assert_eq",
+                            vec![
+                                CallArg::Val(Expr::call(
+                                    "len_bytes",
+                                    vec![CallArg::Val(Expr::var("hdr", pt(f, 13, 31)))],
+                                    pt(f, 13, 21),
+                                )),
+                                CallArg::Val(Expr::int(4, pt(f, 13, 37))),
+                            ],
+                            pt(f, 13, 11),
+                        ),
+                        Expr::if_expr(
+                            Expr::call(
+                                "eq_bytes",
+                                vec![
+                                    CallArg::Val(Expr::var("hdr", pt(f, 14, 17))),
+                                    CallArg::Val(Expr::bytes(b"LAM\x01".to_vec(), pt(f, 14, 22))),
+                                ],
+                                pt(f, 14, 8),
+                            ),
+                            Expr::let_in(
+                                "plen",
+                                Expr::call(
+                                    "len_bytes",
+                                    vec![CallArg::Val(Expr::var("pkt", pt(f, 15, 28)))],
+                                    pt(f, 15, 18),
+                                ),
+                                Expr::call(
+                                    "slice_bytes",
+                                    vec![
+                                        CallArg::Val(Expr::var("pkt", pt(f, 16, 19))),
+                                        CallArg::Val(Expr::int(4, pt(f, 16, 24))),
+                                        CallArg::Val(Expr::bin_op(
+                                            BinOp::Sub,
+                                            Expr::var("plen", pt(f, 16, 27)),
+                                            Expr::int(4, pt(f, 16, 34)),
+                                            pt(f, 16, 27),
+                                        )),
+                                    ],
+                                    pt(f, 16, 7),
+                                ),
+                                pt(f, 15, 7),
+                            ),
+                            Expr::bytes(vec![], pt(f, 18, 7)),
+                            pt(f, 14, 5),
+                        ),
+                        pt(f, 13, 5),
+                    ),
+                    pt(f, 12, 5),
+                ),
+                pt(f, 9, 3),
+            ),
+            pt(f, 8, 1),
+        );
+
+        // 2. POS-02: `tlv_first_payload_byte` (`Case 3a` `let end = off + pay_len;`)
+        let tlv_slicer = FlowProcDecl::plain(
+            "tlv_first_payload_byte",
+            vec![
+                ProcParam::value("frame", shared_bytes.clone(), pt(f, 22, 29)),
+                ProcParam::value("off", PlainType::int(), pt(f, 22, 44)),
+                ProcParam::value("pay_len", PlainType::int(), pt(f, 22, 54)),
+            ],
+            PlainType::int(),
+            Expr::let_in(
+                "end",
+                Expr::bin_op(
+                    BinOp::Add,
+                    Expr::var("off", pt(f, 23, 13)),
+                    Expr::var("pay_len", pt(f, 23, 19)),
+                    pt(f, 23, 13),
+                ),
+                Expr::if_expr(
+                    Expr::bin_op(
+                        BinOp::Le,
+                        Expr::var("end", pt(f, 24, 6)),
+                        Expr::call(
+                            "len_bytes",
+                            vec![CallArg::Val(Expr::var("frame", pt(f, 24, 23)))],
+                            pt(f, 24, 13),
+                        ),
+                        pt(f, 24, 6),
+                    ),
+                    Expr::let_in(
+                        "body",
+                        Expr::call(
+                            "slice_bytes",
+                            vec![
+                                CallArg::Val(Expr::var("frame", pt(f, 25, 28))),
+                                CallArg::Val(Expr::var("off", pt(f, 25, 35))),
+                                CallArg::Val(Expr::var("pay_len", pt(f, 25, 40))),
+                            ],
+                            pt(f, 25, 16),
+                        ),
+                        Expr::call(
+                            "get_byte",
+                            vec![
+                                CallArg::Val(Expr::var("body", pt(f, 26, 14))),
+                                CallArg::Val(Expr::int(0, pt(f, 26, 20))),
+                            ],
+                            pt(f, 26, 5),
+                        ),
+                        pt(f, 25, 5),
+                    ),
+                    Expr::int(0, pt(f, 28, 5)),
+                    pt(f, 24, 3),
+                ),
+                pt(f, 23, 3),
+            ),
+            pt(f, 22, 1),
+        );
+
+        // 3. POS-03: `read_auth_suffix` (`eq_bytes` `true` branch refines `len(tok) == 8`)
+        let auth_suffix = FlowProcDecl::plain(
+            "read_auth_suffix",
+            vec![ProcParam::value("tok", shared_bytes.clone(), pt(f, 32, 23))],
+            PlainType::int(),
+            Expr::if_expr(
+                Expr::call(
+                    "eq_bytes",
+                    vec![
+                        CallArg::Val(Expr::var("tok", pt(f, 33, 15))),
+                        CallArg::Val(Expr::bytes(b"AUTH_OK!".to_vec(), pt(f, 33, 20))),
+                    ],
+                    pt(f, 33, 6),
+                ),
+                Expr::call(
+                    "get_byte",
+                    vec![
+                        CallArg::Val(Expr::var("tok", pt(f, 34, 14))),
+                        CallArg::Val(Expr::int(7, pt(f, 34, 19))),
+                    ],
+                    pt(f, 34, 5),
+                ),
+                Expr::int(0, pt(f, 36, 5)),
+                pt(f, 33, 3),
+            ),
+            pt(f, 32, 1),
+        );
+
+        let unit = ProgramUnit::from_flow(FlowModule::new(
+            externs.clone(),
+            vec![strip_hdr, tlv_slicer, auth_suffix],
+        ))
+        .with_contract(
+            "strip_lam_header",
+            ProcContracts {
+                requires: vec![],
+                ensures: vec![
+                    atom(CmpOp::Le, cst(0), meas("len", "result")),
+                    atom(CmpOp::Le, meas("len", "result"), meas("len", "pkt")),
+                ],
+                decreases: None,
+            },
+        )
+        .with_contract(
+            "tlv_first_payload_byte",
+            ProcContracts {
+                requires: vec![
+                    atom(CmpOp::Le, cst(0), var("off")),
+                    atom(CmpOp::Le, cst(1), var("pay_len")),
+                ],
+                ensures: vec![
+                    atom(CmpOp::Le, cst(0), var("result")),
+                    atom(CmpOp::Le, var("result"), cst(255)),
+                ],
+                decreases: None,
+            },
+        )
+        .with_contract(
+            "read_auth_suffix",
+            ProcContracts {
+                requires: vec![],
+                ensures: vec![
+                    atom(CmpOp::Le, cst(0), var("result")),
+                    atom(CmpOp::Le, var("result"), cst(255)),
+                ],
+                decreases: None,
+            },
+        )
+        .with_public_roots([
+            "strip_lam_header",
+            "tlv_first_payload_byte",
+            "read_auth_suffix",
+        ]);
+
+        let art = compile_and_verify(&unit, &CompileOptions::new())
+            .expect("POS-01..POS-03 of specs/009 must verify and translation-validate");
+
+        // Verify zero-copy `BytesView::shares_backing_with` on `strip_lam_header`:
+        let in_pkt = RtVal::shared_bytes(vec![b'L' as i64, b'A' as i64, b'M' as i64, 1, 0xDE, 0xAD]);
+        let (strip_outs, _) = run_proc(
+            &art,
+            "strip_lam_header",
+            vec![in_pkt.clone()],
+            DEFAULT_STEP_BUDGET,
+        )
+        .expect("strip_lam_header executes");
+        assert_eq!(strip_outs, vec![RtVal::shared_bytes(vec![0xDE, 0xAD])]);
+        match (&in_pkt, &strip_outs[0]) {
+            (RtVal::Shared(a), RtVal::Shared(b)) => match (a.as_ref(), b.as_ref()) {
+                (RtVal::Bytes(bv_in), RtVal::Bytes(bv_out)) => {
+                    assert!(
+                        bv_out.shares_storage(bv_in),
+                        "slice_bytes output must share O(1) Arc<[i64]> backing with input packet"
+                    );
+                }
+                _ => unreachable!(),
+            },
+            _ => unreachable!(),
+        }
+
+        let (tlv_outs, _) = run_proc(
+            &art,
+            "tlv_first_payload_byte",
+            vec![RtVal::shared_bytes(vec![10, 20, 99, 100]), RtVal::Int(2), RtVal::Int(2)],
+            DEFAULT_STEP_BUDGET,
+        )
+        .expect("tlv_first_payload_byte executes");
+        assert_eq!(tlv_outs, vec![RtVal::Int(99)]);
+
+        let (auth_outs, _) = run_proc(
+            &art,
+            "read_auth_suffix",
+            vec![RtVal::shared_bytes(
+                b"AUTH_OK!"
+                    .iter()
+                    .map(|b| i64::from(*b))
+                    .collect::<Vec<_>>(),
+            )],
+            DEFAULT_STEP_BUDGET,
+        )
+        .expect("read_auth_suffix executes");
+        assert_eq!(auth_outs, vec![RtVal::Int(i64::from(b'!'))]);
+
+        // NEG-01: Off-by-one `slice_bytes(pkt, 4, n)` under `n + 4 <= len(pkt) + 1`:
+        let off_by_one = FlowProcDecl::plain(
+            "slice_off_by_one",
+            vec![
+                ProcParam::value("pkt", shared_bytes.clone(), pt(f, 40, 23)),
+                ProcParam::value("n", PlainType::int(), pt(f, 40, 36)),
+            ],
+            shared_bytes.clone(),
+            Expr::call(
+                "slice_bytes",
+                vec![
+                    CallArg::Val(Expr::var("pkt", pt(f, 41, 15))),
+                    CallArg::Val(Expr::int(4, pt(f, 41, 20))),
+                    CallArg::Val(Expr::var("n", pt(f, 41, 23))),
+                ],
+                pt(f, 41, 3),
+            ),
+            pt(f, 40, 1),
+        );
+        let neg01_unit = ProgramUnit::from_flow(FlowModule::new(externs.clone(), vec![off_by_one]))
+            .with_contract(
+                "slice_off_by_one",
+                ProcContracts {
+                    requires: vec![
+                        atom(CmpOp::Le, cst(0), var("n")),
+                        atom(CmpOp::Le, cst(4), meas("len", "pkt")),
+                        atom(
+                            CmpOp::Le,
+                            LinTerm::VarOffset {
+                                reg: "n".into(),
+                                offset: 4,
+                            },
+                            LinTerm::MeasureOffset {
+                                measure: "len".into(),
+                                reg: "pkt".into(),
+                                offset: 1,
+                            },
+                        ),
+                    ],
+                    ensures: vec![],
+                    decreases: None,
+                },
+            )
+            .with_public_roots(["slice_off_by_one"]);
+        let neg01_diags = compile_and_verify(&neg01_unit, &CompileOptions::new())
+            .expect_err("NEG-01 off-by-one slice must fail");
+        assert_eq!(neg01_diags[0].code, ERR_PRECOND_UNMET);
+
+        // NEG-03: Converse trap (`eq_bytes(pkt, b"LAM\x01") == false` does NOT imply `len(pkt) != 4`):
+        let bad_converse = FlowProcDecl::plain(
+            "reject_eq_converse",
+            vec![ProcParam::value("pkt", shared_bytes.clone(), pt(f, 45, 25))],
+            PlainType::int(),
+            Expr::if_expr(
+                Expr::call(
+                    "eq_bytes",
+                    vec![
+                        CallArg::Val(Expr::var("pkt", pt(f, 46, 15))),
+                        CallArg::Val(Expr::bytes(b"LAM\x01".to_vec(), pt(f, 46, 20))),
+                    ],
+                    pt(f, 46, 6),
+                ),
+                Expr::int(1, pt(f, 47, 5)),
+                Expr::let_in(
+                    "_",
+                    Expr::call(
+                        "assert_ne",
+                        vec![
+                            CallArg::Val(Expr::call(
+                                "len_bytes",
+                                vec![CallArg::Val(Expr::var("pkt", pt(f, 49, 31)))],
+                                pt(f, 49, 21),
+                            )),
+                            CallArg::Val(Expr::int(4, pt(f, 49, 37))),
+                        ],
+                        pt(f, 49, 11),
+                    ),
+                    Expr::int(0, pt(f, 50, 5)),
+                    pt(f, 49, 5),
+                ),
+                pt(f, 46, 3),
+            ),
+            pt(f, 45, 1),
+        );
+        let neg03_unit =
+            ProgramUnit::from_flow(FlowModule::new(externs, vec![bad_converse]))
+                .with_public_roots(["reject_eq_converse"]);
+        let neg03_diags = compile_and_verify(&neg03_unit, &CompileOptions::new())
+            .expect_err("NEG-03 converse must fail with E-VERIFY-UNPROVEN-ASSERT");
+        assert_eq!(neg03_diags[0].code, ERR_UNPROVEN_ASSERT);
+
+        // NEG-04 B: `HostRegistry` rejects shadowing built-in `"slice_bytes"`:
+        let mut host = HostRegistry::new();
+        let shadow = host
+            .register_raw(
+                ExternSig::new(
+                    "slice_bytes",
+                    vec![shared_bytes.clone(), PlainType::int(), PlainType::int()],
+                    vec![shared_bytes],
+                ),
+                HostPurity::Pure,
+                |_ctx, args| Ok(vec![args[0].clone()]),
+            )
+            .expect_err("shadowing slice_bytes must fail");
+        assert_eq!(shadow.code, E_FFI_BUILTIN_SHADOW);
+    }
+
+    // =========================================================================
+    // Spec 010 — Static Reactor Zeno / Stuttering Microstep Bounds (`POS-01`..
+    // `POS-04`, `DualWorker` 2-Child Cone Provenance, and `NEG-02`..`NEG-04`)
+    // =========================================================================
+
+    #[test]
+    fn spec_010_reactor_zeno_bounds_pipeline_pos_and_neg() {
+        let buf = PlainType::resource("Buf");
+        let list_buf = PlainType::resource("List(Buf)");
+        let head_tail = PlainType::tensor(buf.clone(), list_buf.clone());
+
+        // ---------------------------------------------------------------------
+        // POS-02: `PacketTokenizer` (External port `pkt_len` resets `rem` cleanly
+        // outside `C* = {next_word}`, while `emit_word` strictly decrements `rem`)
+        // ---------------------------------------------------------------------
+        {
+            let f = "packet_tokenizer.lam";
+            let mut tok = ReactorDecl::new("PacketTokenizer", pt(f, 1, 1)).with_decreases(
+                VarExpr::Term(var("rem")),
+                pt(f, 6, 3),
+            );
+            tok.state = Some(StateDecl::with_init("rem", PlainType::int(), pt(f, 2, 3)));
+            tok.inputs
+                .push(PortDecl::new("pkt_len", PlainType::int(), pt(f, 3, 3)));
+            tok.outputs
+                .push(PortDecl::new("word_idx", PlainType::int(), pt(f, 4, 3)));
+            tok.actions.push(
+                ActionDecl::logical("next_word", PlainType::unit(), pt(f, 5, 3))
+                    .with_min_delay(0)
+                    .with_min_spacing(0)
+                    .with_policy(SpacingPolicy::Defer),
+            );
+            tok.reactions.push(ReactionDecl {
+                name: "ingest".into(),
+                priority: Priority::Ordered(1),
+                state_flow: Some(FlowType::invariant(PlainType::int())),
+                triggers: vec![TriggerBinding::port(
+                    "n_in",
+                    PortRef::local("pkt_len"),
+                    pt(f, 9, 17),
+                )],
+                sources: vec![],
+                effects: vec![],
+                actions: vec![ActionCapBinding::new("next_word", pt(f, 10, 17))],
+                body: ReactionBody::with_state_in(
+                    "rem_0",
+                    ReactionBlock::switch_cmp(
+                        vec![],
+                        CmpOp::Gt,
+                        LpvmVal::reg("n_in"),
+                        LpvmVal::IntLit(0),
+                        ReactionBlock::done(vec![
+                            ReactionOp::WriteState {
+                                val: LpvmVal::reg("n_in"),
+                                span: pt(f, 13, 7),
+                            },
+                            ReactionOp::ScheduleAction {
+                                action: "next_word".into(),
+                                delay: LpvmVal::IntLit(0),
+                                payload: None,
+                                span: pt(f, 14, 7),
+                            },
+                        ]),
+                        ReactionBlock::done(vec![ReactionOp::WriteState {
+                            val: LpvmVal::IntLit(0),
+                            span: pt(f, 16, 7),
+                        }]),
+                        pt(f, 12, 5),
+                    ),
+                ),
+                span: pt(f, 8, 3),
+            });
+            tok.reactions.push(ReactionDecl {
+                name: "emit_word".into(),
+                priority: Priority::Ordered(2),
+                state_flow: Some(FlowType::invariant(PlainType::int())),
+                triggers: vec![TriggerBinding::unit_action("next_word", pt(f, 20, 17))],
+                sources: vec![],
+                effects: vec![EffectBinding::new(PortRef::local("word_idx"), pt(f, 21, 17))],
+                actions: vec![ActionCapBinding::new("next_word", pt(f, 22, 17))],
+                body: ReactionBody::with_state_in(
+                    "rem_0",
+                    ReactionBlock::switch_cmp(
+                        vec![],
+                        CmpOp::Gt,
+                        LpvmVal::reg("rem_0"),
+                        LpvmVal::IntLit(0),
+                        ReactionBlock::done(vec![
+                            ReactionOp::SetSharedPort {
+                                port: PortRef::local("word_idx"),
+                                val: Some(LpvmVal::reg("rem_0")),
+                                span: pt(f, 25, 7),
+                            },
+                            ReactionOp::PrimOp {
+                                op: "sub_int".into(),
+                                inputs: vec![LpvmVal::reg("rem_0"), LpvmVal::IntLit(1)],
+                                outputs: vec![TypedReg::new("rem_1", PlainType::int())],
+                                span: pt(f, 26, 7),
+                            },
+                            ReactionOp::WriteState {
+                                val: LpvmVal::reg("rem_1"),
+                                span: pt(f, 26, 7),
+                            },
+                            ReactionOp::ScheduleAction {
+                                action: "next_word".into(),
+                                delay: LpvmVal::IntLit(0),
+                                payload: None,
+                                span: pt(f, 27, 7),
+                            },
+                        ]),
+                        ReactionBlock::done(vec![]),
+                        pt(f, 24, 5),
+                    ),
+                ),
+                span: pt(f, 19, 3),
+            });
+
+            let unit = ProgramUnit::from_reactors(ReactorModule::new(vec![tok], "PacketTokenizer"));
+            let art = compile_and_verify(&unit, &CompileOptions::new())
+                .expect("POS-02 PacketTokenizer must verify Zeno-free");
+            assert!(
+                art.lpvm
+                    .procs
+                    .iter()
+                    .all(|p| !p.name.starts_with("_zeno_step_")),
+                "ephemeral _zeno_step_* procs must never leak into artifact.lpvm"
+            );
+        }
+
+        // ---------------------------------------------------------------------
+        // POS-03: `AdaptiveBackoff` (Dynamic delay register `0` vs `50` split
+        // via `SwitchCmp <=(delay_reg, 0)` inside `_zeno_step_AdaptiveBackoff`)
+        // ---------------------------------------------------------------------
+        {
+            let f = "adaptive_backoff.lam";
+            let choose_delay = FlowProcDecl::plain(
+                "choose_delay",
+                vec![ProcParam::value("r", PlainType::int(), pt(f, 1, 19))],
+                PlainType::int(),
+                Expr::if_expr(
+                    Expr::bin_op(
+                        BinOp::Lt,
+                        Expr::var("r", pt(f, 2, 6)),
+                        Expr::int(3, pt(f, 2, 10)),
+                        pt(f, 2, 6),
+                    ),
+                    Expr::int(0, pt(f, 2, 14)),
+                    Expr::int(50, pt(f, 2, 24)),
+                    pt(f, 2, 3),
+                ),
+                pt(f, 1, 1),
+            );
+
+            let mut bo = ReactorDecl::new("AdaptiveBackoff", pt(f, 4, 1)).with_decreases(
+                VarExpr::Diff(PosTerm::Const(3), PosTerm::Var("retries".into())),
+                pt(f, 7, 3),
+            );
+            bo.state = Some(StateDecl::with_init("retries", PlainType::int(), pt(f, 5, 3)));
+            bo.actions.push(
+                ActionDecl::logical("retry", PlainType::unit(), pt(f, 6, 3))
+                    .with_min_delay(0)
+                    .with_min_spacing(0)
+                    .with_policy(SpacingPolicy::Defer),
+            );
+            bo.reactions.push(ReactionDecl {
+                name: "attempt".into(),
+                priority: Priority::Ordered(1),
+                state_flow: Some(FlowType::invariant(PlainType::int())),
+                triggers: vec![TriggerBinding::unit_action("retry", pt(f, 10, 17))],
+                sources: vec![],
+                effects: vec![],
+                actions: vec![ActionCapBinding::new("retry", pt(f, 11, 17))],
+                body: ReactionBody::with_state_in(
+                    "r_0",
+                    ReactionBlock::switch_cmp(
+                        vec![ReactionOp::CallStepProc {
+                            callee: "choose_delay".into(),
+                            inputs: vec![LpvmVal::reg("r_0")],
+                            outputs: vec![TypedReg::new("d_0", PlainType::int())],
+                            span: pt(f, 13, 5),
+                        }],
+                        CmpOp::Lt,
+                        LpvmVal::reg("r_0"),
+                        LpvmVal::IntLit(3),
+                        ReactionBlock::done(vec![
+                            ReactionOp::PrimOp {
+                                op: "add_int".into(),
+                                inputs: vec![LpvmVal::reg("r_0"), LpvmVal::IntLit(1)],
+                                outputs: vec![TypedReg::new("r_1", PlainType::int())],
+                                span: pt(f, 15, 7),
+                            },
+                            ReactionOp::WriteState {
+                                val: LpvmVal::reg("r_1"),
+                                span: pt(f, 15, 7),
+                            },
+                            ReactionOp::ScheduleAction {
+                                action: "retry".into(),
+                                delay: LpvmVal::reg("d_0"),
+                                payload: None,
+                                span: pt(f, 16, 7),
+                            },
+                        ]),
+                        ReactionBlock::done(vec![ReactionOp::ScheduleAction {
+                            action: "retry".into(),
+                            delay: LpvmVal::reg("d_0"),
+                            payload: None,
+                            span: pt(f, 18, 7),
+                        }]),
+                        pt(f, 14, 5),
+                    ),
+                ),
+                span: pt(f, 9, 3),
+            });
+
+            let unit = ProgramUnit::from_flow(FlowModule::new(vec![], vec![choose_delay]))
+                .with_reactors(ReactorModule::new(vec![bo], "AdaptiveBackoff"));
+            compile_and_verify(&unit, &CompileOptions::new())
+                .expect("POS-03 AdaptiveBackoff dynamic delay must verify Zeno-free");
+        }
+
+        // ---------------------------------------------------------------------
+        // POS-04: `BatchDrainer` (`decreases len(queue_buf)` over linear `List(Buf)`)
+        // ---------------------------------------------------------------------
+        {
+            let f = "batch_drainer.lam";
+            let externs = vec![
+                ExternProcDecl::plain(
+                    "uncons_buf",
+                    vec![ProcParam::value("xs", list_buf.clone(), pt(f, 1, 24))],
+                    head_tail,
+                    pt(f, 1, 1),
+                ),
+                ExternProcDecl::plain(
+                    "checksum_and_free",
+                    vec![ProcParam::value("b", buf.clone(), pt(f, 2, 31))],
+                    PlainType::int(),
+                    pt(f, 2, 1),
+                ),
+                ExternProcDecl::plain(
+                    "free_buf_list",
+                    vec![ProcParam::value("xs", list_buf.clone(), pt(f, 3, 27))],
+                    PlainType::unit(),
+                    pt(f, 3, 1),
+                ),
+            ];
+            let pop_head = FlowProcDecl::plain(
+                "pop_head",
+                vec![ProcParam::borrow("xs", list_buf.clone(), pt(f, 4, 15))],
+                buf.clone(),
+                Expr::let_pair(
+                    "h",
+                    "t",
+                    Expr::call(
+                        "uncons_buf",
+                        vec![CallArg::Val(Expr::var("xs", pt(f, 5, 29)))],
+                        pt(f, 5, 18),
+                    ),
+                    Expr::let_in(
+                        "_",
+                        Expr::assign(
+                            LensExpr::var("xs", pt(f, 6, 12)),
+                            Expr::var("t", pt(f, 6, 19)),
+                            pt(f, 6, 12),
+                        ),
+                        Expr::var("h", pt(f, 7, 5)),
+                        pt(f, 6, 5),
+                    ),
+                    pt(f, 5, 3),
+                ),
+                pt(f, 4, 1),
+            );
+
+            let mut drainer = ReactorDecl::new("BatchDrainer", pt(f, 10, 1)).with_decreases(
+                VarExpr::Term(meas("len", "queue_buf")),
+                pt(f, 13, 3),
+            );
+            drainer.state = Some(StateDecl::uninit("queue_buf", list_buf.clone(), pt(f, 11, 3)));
+            drainer.actions.push(
+                ActionDecl::logical("drain", PlainType::unit(), pt(f, 12, 3))
+                    .with_min_delay(0)
+                    .with_min_spacing(0)
+                    .with_policy(SpacingPolicy::Defer),
+            );
+            drainer.reactions.push(ReactionDecl {
+                name: "boot".into(),
+                priority: Priority::Ordered(1),
+                state_flow: Some(FlowType::new(PlainType::unit(), list_buf.clone())),
+                triggers: vec![TriggerBinding::startup(pt(f, 15, 17))],
+                sources: vec![],
+                effects: vec![],
+                actions: vec![],
+                body: ReactionBody::new(ReactionBlock::done(vec![
+                    ReactionOp::PrimOp {
+                        op: "pack_nil".into(),
+                        inputs: vec![],
+                        outputs: vec![TypedReg::new("nil_0", list_buf.clone())],
+                        span: pt(f, 16, 5),
+                    },
+                    ReactionOp::WriteState {
+                        val: LpvmVal::reg("nil_0"),
+                        span: pt(f, 17, 5),
+                    },
+                ])),
+                span: pt(f, 14, 3),
+            });
+            drainer.reactions.push(ReactionDecl {
+                name: "drain_step".into(),
+                priority: Priority::Ordered(2),
+                state_flow: Some(FlowType::invariant(list_buf.clone())),
+                triggers: vec![TriggerBinding::unit_action("drain", pt(f, 20, 17))],
+                sources: vec![],
+                effects: vec![],
+                actions: vec![ActionCapBinding::new("drain", pt(f, 21, 17))],
+                body: ReactionBody::with_state_in(
+                    "q_0",
+                    ReactionBlock::switch_cmp(
+                        vec![ReactionOp::PrimOp {
+                            op: "len_list".into(),
+                            inputs: vec![LpvmVal::reg("q_0")],
+                            outputs: vec![
+                                TypedReg::new("n_0", PlainType::int()),
+                                TypedReg::new("q_1", list_buf.clone()),
+                            ],
+                            span: pt(f, 23, 5),
+                        }],
+                        CmpOp::Gt,
+                        LpvmVal::reg("n_0"),
+                        LpvmVal::IntLit(0),
+                        ReactionBlock::done(vec![
+                            ReactionOp::CallStepProc {
+                                callee: "pop_head".into(),
+                                inputs: vec![LpvmVal::reg("q_1")],
+                                outputs: vec![
+                                    TypedReg::new("pkt_0", buf.clone()),
+                                    TypedReg::new("q_2", list_buf.clone()),
+                                ],
+                                span: pt(f, 25, 7),
+                            },
+                            ReactionOp::PrimOp {
+                                op: "checksum_and_free".into(),
+                                inputs: vec![LpvmVal::reg("pkt_0")],
+                                outputs: vec![TypedReg::new("c_0", PlainType::int())],
+                                span: pt(f, 26, 7),
+                            },
+                            ReactionOp::WriteState {
+                                val: LpvmVal::reg("q_2"),
+                                span: pt(f, 27, 7),
+                            },
+                            ReactionOp::ScheduleAction {
+                                action: "drain".into(),
+                                delay: LpvmVal::IntLit(0),
+                                payload: None,
+                                span: pt(f, 28, 7),
+                            },
+                        ]),
+                        ReactionBlock::done(vec![ReactionOp::WriteState {
+                            val: LpvmVal::reg("q_1"),
+                            span: pt(f, 30, 7),
+                        }]),
+                        pt(f, 24, 5),
+                    ),
+                ),
+                span: pt(f, 19, 3),
+            });
+            drainer.reactions.push(ReactionDecl {
+                name: "teardown".into(),
+                priority: Priority::Ordered(3),
+                state_flow: Some(FlowType::new(list_buf, PlainType::unit())),
+                triggers: vec![TriggerBinding::shutdown(pt(f, 33, 17))],
+                sources: vec![],
+                effects: vec![],
+                actions: vec![],
+                body: ReactionBody::with_state_in(
+                    "q_end",
+                    ReactionBlock::done(vec![ReactionOp::PrimOp {
+                        op: "free_buf_list".into(),
+                        inputs: vec![LpvmVal::reg("q_end")],
+                        outputs: vec![],
+                        span: pt(f, 34, 5),
+                    }]),
+                ),
+                span: pt(f, 32, 3),
+            });
+
+            let unit = ProgramUnit::from_flow(FlowModule::new(externs, vec![pop_head]))
+                .with_contract(
+                    "pop_head",
+                    ProcContracts {
+                        requires: vec![atom(CmpOp::Le, cst(1), meas("len", "xs"))],
+                        ensures: vec![atom(
+                            CmpOp::Eq,
+                            meas("len", "xs"),
+                            LinTerm::MeasureOffset {
+                                measure: "len".into(),
+                                reg: "xs_out".into(),
+                                offset: 1,
+                            },
+                        )],
+                        decreases: None,
+                    },
+                )
+                .with_reactors(ReactorModule::new(vec![drainer], "BatchDrainer"));
+            compile_and_verify(&unit, &CompileOptions::new())
+                .expect("POS-04 BatchDrainer with linear `decreases len(queue_buf)` must verify");
+        }
+
+        // ---------------------------------------------------------------------
+        // Multi-Child Independent SCC Cones: `DualWorker` (`w1 = Worker`, `w2 = Worker`)
+        // Verifies `cone_actq_regs` linear provenance separates `w1.retry` from `w2.retry`!
+        // ---------------------------------------------------------------------
+        {
+            let f = "dual_worker.lam";
+            let mut w = ReactorDecl::new("Worker", pt(f, 1, 1)).with_decreases(
+                VarExpr::Diff(PosTerm::Const(2), PosTerm::Var("attempts".into())),
+                pt(f, 4, 3),
+            );
+            w.state = Some(StateDecl::with_init("attempts", PlainType::int(), pt(f, 2, 3)));
+            w.actions.push(
+                ActionDecl::logical("retry", PlainType::unit(), pt(f, 3, 3))
+                    .with_min_delay(0)
+                    .with_min_spacing(0)
+                    .with_policy(SpacingPolicy::Defer),
+            );
+            w.reactions.push(ReactionDecl {
+                name: "step".into(),
+                priority: Priority::Ordered(1),
+                state_flow: Some(FlowType::invariant(PlainType::int())),
+                triggers: vec![TriggerBinding::unit_action("retry", pt(f, 6, 17))],
+                sources: vec![],
+                effects: vec![],
+                actions: vec![ActionCapBinding::new("retry", pt(f, 7, 17))],
+                body: ReactionBody::with_state_in(
+                    "a_0",
+                    ReactionBlock::switch_cmp(
+                        vec![],
+                        CmpOp::Lt,
+                        LpvmVal::reg("a_0"),
+                        LpvmVal::IntLit(2),
+                        ReactionBlock::done(vec![
+                            ReactionOp::PrimOp {
+                                op: "add_int".into(),
+                                inputs: vec![LpvmVal::reg("a_0"), LpvmVal::IntLit(1)],
+                                outputs: vec![TypedReg::new("a_1", PlainType::int())],
+                                span: pt(f, 9, 7),
+                            },
+                            ReactionOp::WriteState {
+                                val: LpvmVal::reg("a_1"),
+                                span: pt(f, 9, 7),
+                            },
+                            ReactionOp::ScheduleAction {
+                                action: "retry".into(),
+                                delay: LpvmVal::IntLit(0),
+                                payload: None,
+                                span: pt(f, 10, 7),
+                            },
+                        ]),
+                        ReactionBlock::done(vec![]),
+                        pt(f, 8, 5),
+                    ),
+                ),
+                span: pt(f, 5, 3),
+            });
+
+            let mut dual = ReactorDecl::new("DualWorker", pt(f, 13, 1));
+            dual.children.push(ChildDecl::new("w1", "Worker", pt(f, 14, 3)));
+            dual.children.push(ChildDecl::new("w2", "Worker", pt(f, 15, 3)));
+
+            let unit =
+                ProgramUnit::from_reactors(ReactorModule::new(vec![w, dual], "DualWorker"));
+            compile_and_verify(&unit, &CompileOptions::new())
+                .expect("DualWorker with two independent Worker SCCs must verify Zeno-free");
+        }
+
+        // ---------------------------------------------------------------------
+        // NEG-02 (`(Zeno-Strict)`), NEG-03 (`(Zeno-Bounded)`), & NEG-04 (`(Zeno-NonIncrease)`)
+        // ---------------------------------------------------------------------
+        {
+            let f = "zeno_neg_suite.lam";
+
+            // NEG-02: ForgotBump (`attempts := attempts` while scheduling `retry` with delay 0)
+            let mut forgot = ReactorDecl::new("ForgotBump", pt(f, 1, 1)).with_decreases(
+                VarExpr::Diff(PosTerm::Const(3), PosTerm::Var("attempts".into())),
+                pt(f, 4, 3),
+            );
+            forgot.state = Some(StateDecl::with_init("attempts", PlainType::int(), pt(f, 2, 3)));
+            forgot.actions.push(
+                ActionDecl::logical("retry", PlainType::unit(), pt(f, 3, 3))
+                    .with_min_delay(0)
+                    .with_min_spacing(0)
+                    .with_policy(SpacingPolicy::Defer),
+            );
+            forgot.reactions.push(ReactionDecl {
+                name: "step".into(),
+                priority: Priority::Ordered(1),
+                state_flow: Some(FlowType::invariant(PlainType::int())),
+                triggers: vec![TriggerBinding::unit_action("retry", pt(f, 6, 17))],
+                sources: vec![],
+                effects: vec![],
+                actions: vec![ActionCapBinding::new("retry", pt(f, 7, 17))],
+                body: ReactionBody::with_state_in(
+                    "a_0",
+                    ReactionBlock::switch_cmp(
+                        vec![],
+                        CmpOp::Ge,
+                        LpvmVal::reg("a_0"),
+                        LpvmVal::IntLit(3),
+                        ReactionBlock::done(vec![]),
+                        ReactionBlock::done(vec![
+                            ReactionOp::WriteState {
+                                val: LpvmVal::reg("a_0"),
+                                span: pt(f, 10, 7),
+                            },
+                            ReactionOp::ScheduleAction {
+                                action: "retry".into(),
+                                delay: LpvmVal::IntLit(0),
+                                payload: None,
+                                span: pt(f, 11, 7),
+                            },
+                        ]),
+                        pt(f, 8, 5),
+                    ),
+                ),
+                span: pt(f, 5, 3),
+            });
+            let d2 = compile_and_verify(
+                &ProgramUnit::from_reactors(ReactorModule::new(vec![forgot], "ForgotBump")),
+                &CompileOptions::new(),
+            )
+            .expect_err("NEG-02 ForgotBump must fail Zeno-Strict");
+            assert_eq!(d2[0].code, ERR_ZENO_MICROSTEP);
+            assert!(d2[0].violation.contains("(Zeno-Strict)"));
+
+            // NEG-03: UnboundedCountdown (`rem := rem - 1` without `rem > 0` guard)
+            let mut unb = ReactorDecl::new("UnboundedCountdown", pt(f, 20, 1))
+                .with_decreases(VarExpr::Term(var("rem")), pt(f, 23, 3));
+            unb.state = Some(StateDecl::with_init("rem", PlainType::int(), pt(f, 21, 3)));
+            unb.actions.push(
+                ActionDecl::logical("tick", PlainType::unit(), pt(f, 22, 3))
+                    .with_min_delay(0)
+                    .with_min_spacing(0)
+                    .with_policy(SpacingPolicy::Defer),
+            );
+            unb.reactions.push(ReactionDecl {
+                name: "step".into(),
+                priority: Priority::Ordered(1),
+                state_flow: Some(FlowType::invariant(PlainType::int())),
+                triggers: vec![TriggerBinding::unit_action("tick", pt(f, 25, 17))],
+                sources: vec![],
+                effects: vec![],
+                actions: vec![ActionCapBinding::new("tick", pt(f, 26, 17))],
+                body: ReactionBody::with_state_in(
+                    "rem_0",
+                    ReactionBlock::done(vec![
+                        ReactionOp::PrimOp {
+                            op: "sub_int".into(),
+                            inputs: vec![LpvmVal::reg("rem_0"), LpvmVal::IntLit(1)],
+                            outputs: vec![TypedReg::new("rem_1", PlainType::int())],
+                            span: pt(f, 27, 5),
+                        },
+                        ReactionOp::WriteState {
+                            val: LpvmVal::reg("rem_1"),
+                            span: pt(f, 27, 5),
+                        },
+                        ReactionOp::ScheduleAction {
+                            action: "tick".into(),
+                            delay: LpvmVal::IntLit(0),
+                            payload: None,
+                            span: pt(f, 28, 5),
+                        },
+                    ]),
+                ),
+                span: pt(f, 24, 3),
+            });
+            let d3 = compile_and_verify(
+                &ProgramUnit::from_reactors(ReactorModule::new(vec![unb], "UnboundedCountdown")),
+                &CompileOptions::new(),
+            )
+            .expect_err("NEG-03 UnboundedCountdown must fail Zeno-Bounded");
+            assert_eq!(d3[0].code, ERR_ZENO_MICROSTEP);
+            assert!(d3[0].violation.contains("(Zeno-Bounded)"));
+
+            // NEG-04: MultiSchedReset (double `Defer` schedule on `rem > 0`, refuel `rem := 1` on `else`)
+            let mut sneak = ReactorDecl::new("MultiSchedReset", pt(f, 35, 1))
+                .with_decreases(VarExpr::Term(var("rem")), pt(f, 38, 3));
+            sneak.state = Some(StateDecl::with_init("rem", PlainType::int(), pt(f, 36, 3)));
+            sneak.actions.push(
+                ActionDecl::logical("w", PlainType::unit(), pt(f, 37, 3))
+                    .with_min_delay(0)
+                    .with_min_spacing(0)
+                    .with_policy(SpacingPolicy::Defer),
+            );
+            sneak.reactions.push(ReactionDecl {
+                name: "step".into(),
+                priority: Priority::Ordered(1),
+                state_flow: Some(FlowType::invariant(PlainType::int())),
+                triggers: vec![TriggerBinding::unit_action("w", pt(f, 40, 17))],
+                sources: vec![],
+                effects: vec![],
+                actions: vec![ActionCapBinding::new("w", pt(f, 41, 17))],
+                body: ReactionBody::with_state_in(
+                    "rem_0",
+                    ReactionBlock::switch_cmp(
+                        vec![],
+                        CmpOp::Gt,
+                        LpvmVal::reg("rem_0"),
+                        LpvmVal::IntLit(0),
+                        ReactionBlock::done(vec![
+                            ReactionOp::PrimOp {
+                                op: "sub_int".into(),
+                                inputs: vec![LpvmVal::reg("rem_0"), LpvmVal::IntLit(1)],
+                                outputs: vec![TypedReg::new("rem_1", PlainType::int())],
+                                span: pt(f, 43, 7),
+                            },
+                            ReactionOp::WriteState {
+                                val: LpvmVal::reg("rem_1"),
+                                span: pt(f, 43, 7),
+                            },
+                            ReactionOp::ScheduleAction {
+                                action: "w".into(),
+                                delay: LpvmVal::IntLit(0),
+                                payload: None,
+                                span: pt(f, 44, 7),
+                            },
+                            ReactionOp::ScheduleAction {
+                                action: "w".into(),
+                                delay: LpvmVal::IntLit(0),
+                                payload: None,
+                                span: pt(f, 45, 7),
+                            },
+                        ]),
+                        ReactionBlock::done(vec![ReactionOp::WriteState {
+                            val: LpvmVal::IntLit(1),
+                            span: pt(f, 47, 7),
+                        }]),
+                        pt(f, 42, 5),
+                    ),
+                ),
+                span: pt(f, 39, 3),
+            });
+            let d4 = compile_and_verify(
+                &ProgramUnit::from_reactors(ReactorModule::new(vec![sneak], "MultiSchedReset")),
+                &CompileOptions::new(),
+            )
+            .expect_err("NEG-04 MultiSchedReset must fail Zeno-NonIncrease");
+            assert_eq!(d4[0].code, ERR_ZENO_MICROSTEP);
+            assert!(d4[0].violation.contains("(Zeno-NonIncrease)"));
         }
     }
 }

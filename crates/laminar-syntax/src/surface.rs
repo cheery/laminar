@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use laminar_core::{FlowType, PlainType, ProcContracts, RelAtom, Span};
+use laminar_core::{FlowType, PlainType, ProcContracts, RelAtom, Span, VarExpr};
 use laminar_flow::{Expr, ExternProcDecl, FlowProcDecl};
 use laminar_reactor::{
     ActionDecl, ChildDecl, Connection, PortDecl, PortRef, Priority, SourceBinding,
@@ -70,6 +70,7 @@ pub struct SurfaceReactorDecl {
     pub children: Vec<ChildDecl>,
     pub connections: Vec<Connection>,
     pub invariants: Vec<SurfaceInvariant>,
+    pub decreases: Option<(VarExpr, Span)>,
     pub reactions: Vec<SurfaceReactionDecl>,
     pub span: Span,
 }

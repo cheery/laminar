@@ -15,6 +15,30 @@ Required template for each fault under `## Faults`:
 
 ## Faults
 
+### BUG-010: `reduce_known_sums_in_proc` & `Oct_≠` lose symbolic multicast conservation across conditional `1 ⊕ A` ports
+
+- **status**: fixed
+- **symptom**: When a reaction conditionally sets an `OutShare(A)` port inside an `if` branch and multicasts a dynamic-length slice (`slice_bytes(pkt, 4, total - 4)`) to two children (`specs/009-bytes-slicing.md` `POS-04` `PacketRouter`), `step_tag_<root>` fails `s1_bytes_seen_out == s2_bytes_seen_out` with `E-VERIFY-POSTCOND-UNMET`.
+- **repro**: `cargo test --offline -p laminar-syntax`
+- **root_cause**: (1) `collect_sum_usage_in_body` and `reduce_sums_in_body` (`crates/laminar-pipeline/src/bridge.rs`) marked `move_val` / `_id_*` copies on `PlainType::Sum` as escaped and ran only one reduction pass; and (2) sequential `s1_1 := s1_0 + len_1`, `s2_1 := s2_0 + len_2` with unbounded symbolic `len_1 == len_2` cannot represent the 3-variable intermediate `s1_1 - s2_0 == len_1` in 2-variable `OctDomain` without propagating `LinDef::Add`/`Sub` pairwise differences (`(x1 + y1) - (x2 + y2) = (x1 - x2) + (y1 - y2)`) in `ProcVerifyWalker` (`crates/laminar-verify/src/verifier.rs`).
+- **regression_test**: `crates/laminar-syntax/src/lib.rs`
+
+### BUG-009: `elaborate_reaction` drops non-tail `__rxn_*_branch_*` helpers emitted by `laminar-flow`
+
+- **status**: fixed
+- **symptom**: Writing a non-tail `if` expression inside a `.lam` reaction body (such as `let delay = if retries < 3 { 0 } else { 50 };` in `specs/010-reactor-zeno-bounds.md` `POS-03` `AdaptiveBackoff`) fails Stage-4 translation validation with `E-LPVM-UNKNOWN-CALLEE` on `__rxn_<Reactor>_<reaction>_branch_0`.
+- **repro**: `cargo test --offline -p laminar-syntax`
+- **root_cause**: `elaborate_reaction` (`crates/laminar-syntax/src/elaborate.rs`) extracted only `main_proc` (`synth_name`) from `lowered_lpvm` after `laminar_flow::compile_module`, discarding auxiliary `<synth_name>_branch_<k>` procedures outlined by `lower_non_tail_branch`; fixed by unfolding `<synth_name>_branch_*` helpers into `main_proc` via `inline_nonrecursive_helpers_into`.
+- **regression_test**: `crates/laminar-syntax/src/lib.rs`
+
+### BUG-008: `instantiate_proc_summary` drops pass-through identity relations (`formal_in == formal_out`)
+
+- **status**: fixed
+- **symptom**: Calling any pass-through `LPVM_L` procedure whose formal output shares a register name with a formal input (such as `laminar-flow`'s `_id_Int(v_0 : Int ; v_0 : Int) <- .`, `_id_Bool`, or `_id_!Bytes` emitted on branch merges like `if cond { get_byte(s, 0) } else { 0 }`) loses `out == in` / `len(out) == len(in)` in `Oct_≠`, causing valid postconditions (`ensures 0 <= result && result <= 255`) to fail with `E-VERIFY-POSTCOND-UNMET`.
+- **repro**: `cargo test --offline -p laminar-pipeline`
+- **root_cause**: `instantiate_proc_summary` (`crates/laminar-verify/src/verifier.rs`) eliminated literal-bound `formal_in` variables via `forget_var(&formal.name)` before binding `formal_out` and overwrote `rename_map[&formal.name]` when `formal_in.name == formal_out.name`; fixed by staging formal inputs and outputs onto disjoint `__fin_{i}` / `__fout_{j}` variables prior to binding literals and caller registers.
+- **regression_test**: `crates/laminar-verify/src/lib.rs`
+
 ### BUG-007: `check_variant_decrease` unconditioned 2-variable `Diff` cube witness & scalar `len`/`depth` witness pollution
 
 - **status**: fixed
@@ -25,11 +49,11 @@ Required template for each fault under `## Faults`:
 
 ### BUG-006: `resolve_contracts_for_proc` shadows parameters named `out` or `ret` with return slot `out_0`
 
-- **status**: open
+- **status**: fixed
 - **symptom**: In `.lam` procedures or `extern proc` declarations with a parameter named `out` or `ret` (e.g. `ensures result >= ret` on `proc dec_bad(ret: Int) -> Int { ret - 1 }`), Stage-3 contract resolution rewrites `ret` (and `out`) to the return register `out_0` instead of input `ret_0`, collapsing `result >= ret` to the vacuous tautology `out_0 >= out_0` and unsoundly accepting falsified postconditions.
 - **repro**: `cargo test --offline -p laminar-pipeline`
 - **root_cause**: `resolve_contracts_for_proc` (`crates/laminar-pipeline/src/bridge.rs`) pre-populates `alias_map` with internal fallback return aliases `"out"` and `"ret"` (and stem `"out"` from `out_0`) before binding declared `FlowProcDecl::params` via `or_insert_with`, allowing non-keyword return fallbacks to shadow user parameter names (`specs/008-host-contract-monitors.md` §2.1).
-- **regression_test**: pending
+- **regression_test**: `crates/laminar-pipeline/src/lib.rs`
 
 ### BUG-005: `build_pipeline_prim_registry` classifies scalar-returning custom `extern proc`s as `Pure`
 

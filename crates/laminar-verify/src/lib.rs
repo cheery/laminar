@@ -3539,4 +3539,67 @@ mod tests {
             err_adv[0].violation
         );
     }
+
+    #[test]
+    fn bug_008_pass_through_identity_proc_summary_preserves_scalar_and_measure_equalities() {
+        let bytes_ty = PlainType::shared(PlainType::resource("Bytes"));
+        let id_int = LpvmProc::new(
+            "_id_Int",
+            vec![TypedReg::new("v_0", PlainType::int())],
+            vec![TypedReg::new("v_0", PlainType::int())],
+            LpvmBody::done(vec![]),
+        );
+        let id_bytes = LpvmProc::new(
+            "_id_Bytes",
+            vec![TypedReg::new("s_0", bytes_ty.clone())],
+            vec![TypedReg::new("s_0", bytes_ty.clone())],
+            LpvmBody::done(vec![]),
+        );
+        let caller = LpvmProc::new(
+            "check_id_passthrough",
+            vec![
+                TypedReg::new("x_0", PlainType::int()),
+                TypedReg::new("pkt_0", bytes_ty.clone()),
+            ],
+            vec![
+                TypedReg::new("z_0", PlainType::int()),
+                TypedReg::new("y_0", PlainType::int()),
+                TypedReg::new("out_b", bytes_ty),
+            ],
+            LpvmBody::done(vec![
+                LpvmGoal::Call {
+                    callee: "_id_Int".into(),
+                    inputs: vec![LpvmVal::IntLit(0)],
+                    outputs: vec![TypedReg::new("z_0", PlainType::int())],
+                },
+                LpvmGoal::Call {
+                    callee: "_id_Int".into(),
+                    inputs: vec![LpvmVal::Reg("x_0".into())],
+                    outputs: vec![TypedReg::new("y_0", PlainType::int())],
+                },
+                LpvmGoal::Call {
+                    callee: "_id_Bytes".into(),
+                    inputs: vec![LpvmVal::Reg("pkt_0".into())],
+                    outputs: vec![TypedReg::new(
+                        "out_b",
+                        PlainType::shared(PlainType::resource("Bytes")),
+                    )],
+                },
+            ]),
+        )
+        .with_contracts(ProcContracts {
+            requires: vec![],
+            ensures: vec![
+                atom(CmpOp::Eq, var("z_0"), cst(0)),
+                atom(CmpOp::Eq, var("y_0"), var("x_0")),
+                atom(CmpOp::Eq, meas("len", "out_b"), meas("len", "pkt_0")),
+            ],
+            decreases: None,
+        });
+
+        verify_module(&LpvmModule {
+            procs: vec![id_int, id_bytes, caller],
+        })
+        .expect("BUG-008: pass-through formal_in == formal_out procs must preserve exact equalities");
+    }
 }

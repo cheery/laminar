@@ -31,7 +31,6 @@ AI-written, machine-proven, human-audited language uniting Flow Typing, LPVM, an
 
 - **T01**: In `λ_F`, flow functions (`A/A' ⊸ B`) do **not** curry, and `let x = t in s` (sequential context threading) is **not** `β`-equivalent to `(λx. s) t` (disjoint context split killing captures).
 - **T02**: In-place linear mutation in LPVM is sound **only** because factored guard trees enforce mutually exclusive, exhaustive complementary guards (zero backtracking); never emit overlapping stateful clauses.
-- **T03**: Logical actions add `>= (0, 1)` microstep delay (breaking instantaneous `γ_N` cycles), **except** stuttering Zeno microstep loops `(t, 0), (t, 1), ...`, which remain undecidable without explicit bounds.
 - **T04**: Never weaken a gate or write `mistakes_and_mechanism: none` to rush a commit; every real mistake must produce a `gate:`, `trap:`, `bug:`, `card:`, `spec:`, `dec:`, or `test:` artifact.
 - **T05**: Never inspect a linear resource via a 0-output side query (`tag_of(v ; tag)`); always thread capability (`inspect_tag(v_0 ; tag, v_1)`, `len_buf(b_0 ; n_0, b_1)`) so syntactic linear single-use holds uniformly.
 - **T06**: Over integers `ℤ`, rational disequality independence fails (`0 <= x <= 1` with `x != 0, x != 1` is `⊥`); `Oct_≠` must apply endpoint `≠-Tighten` plus bounded residual splitting (`specs/003-horn-verification.md`).

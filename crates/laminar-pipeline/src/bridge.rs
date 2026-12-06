@@ -30,16 +30,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use laminar_core::{
-    CmpOp, LinTerm, LpvmBody, LpvmEnd, LpvmGoal, LpvmModule, LpvmProc, LpvmVal, PlainType, PosTerm,
-    ProcContracts, RelAtom, RetType, TypedReg, VarExpr,
+    CmpOp, Diagnostic, LinTerm, LpvmBody, LpvmEnd, LpvmGoal, LpvmModule, LpvmProc, LpvmVal,
+    PlainType, PosTerm, ProcContracts, RelAtom, RetType, ScalarType, TypedReg, VarExpr,
 };
 use laminar_flow::{ExternProcDecl, FlowModule, FlowProcDecl};
 use laminar_lpvm::{is_builtin_prim, list_elem_type, HostPurity};
 use laminar_reactor::{
-    actq_type, maybe_type, PortNodeId, PortRef, ReactionBlock, ReactionEnd, ReactionInstance,
-    ReactionNodeId, ReactionOp, TriggerRef, VerifiedReactorModule,
+    actq_type, compute_action_bases, compute_state_bases, maybe_type, resolve_decreases_for_scc,
+    PortNodeId, PortRef, ReactionBlock, ReactionEnd, ReactionInstance, ReactionNodeId, ReactionOp,
+    TriggerRef, VerifiedReactorModule,
 };
-use laminar_verify::{compute_call_sccs, PrimEffectClass, PrimRegistry, PrimSpec};
+use laminar_verify::{compute_call_sccs, PrimEffectClass, PrimRegistry, PrimSpec, ZenoSpec};
 
 /// Maps an intrinsic Flow assertion procedure name to its [`CmpOp`].
 pub fn intrinsic_assert_op(name: &str) -> Option<CmpOp> {
@@ -2005,6 +2006,52 @@ fn rewrite_reactor_ops_in_body(body: &mut LpvmBody, fresh_idx: &mut usize) {
     }
 }
 
+/// Unfolds all non-recursive procedures in `module` whose name starts with `helper_prefix`
+/// directly into `target_proc_name` (`BUG-009`: reaction-local `__rxn_*_branch_*` helpers).
+pub fn inline_nonrecursive_helpers_into(
+    module: &mut LpvmModule,
+    target_proc_name: &str,
+    helper_prefix: &str,
+) {
+    let Some(target_idx) = module
+        .procs
+        .iter()
+        .position(|p| p.name == target_proc_name)
+    else {
+        return;
+    };
+    let call_sccs = compute_call_sccs(module);
+    let mut recursive_idxs = BTreeSet::new();
+    for cscc in &call_sccs {
+        if cscc.is_recursive {
+            for &idx in &cscc.members {
+                recursive_idxs.insert(idx);
+            }
+        }
+    }
+
+    let mut inlineable: BTreeMap<String, LpvmProc> = BTreeMap::new();
+    for (idx, p) in module.procs.iter().enumerate() {
+        if idx != target_idx && !recursive_idxs.contains(&idx) && p.name.starts_with(helper_prefix)
+        {
+            inlineable.insert(p.name.clone(), p.clone());
+        }
+    }
+    if inlineable.is_empty() {
+        return;
+    }
+
+    let mut target_proc = module.procs[target_idx].clone();
+    let mut fresh_counter = max_numeric_suffix_in_proc(&target_proc) + 1;
+    for _ in 0..(inlineable.len() + 2) {
+        if !inline_calls_in_body(&mut target_proc.body, &inlineable, &mut fresh_counter) {
+            break;
+        }
+    }
+    module.procs[target_idx] = target_proc;
+    module.procs.retain(|p| !inlineable.contains_key(&p.name));
+}
+
 /// Unfolds acyclic `react_*` and `join_*` procedures into `step_tag_<root>` and
 /// reduces statically known sum tags/payloads (`PackInl`/`PackInr` ->
 /// `InspectTag` -> `SwitchCmp` -> `UnpackInl`/`UnpackInr`).
@@ -2047,7 +2094,13 @@ fn specialize_reactor_step_tag(
         }
     }
 
-    reduce_known_sums_in_proc(&mut step_proc);
+    for _ in 0..8 {
+        let before = step_proc.body.clone();
+        reduce_known_sums_in_proc(&mut step_proc);
+        if step_proc.body == before {
+            break;
+        }
+    }
     module.procs[step_idx] = step_proc;
 
     // Retain `step_tag_<root>` plus any explicitly preserved `react_*`/`join_*` procedures.
@@ -2378,6 +2431,34 @@ fn collect_sum_usage_in_body(
             } => {
                 inspect_edges.push((sum_in.clone(), sum_out.name.clone()));
             }
+            LpvmGoal::PrimOp {
+                op,
+                inputs,
+                outputs,
+            } if op == "move_val"
+                && inputs.len() == 1
+                && outputs.len() == 1
+                && matches!(outputs[0].ty, PlainType::Sum(_, _)) =>
+            {
+                if let Some(src) = inputs[0].as_reg() {
+                    candidates.insert(outputs[0].name.clone());
+                    inspect_edges.push((src.to_string(), outputs[0].name.clone()));
+                }
+            }
+            LpvmGoal::Call {
+                callee,
+                inputs,
+                outputs,
+            } if callee.starts_with("_id_")
+                && inputs.len() == 1
+                && outputs.len() == 1
+                && matches!(outputs[0].ty, PlainType::Sum(_, _)) =>
+            {
+                if let Some(src) = inputs[0].as_reg() {
+                    candidates.insert(outputs[0].name.clone());
+                    inspect_edges.push((src.to_string(), outputs[0].name.clone()));
+                }
+            }
             LpvmGoal::UnpackInl { .. } | LpvmGoal::UnpackInr { .. } => {}
             other => {
                 for r in other.input_regs() {
@@ -2522,6 +2603,78 @@ fn reduce_sums_in_body(
                         sum_in: resolved_in,
                         out: out.clone(),
                     });
+                }
+            }
+            LpvmGoal::PrimOp {
+                op,
+                inputs,
+                outputs,
+            } if op == "move_val"
+                && inputs.len() == 1
+                && outputs.len() == 1
+                && matches!(outputs[0].ty, PlainType::Sum(_, _)) =>
+            {
+                if let Some(src) = inputs[0].as_reg() {
+                    let resolved_src = resolve_alias(src, &aliases);
+                    if reducible.contains(&outputs[0].name) {
+                        if let Some(ks) = known_sums.get(&resolved_src).cloned() {
+                            known_sums.insert(outputs[0].name.clone(), ks.clone());
+                            match ks {
+                                KnownSum::Inl(in_val) => goals.push(LpvmGoal::PackInl {
+                                    in_val,
+                                    sum_out: outputs[0].clone(),
+                                }),
+                                KnownSum::Inr(in_val) => goals.push(LpvmGoal::PackInr {
+                                    in_val,
+                                    sum_out: outputs[0].clone(),
+                                }),
+                            }
+                            continue;
+                        }
+                    }
+                    goals.push(LpvmGoal::PrimOp {
+                        op: op.clone(),
+                        inputs: vec![LpvmVal::Reg(resolved_src)],
+                        outputs: outputs.clone(),
+                    });
+                } else {
+                    goals.push(goal.clone());
+                }
+            }
+            LpvmGoal::Call {
+                callee,
+                inputs,
+                outputs,
+            } if callee.starts_with("_id_")
+                && inputs.len() == 1
+                && outputs.len() == 1
+                && matches!(outputs[0].ty, PlainType::Sum(_, _)) =>
+            {
+                if let Some(src) = inputs[0].as_reg() {
+                    let resolved_src = resolve_alias(src, &aliases);
+                    if reducible.contains(&outputs[0].name) {
+                        if let Some(ks) = known_sums.get(&resolved_src).cloned() {
+                            known_sums.insert(outputs[0].name.clone(), ks.clone());
+                            match ks {
+                                KnownSum::Inl(in_val) => goals.push(LpvmGoal::PackInl {
+                                    in_val,
+                                    sum_out: outputs[0].clone(),
+                                }),
+                                KnownSum::Inr(in_val) => goals.push(LpvmGoal::PackInr {
+                                    in_val,
+                                    sum_out: outputs[0].clone(),
+                                }),
+                            }
+                            continue;
+                        }
+                    }
+                    goals.push(LpvmGoal::Call {
+                        callee: callee.clone(),
+                        inputs: vec![LpvmVal::Reg(resolved_src)],
+                        outputs: outputs.clone(),
+                    });
+                } else {
+                    goals.push(goal.clone());
                 }
             }
             other => {
@@ -3083,7 +3236,9 @@ pub fn build_pipeline_prim_registry_with_purities(
     reg
 }
 
-fn resolve_contracts_for_extern(
+/// Resolves canonical `in_i` / `out_j` relational contracts for a single external
+/// procedure declaration (`specs/008-host-contract-monitors.md` §2.1).
+pub fn resolve_contracts_for_extern(
     contracts: &ProcContracts,
     ext: &ExternProcDecl,
     ins: &[PlainType],
@@ -3113,9 +3268,13 @@ fn resolve_contracts_for_extern(
 /// Resolves canonical parameter/output aliases inside `contracts` onto the
 /// concrete head `inputs` and `outputs` register names of `proc_ir`.
 ///
-/// This allows callers to write contracts using either exact lowered `LpvmProc`
-/// head register names (`b_0`, `sent_out`) OR surface/SSA aliases (`b`, `b_out`,
-/// `sent_1`, `rcvd_1`, `out`).
+/// Precedence (`BUG-006`, `specs/008-host-contract-monitors.md` §2.1):
+/// 1. Reserved keyword `"result"` (and `"focus"` on lens getters) plus declared
+///    `flow_decl` parameter names (`param.name`, `post(param)` -> `{param}_out`)
+///    bind **first**, so parameters named `out` or `ret` are never shadowed by
+///    internal return register fallbacks.
+/// 2. Exact `proc_ir` head input/output register names (`exact_io`).
+/// 3. Convenience SSA/stem fallbacks (`<stem>`, `<stem>_1`, `"out"`, `"ret"`).
 pub fn resolve_contracts_for_proc(
     contracts: &ProcContracts,
     proc_ir: &LpvmProc,
@@ -3126,56 +3285,15 @@ pub fn resolve_contracts_for_proc(
         exact_io.insert(r.name.as_str());
     }
 
+    let mut primary_map: BTreeMap<String, String> = BTreeMap::new();
     let mut alias_map: BTreeMap<String, String> = BTreeMap::new();
-
-    // Map `<stem>_0`, `<stem>_1`, `<stem>_out`, `<stem>` from `proc_ir` inputs/outputs.
-    for inp in &proc_ir.inputs {
-        if let Some(stem) = inp.name.strip_suffix("_0") {
-            alias_map.entry(stem.to_string()).or_insert_with(|| inp.name.clone());
-            // Check if a matching output starts with `<stem>_`:
-            if let Some(matching_out) = proc_ir.outputs.iter().find(|o| {
-                o.name == format!("{stem}_out")
-                    || o.name == format!("{stem}_out_0")
-                    || o.name.starts_with(&format!("{stem}_"))
-            }) {
-                for cand in [
-                    format!("{stem}_1"),
-                    format!("{stem}_out"),
-                    format!("{stem}_out_0"),
-                ] {
-                    alias_map
-                        .entry(cand)
-                        .or_insert_with(|| matching_out.name.clone());
-                }
-            }
-        }
-    }
-
-    for out in &proc_ir.outputs {
-        if let Some(stem) = out.name.strip_suffix("_out") {
-            alias_map
-                .entry(format!("{stem}_1"))
-                .or_insert_with(|| out.name.clone());
-            alias_map
-                .entry(format!("{stem}_out_0"))
-                .or_insert_with(|| out.name.clone());
-        } else if let Some(stem) = out.name.strip_suffix("_0") {
-            alias_map
-                .entry(stem.to_string())
-                .or_insert_with(|| out.name.clone());
-        }
-    }
 
     if let Some(decl) = flow_decl {
         let mut in_cursor = 0usize;
         let mut out_cursor = match &decl.ret {
             RetType::Plain(ret_ty) if !ret_ty.is_unit_erased() => {
                 if let Some(ret_reg) = proc_ir.outputs.first() {
-                    for k in ["out", "out_0", "ret", "result"] {
-                        alias_map
-                            .entry(k.to_string())
-                            .or_insert_with(|| ret_reg.name.clone());
-                    }
+                    primary_map.insert("result".to_string(), ret_reg.name.clone());
                 }
                 1usize
             }
@@ -3183,16 +3301,7 @@ pub fn resolve_contracts_for_proc(
                 let focus_slots = usize::from(!ft.before.is_unit_erased());
                 if focus_slots == 1 {
                     if let Some(f_reg) = proc_ir.outputs.first() {
-                        alias_map
-                            .entry("focus".to_string())
-                            .or_insert_with(|| f_reg.name.clone());
-                    }
-                }
-                if let Some(z_reg) = proc_ir.outputs.get(focus_slots) {
-                    for k in ["z_out", "z_out_0"] {
-                        alias_map
-                            .entry(k.to_string())
-                            .or_insert_with(|| z_reg.name.clone());
+                        primary_map.insert("focus".to_string(), f_reg.name.clone());
                     }
                 }
                 proc_ir.outputs.len()
@@ -3204,7 +3313,7 @@ pub fn resolve_contracts_for_proc(
             let ft = param.ty.as_flow();
             if !ft.before.is_unit_erased() {
                 if let Some(in_reg) = proc_ir.inputs.get(in_cursor) {
-                    alias_map
+                    primary_map
                         .entry(param.name.clone())
                         .or_insert_with(|| in_reg.name.clone());
                     alias_map
@@ -3215,11 +3324,10 @@ pub fn resolve_contracts_for_proc(
             }
             if !ft.after.is_unit_erased() && matches!(decl.ret, RetType::Plain(_)) {
                 if let Some(out_reg) = proc_ir.outputs.get(out_cursor) {
-                    for cand in [
-                        format!("{}_out", param.name),
-                        format!("{}_out_0", param.name),
-                        format!("{}_1", param.name),
-                    ] {
+                    primary_map
+                        .entry(format!("{}_out", param.name))
+                        .or_insert_with(|| out_reg.name.clone());
+                    for cand in [format!("{}_out_0", param.name), format!("{}_1", param.name)] {
                         alias_map
                             .entry(cand)
                             .or_insert_with(|| out_reg.name.clone());
@@ -3228,10 +3336,85 @@ pub fn resolve_contracts_for_proc(
                 out_cursor += 1;
             }
         }
+
+        // Bind non-keyword return fallbacks AFTER declared parameter names (`BUG-006`).
+        match &decl.ret {
+            RetType::Plain(ret_ty) if !ret_ty.is_unit_erased() => {
+                if let Some(ret_reg) = proc_ir.outputs.first() {
+                    for k in ["out", "out_0", "ret"] {
+                        if !primary_map.contains_key(k) {
+                            alias_map
+                                .entry(k.to_string())
+                                .or_insert_with(|| ret_reg.name.clone());
+                        }
+                    }
+                }
+            }
+            RetType::Flow(ft) => {
+                let focus_slots = usize::from(!ft.before.is_unit_erased());
+                if let Some(z_reg) = proc_ir.outputs.get(focus_slots) {
+                    for k in ["z_out", "z_out_0"] {
+                        if !primary_map.contains_key(k) {
+                            alias_map
+                                .entry(k.to_string())
+                                .or_insert_with(|| z_reg.name.clone());
+                        }
+                    }
+                }
+            }
+            RetType::Plain(_) => {}
+        }
+    }
+
+    // Map `<stem>_0`, `<stem>_1`, `<stem>_out`, `<stem>` from `proc_ir` inputs/outputs
+    // without overwriting any primary `flow_decl` parameter or `"result"` binding.
+    for inp in &proc_ir.inputs {
+        if let Some(stem) = inp.name.strip_suffix("_0") {
+            if !primary_map.contains_key(stem) {
+                alias_map
+                    .entry(stem.to_string())
+                    .or_insert_with(|| inp.name.clone());
+            }
+            if let Some(matching_out) = proc_ir.outputs.iter().find(|o| {
+                o.name == format!("{stem}_out")
+                    || o.name == format!("{stem}_out_0")
+                    || o.name.starts_with(&format!("{stem}_"))
+            }) {
+                for cand in [
+                    format!("{stem}_1"),
+                    format!("{stem}_out"),
+                    format!("{stem}_out_0"),
+                ] {
+                    if !primary_map.contains_key(&cand) {
+                        alias_map
+                            .entry(cand)
+                            .or_insert_with(|| matching_out.name.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    for out in &proc_ir.outputs {
+        if let Some(stem) = out.name.strip_suffix("_out") {
+            for cand in [format!("{stem}_1"), format!("{stem}_out_0")] {
+                if !primary_map.contains_key(&cand) {
+                    alias_map.entry(cand).or_insert_with(|| out.name.clone());
+                }
+            }
+        } else if let Some(stem) = out.name.strip_suffix("_0") {
+            if !primary_map.contains_key(stem) {
+                alias_map
+                    .entry(stem.to_string())
+                    .or_insert_with(|| out.name.clone());
+            }
+        }
     }
 
     let map_name = |name: &str| -> String {
-        if exact_io.contains(name) {
+        if let Some(mapped) = primary_map.get(name) {
+            mapped.clone()
+        } else if exact_io.contains(name) {
             name.to_string()
         } else {
             alias_map
@@ -3399,5 +3582,608 @@ fn sanitize_ident(raw: &str) -> String {
         format!("t_{trimmed}")
     } else {
         trimmed.to_string()
+    }
+}
+
+/// Validates static well-formedness of a canonical `in_i` / `out_j` contract on
+/// a non-builtin `extern proc` (`specs/008-host-contract-monitors.md` §2.3).
+pub fn validate_canonical_extern_contract(
+    ext: &ExternProcDecl,
+    ins: &[PlainType],
+    outs: &[PlainType],
+    resolved: &ProcContracts,
+    code: &str,
+) -> Result<(), Vec<Diagnostic>> {
+    let mut diags = Vec::new();
+    for req in &resolved.requires {
+        check_extern_contract_term(&req.lhs, ext, ins, outs, false, code, &mut diags);
+        check_extern_contract_term(&req.rhs, ext, ins, outs, false, code, &mut diags);
+    }
+    for ens in &resolved.ensures {
+        check_extern_contract_term(&ens.lhs, ext, ins, outs, true, code, &mut diags);
+        check_extern_contract_term(&ens.rhs, ext, ins, outs, true, code, &mut diags);
+    }
+    if diags.is_empty() {
+        Ok(())
+    } else {
+        Err(diags)
+    }
+}
+
+fn check_extern_contract_term(
+    term: &LinTerm,
+    ext: &ExternProcDecl,
+    ins: &[PlainType],
+    outs: &[PlainType],
+    allow_outputs: bool,
+    code: &str,
+    diags: &mut Vec<Diagnostic>,
+) {
+    match term {
+        LinTerm::Base(PosTerm::Const(_)) => {}
+        LinTerm::Base(PosTerm::Var(reg)) | LinTerm::VarOffset { reg, .. } => {
+            if let Some(ty) = lookup_extern_slot_ty(reg, ext, ins, outs, allow_outputs, code, diags)
+            {
+                if !supports_scalar_contract_val(ty) {
+                    diags.push(
+                        Diagnostic::new(
+                            code,
+                            ext.span.clone(),
+                            format!(
+                                "Contract on `extern proc {}` uses `{reg}` (`{ty}`) as a bare scalar; only `Int` and `Bool` support direct scalar comparisons.",
+                                ext.name
+                            ),
+                        )
+                        .with_repair(format!(
+                            "Wrap `{reg}` in a structural measure such as `len(...)` or compare an `Int`/`Bool` parameter instead"
+                        )),
+                    );
+                }
+            }
+        }
+        LinTerm::Base(PosTerm::Measure { measure, reg })
+        | LinTerm::MeasureOffset { measure, reg, .. } => {
+            if let Some(ty) = lookup_extern_slot_ty(reg, ext, ins, outs, allow_outputs, code, diags)
+            {
+                let ok = match measure.as_str() {
+                    "len" => supports_len_measure(ty),
+                    "depth" => supports_depth_measure(ty),
+                    _ => false,
+                };
+                if !ok {
+                    diags.push(
+                        Diagnostic::new(
+                            code,
+                            ext.span.clone(),
+                            format!(
+                                "Contract on `extern proc {}` applies unsupported measure `{measure}({reg})` to type `{ty}`.",
+                                ext.name
+                            ),
+                        )
+                        .with_repair(
+                            "Use `len(...)` on `Buf`, `!Bytes`, or `List(...)` and `depth(...)` on zipper resources.",
+                        ),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn lookup_extern_slot_ty<'a>(
+    reg: &str,
+    ext: &ExternProcDecl,
+    ins: &'a [PlainType],
+    outs: &'a [PlainType],
+    allow_outputs: bool,
+    code: &str,
+    diags: &mut Vec<Diagnostic>,
+) -> Option<&'a PlainType> {
+    if let Some(sfx) = reg.strip_prefix("in_") {
+        if !sfx.is_empty() && sfx.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(idx) = sfx.parse::<usize>() {
+                if let Some(ty) = ins.get(idx) {
+                    return Some(ty);
+                }
+            }
+        }
+    } else if let Some(sfx) = reg.strip_prefix("out_") {
+        if !sfx.is_empty() && sfx.bytes().all(|b| b.is_ascii_digit()) {
+            if !allow_outputs {
+                diags.push(
+                    Diagnostic::new(
+                        code,
+                        ext.span.clone(),
+                        format!(
+                            "`requires` precondition on `extern proc {}` cannot reference post-call output `{reg}` (`result` / `post(...)`).",
+                            ext.name
+                        ),
+                    )
+                    .with_repair(format!(
+                        "Move output constraints on `{}` from `requires` into `ensures`",
+                        ext.name
+                    )),
+                );
+                return None;
+            }
+            if let Ok(idx) = sfx.parse::<usize>() {
+                if let Some(ty) = outs.get(idx) {
+                    return Some(ty);
+                }
+            }
+        }
+    }
+
+    diags.push(
+        Diagnostic::new(
+            code,
+            ext.span.clone(),
+            format!(
+                "Contract on `extern proc {}` references undeclared or out-of-range identifier `{reg}`.",
+                ext.name
+            ),
+        )
+        .with_repair(format!(
+            "Reference declared parameter names of `{}` (plus `result` or `post(p)` in `ensures`)",
+            ext.name
+        )),
+    );
+    None
+}
+
+fn supports_scalar_contract_val(ty: &PlainType) -> bool {
+    match ty {
+        PlainType::Scalar(ScalarType::Int | ScalarType::Bool) => true,
+        PlainType::Shared(inner) => supports_scalar_contract_val(inner),
+        _ => false,
+    }
+}
+
+fn supports_len_measure(ty: &PlainType) -> bool {
+    match ty {
+        PlainType::Resource(r) => {
+            r == "Buf" || r == "Bytes" || r == "List" || r.starts_with("List(")
+        }
+        PlainType::Shared(inner) => supports_len_measure(inner),
+        _ => false,
+    }
+}
+
+fn supports_depth_measure(ty: &PlainType) -> bool {
+    match ty {
+        PlainType::Resource(r) => r == "ZipNth" || r.starts_with("Zip"),
+        PlainType::Shared(inner) => supports_depth_measure(inner),
+        _ => false,
+    }
+}
+
+/// Synthesizes verification-only `_zeno_step_<root>_<k>` `LpvmProc`s and
+/// [`ZenoSpec`] obligations for every recursive zero-delay logical-action SCC in
+/// `verified.zeno` (`specs/010-reactor-zeno-bounds.md` §4.2–§4.3).
+///
+/// Returns `Ok((vec![], vec![]))` immediately in `O(1)` when `G_0` is acyclic.
+pub fn synthesize_zeno_step_procs(
+    verified: &VerifiedReactorModule,
+    merged: &LpvmModule,
+) -> Result<(Vec<LpvmProc>, Vec<ZenoSpec>), Vec<Diagnostic>> {
+    if verified.zeno.is_zeno_free_trivially() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let state_bases = compute_state_bases(&verified.hierarchy);
+    let action_bases = compute_action_bases(&verified.hierarchy);
+
+    let mut diags = Vec::new();
+    let mut resolved_sccs = Vec::new();
+    for scc in &verified.zeno.recursive_sccs {
+        if scc.governing_ancestor.is_none() {
+            diags.push(verified.zeno.missing_variant_diagnostic(&verified.hierarchy, scc));
+            continue;
+        }
+        match resolve_decreases_for_scc(&verified.hierarchy, scc, &state_bases) {
+            Ok(Some(variant)) => resolved_sccs.push((scc, variant)),
+            Ok(None) => {
+                diags.push(verified.zeno.missing_variant_diagnostic(&verified.hierarchy, scc));
+            }
+            Err(d) => diags.extend(d),
+        }
+    }
+    if !diags.is_empty() {
+        return Err(diags);
+    }
+
+    let Some(step_proc) = merged
+        .procs
+        .iter()
+        .find(|p| p.name.starts_with("step_tag_"))
+    else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+
+    // Step 1 (`specs/010` §4.2): Unfold non-recursive uncontracted reaction/branch/comparison helpers.
+    let call_sccs = compute_call_sccs(merged);
+    let mut recursive_idxs = BTreeSet::new();
+    for cscc in &call_sccs {
+        if cscc.is_recursive {
+            for &idx in &cscc.members {
+                recursive_idxs.insert(idx);
+            }
+        }
+    }
+
+    let mut inlineable: BTreeMap<String, LpvmProc> = BTreeMap::new();
+    for (idx, p) in merged.procs.iter().enumerate() {
+        let is_uncontracted = p.contracts.requires.is_empty()
+            && p.contracts.ensures.is_empty()
+            && p.contracts.decreases.is_none();
+        if !recursive_idxs.contains(&idx)
+            && p.name != step_proc.name
+            && !p.name.starts_with("_lifecycle_")
+            && is_uncontracted
+        {
+            inlineable.insert(p.name.clone(), p.clone());
+        }
+    }
+
+    let mut unfolded_step = step_proc.clone();
+    let mut base_fresh = max_numeric_suffix_in_proc(&unfolded_step) + 1;
+    if !inlineable.is_empty() {
+        for _ in 0..(inlineable.len() + 4) {
+            if !inline_calls_in_body(&mut unfolded_step.body, &inlineable, &mut base_fresh) {
+                break;
+            }
+        }
+    }
+
+    let state_in_names: BTreeSet<String> = state_bases
+        .values()
+        .map(|base| format!("{base}_0"))
+        .collect();
+    let all_actq_in_names: BTreeSet<String> = action_bases
+        .values()
+        .map(|base| format!("actq_{base}_0"))
+        .collect();
+
+    let root_slug = sanitize_ident(&verified.hierarchy.root_decl_name);
+    let fold_rounds = verified.hierarchy.reactions.len() + 3;
+
+    let mut zeno_procs = Vec::with_capacity(resolved_sccs.len());
+    let mut zeno_specs = Vec::with_capacity(resolved_sccs.len());
+
+    for (scc_ord, (scc, variant)) in resolved_sccs.into_iter().enumerate() {
+        let cone = verified.zeno.compute_sink_cone(
+            &verified.hierarchy,
+            scc,
+            &variant.referenced_states,
+        );
+        let cone_trig_in_names: BTreeSet<String> = cone
+            .iter()
+            .filter_map(|aid| action_bases.get(aid).map(|b| format!("{b}_in")))
+            .collect();
+        let cone_actq_in_names: BTreeSet<String> = cone
+            .iter()
+            .filter_map(|aid| action_bases.get(aid).map(|b| format!("actq_{b}_0")))
+            .collect();
+
+        // Step 2: Keep state inputs, cone action triggers, and `actq_*_0` accumulators;
+        // bind all non-`C*` triggers (`startup_in`, `shutdown_in`, root ports, non-`C*` actions)
+        // at entry to `Absent` (`PackInl(None)`) and fold known sums to fixed point.
+        let mut zeno_proc = unfolded_step.clone();
+        zeno_proc.name = if verified.zeno.recursive_sccs.len() == 1 {
+            format!("_zeno_step_{root_slug}")
+        } else {
+            format!("_zeno_step_{root_slug}_{scc_ord}")
+        };
+
+        let mut kept_inputs = Vec::with_capacity(zeno_proc.inputs.len());
+        let mut absent_binds = Vec::new();
+        for inp in std::mem::take(&mut zeno_proc.inputs) {
+            if state_in_names.contains(&inp.name)
+                || cone_trig_in_names.contains(&inp.name)
+                || all_actq_in_names.contains(&inp.name)
+            {
+                kept_inputs.push(inp);
+            } else {
+                absent_binds.push(LpvmGoal::PackInl {
+                    in_val: None,
+                    sum_out: inp,
+                });
+            }
+        }
+        zeno_proc.inputs = kept_inputs;
+        absent_binds.append(&mut zeno_proc.body.goals);
+        zeno_proc.body.goals = absent_binds;
+
+        for _ in 0..fold_rounds {
+            let before = zeno_proc.body.clone();
+            reduce_known_sums_in_proc(&mut zeno_proc);
+            if zeno_proc.body == before {
+                break;
+            }
+        }
+
+        // Step 3: Seed active reactor invariants (`requires` on `step_tag_<root>`) onto `_zeno_step`.
+        let kept_in_set: BTreeSet<&str> =
+            zeno_proc.inputs.iter().map(|r| r.name.as_str()).collect();
+        let seeded_requires: Vec<RelAtom> = unfolded_step
+            .contracts
+            .requires
+            .iter()
+            .filter(|a| {
+                atom_mentions_only_inputs(&a.lhs, &kept_in_set)
+                    && atom_mentions_only_inputs(&a.rhs, &kept_in_set)
+            })
+            .cloned()
+            .collect();
+        zeno_proc.contracts = ProcContracts {
+            requires: seeded_requires,
+            ensures: Vec::new(),
+            decreases: None,
+        };
+
+        // Step 4: Thread `zeno_fired` and `zeno_cont` flags across the guard tree.
+        let mut fresh = max_numeric_suffix_in_proc(&zeno_proc) + 1;
+        let init_state = ZenoPathState {
+            cone_sum_regs: cone_trig_in_names,
+            cone_actq_regs: cone_actq_in_names,
+            inspected_tag_of_sum: BTreeMap::new(),
+            cone_tag_regs: Vec::new(),
+            pair_left_delay: BTreeMap::new(),
+            cont_is_one: false,
+        };
+        zeno_proc.body = instrument_zeno_body(&zeno_proc.body, init_state, &mut fresh);
+        zeno_proc
+            .outputs
+            .push(TypedReg::new("zeno_fired", PlainType::int()));
+        zeno_proc
+            .outputs
+            .push(TypedReg::new("zeno_cont", PlainType::int()));
+        zeno_proc.span = variant.span.clone();
+
+        let gov_name = verified.hierarchy.instances[variant.governing_instance.0]
+            .decl_name
+            .clone();
+        let cycle_desc = verified.zeno.format_cycle(&verified.hierarchy, scc);
+
+        zeno_specs.push(ZenoSpec {
+            proc_name: zeno_proc.name.clone(),
+            reactor_name: gov_name,
+            span: variant.span,
+            variant_in: variant.variant_in,
+            variant_out: variant.variant_out,
+            fired_reg: "zeno_fired".to_string(),
+            cont_reg: "zeno_cont".to_string(),
+            cycle_desc,
+        });
+        zeno_procs.push(zeno_proc);
+    }
+
+    Ok((zeno_procs, zeno_specs))
+}
+
+fn atom_mentions_only_inputs(lt: &LinTerm, kept_inputs: &BTreeSet<&str>) -> bool {
+    match lt {
+        LinTerm::Base(PosTerm::Const(_)) => true,
+        LinTerm::Base(PosTerm::Var(r))
+        | LinTerm::Base(PosTerm::Measure { reg: r, .. })
+        | LinTerm::VarOffset { reg: r, .. }
+        | LinTerm::MeasureOffset { reg: r, .. } => kept_inputs.contains(r.as_str()),
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ZenoPathState {
+    cone_sum_regs: BTreeSet<String>,
+    cone_actq_regs: BTreeSet<String>,
+    inspected_tag_of_sum: BTreeMap<String, String>,
+    cone_tag_regs: Vec<String>,
+    pair_left_delay: BTreeMap<String, LpvmVal>,
+    cont_is_one: bool,
+}
+
+fn instrument_zeno_body(
+    body: &LpvmBody,
+    mut st: ZenoPathState,
+    fresh: &mut usize,
+) -> LpvmBody {
+    let mut out_goals = Vec::with_capacity(body.goals.len() + 2);
+
+    for (idx, goal) in body.goals.iter().enumerate() {
+        match goal {
+            LpvmGoal::PrimOp {
+                op,
+                inputs,
+                outputs,
+            } if op == "move_val" && inputs.len() == 1 && outputs.len() == 1 => {
+                if let Some(src) = inputs[0].as_reg() {
+                    let dst = &outputs[0].name;
+                    if st.cone_sum_regs.contains(src) {
+                        st.cone_sum_regs.insert(dst.clone());
+                    }
+                    if st.cone_actq_regs.contains(src) {
+                        st.cone_actq_regs.insert(dst.clone());
+                    }
+                    if let Some(t) = st.inspected_tag_of_sum.get(src).cloned() {
+                        st.inspected_tag_of_sum.insert(dst.clone(), t);
+                    }
+                }
+                out_goals.push(goal.clone());
+            }
+            LpvmGoal::Call {
+                callee,
+                inputs,
+                outputs,
+            } if callee.starts_with("_id_") && inputs.len() == 1 && outputs.len() == 1 => {
+                if let Some(src) = inputs[0].as_reg() {
+                    let dst = &outputs[0].name;
+                    if st.cone_sum_regs.contains(src) {
+                        st.cone_sum_regs.insert(dst.clone());
+                    }
+                    if st.cone_actq_regs.contains(src) {
+                        st.cone_actq_regs.insert(dst.clone());
+                    }
+                    if let Some(t) = st.inspected_tag_of_sum.get(src).cloned() {
+                        st.inspected_tag_of_sum.insert(dst.clone(), t);
+                    }
+                }
+                out_goals.push(goal.clone());
+            }
+            LpvmGoal::PackPair {
+                left, pair_out, ..
+            } => {
+                st.pair_left_delay.insert(pair_out.name.clone(), left.clone());
+                out_goals.push(goal.clone());
+            }
+            LpvmGoal::InspectTag {
+                sum_in,
+                tag_out,
+                sum_out,
+            } => {
+                out_goals.push(goal.clone());
+                if let Some(prev_t) = st.inspected_tag_of_sum.get(sum_in).cloned() {
+                    st.inspected_tag_of_sum
+                        .insert(sum_out.name.clone(), prev_t.clone());
+                    if st.cone_sum_regs.contains(sum_in) {
+                        st.cone_sum_regs.insert(sum_out.name.clone());
+                    }
+                    out_goals.push(LpvmGoal::AssertCmp {
+                        op: CmpOp::Eq,
+                        lhs: LpvmVal::Reg(tag_out.name.clone()),
+                        rhs: LpvmVal::Reg(prev_t),
+                    });
+                } else {
+                    st.inspected_tag_of_sum
+                        .insert(sum_in.clone(), tag_out.name.clone());
+                    st.inspected_tag_of_sum
+                        .insert(sum_out.name.clone(), tag_out.name.clone());
+                    if st.cone_sum_regs.contains(sum_in) {
+                        st.cone_sum_regs.insert(sum_out.name.clone());
+                        if !st.cone_tag_regs.contains(&tag_out.name) {
+                            st.cone_tag_regs.push(tag_out.name.clone());
+                        }
+                    }
+                }
+            }
+            LpvmGoal::PrimOp {
+                op,
+                inputs,
+                outputs,
+            } if op == "pack_cons" && inputs.len() == 2 && outputs.len() == 1 => {
+                out_goals.push(goal.clone());
+                if let Some(prev_q) = inputs[1].as_reg() {
+                    if st.cone_actq_regs.contains(prev_q) {
+                        st.cone_actq_regs.insert(outputs[0].name.clone());
+                        let d_val = if outputs[0].ty == PlainType::resource("List(Int)") {
+                            inputs[0].clone()
+                        } else if let Some(ev_r) = inputs[0].as_reg() {
+                            st.pair_left_delay
+                                .get(ev_r)
+                                .cloned()
+                                .unwrap_or_else(|| inputs[0].clone())
+                        } else {
+                            inputs[0].clone()
+                        };
+
+                        match d_val {
+                            LpvmVal::IntLit(c) if c <= 0 => {
+                                st.cont_is_one = true;
+                            }
+                            LpvmVal::BoolLit(false) => {
+                                st.cont_is_one = true;
+                            }
+                            LpvmVal::IntLit(_) | LpvmVal::BoolLit(true) | LpvmVal::Bytes(_) => {}
+                            LpvmVal::Reg(d_reg) if !st.cont_is_one => {
+                                let rem = LpvmBody {
+                                    goals: body.goals[idx + 1..].to_vec(),
+                                    end: body.end.clone(),
+                                };
+                                let mut st_true = st.clone();
+                                st_true.cont_is_one = true;
+                                let t_br = instrument_zeno_body(&rem, st_true, fresh);
+                                let f_br = instrument_zeno_body(&rem, st, fresh);
+                                return LpvmBody::switch_cmp(
+                                    out_goals,
+                                    CmpOp::Le,
+                                    LpvmVal::Reg(d_reg),
+                                    LpvmVal::IntLit(0),
+                                    t_br,
+                                    f_br,
+                                );
+                            }
+                            LpvmVal::Reg(_) => {}
+                        }
+                    }
+                }
+            }
+            other => {
+                out_goals.push(other.clone());
+            }
+        }
+    }
+
+    match &body.end {
+        LpvmEnd::SwitchCmp {
+            op,
+            lhs,
+            rhs,
+            on_true,
+            on_false,
+        } => {
+            let t_br = instrument_zeno_body(on_true, st.clone(), fresh);
+            let f_br = instrument_zeno_body(on_false, st, fresh);
+            LpvmBody::switch_cmp(out_goals, *op, lhs.clone(), rhs.clone(), t_br, f_br)
+        }
+        LpvmEnd::Done => {
+            let cont_lit = if st.cont_is_one { 1 } else { 0 };
+            out_goals.push(LpvmGoal::PrimOp {
+                op: "const_int".to_string(),
+                inputs: vec![LpvmVal::IntLit(cont_lit)],
+                outputs: vec![TypedReg::new("zeno_cont", PlainType::int())],
+            });
+
+            match st.cone_tag_regs.as_slice() {
+                [] => {
+                    out_goals.push(LpvmGoal::PrimOp {
+                        op: "const_int".to_string(),
+                        inputs: vec![LpvmVal::IntLit(0)],
+                        outputs: vec![TypedReg::new("zeno_fired", PlainType::int())],
+                    });
+                    LpvmBody::done(out_goals)
+                }
+                [single_tag] => {
+                    out_goals.push(LpvmGoal::PrimOp {
+                        op: "copy_int".to_string(),
+                        inputs: vec![LpvmVal::Reg(single_tag.clone())],
+                        outputs: vec![TypedReg::new("zeno_fired", PlainType::int())],
+                    });
+                    LpvmBody::done(out_goals)
+                }
+                [first, rest @ ..] => {
+                    let mut acc = LpvmVal::Reg(first.clone());
+                    for t_name in rest {
+                        let sum_id = *fresh;
+                        *fresh += 1;
+                        let sum_reg = TypedReg::new(format!("_zf_sum_{sum_id}"), PlainType::int());
+                        out_goals.push(LpvmGoal::PrimOp {
+                            op: "add_int".to_string(),
+                            inputs: vec![acc, LpvmVal::Reg(t_name.clone())],
+                            outputs: vec![sum_reg.clone()],
+                        });
+                        acc = LpvmVal::Reg(sum_reg.name);
+                    }
+                    let t_leaf = LpvmBody::done(vec![LpvmGoal::PrimOp {
+                        op: "const_int".to_string(),
+                        inputs: vec![LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("zeno_fired", PlainType::int())],
+                    }]);
+                    let f_leaf = LpvmBody::done(vec![LpvmGoal::PrimOp {
+                        op: "const_int".to_string(),
+                        inputs: vec![LpvmVal::IntLit(0)],
+                        outputs: vec![TypedReg::new("zeno_fired", PlainType::int())],
+                    }]);
+                    LpvmBody::switch_cmp(out_goals, CmpOp::Ge, acc, LpvmVal::IntLit(1), t_leaf, f_leaf)
+                }
+            }
+        }
     }
 }

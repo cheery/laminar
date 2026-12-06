@@ -9,11 +9,12 @@ use std::cell::RefCell;
 use std::fmt;
 use std::path::Path;
 
-use laminar_core::{format_byte_literal, Diagnostic};
-use laminar_lpvm::{HostRegistry, RtVal};
+use laminar_core::{format_byte_literal, Diagnostic, Span};
+use laminar_lpvm::{ContractBlame, EvalError, HostRegistry, RtVal};
 use laminar_pipeline::{
-    compile_and_verify, port_absent, render_diagnostics, run_proc, validate_host_bindings,
-    CompileOptions, DiagnosticFormat, ReactorSim, DEFAULT_STEP_BUDGET,
+    compile_and_verify, port_absent, render_diagnostics, run_proc_with_host,
+    validate_host_bindings, CompileOptions, CompiledArtifact, DiagnosticFormat, ReactorSim,
+    ReactorSimError, DEFAULT_STEP_BUDGET,
 };
 use laminar_reactor::Tag;
 use laminar_syntax::{
@@ -162,7 +163,7 @@ where
             Ok(pair) => pair,
             Err(msg) => return CliOutcome::cli_error(msg),
         };
-    execute_parsed_command(cmd, &entry_id, &loader)
+    execute_parsed_command(cmd, &entry_id, &loader, &mut HostRegistry::empty())
 }
 
 struct CallbackLoader<F> {
@@ -248,7 +249,18 @@ fn resolve_virtual_entry(file: &str, package_root: Option<&str>) -> Result<(Stri
 
 /// Executes `laminar` using a custom `load_source` callback (enabling deterministic
 /// in-memory single-file and multi-file package testing alongside filesystem execution).
-pub fn run_cli<I, S, F>(args: I, mut load_source: F) -> CliOutcome
+pub fn run_cli<I, S, F>(args: I, load_source: F) -> CliOutcome
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+    F: FnMut(&str) -> Result<String, String>,
+{
+    run_cli_with_host(args, load_source, &mut HostRegistry::empty())
+}
+
+/// Executes `laminar` using both a custom `load_source` callback and a safe-Rust
+/// [`HostRegistry`] (`specs/007-host-ffi.md` & `specs/008-host-contract-monitors.md` §4.3).
+pub fn run_cli_with_host<I, S, F>(args: I, mut load_source: F, host: &mut HostRegistry) -> CliOutcome
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
@@ -276,13 +288,41 @@ where
         prefix,
         load_fn: RefCell::new(load_source),
     };
-    execute_parsed_command(cmd, &entry_id, &loader)
+    execute_parsed_command(cmd, &entry_id, &loader, host)
+}
+
+fn ffi_eval_span(artifact: &CompiledArtifact, err: &EvalError) -> Span {
+    match err {
+        EvalError::HostContractViolation(v) => match v.blame {
+            ContractBlame::Host => artifact
+                .extern_spans
+                .get(&v.extern_name)
+                .cloned()
+                .unwrap_or_else(|| Span::synthetic(v.extern_name.clone())),
+            ContractBlame::Caller => artifact
+                .lpvm
+                .procs
+                .iter()
+                .find(|p| p.name == v.proc_name)
+                .map(|p| p.span.clone())
+                .or_else(|| artifact.extern_spans.get(&v.extern_name).cloned())
+                .unwrap_or_else(|| Span::synthetic(v.proc_name.clone())),
+        },
+        EvalError::HostLinearityViolation { extern_name, .. }
+        | EvalError::HostTypeMismatch { extern_name, .. } => artifact
+            .extern_spans
+            .get(extern_name)
+            .cloned()
+            .unwrap_or_else(|| Span::synthetic(extern_name.clone())),
+        _ => Span::synthetic("<ffi>".to_string()),
+    }
 }
 
 fn execute_parsed_command(
     cmd: ParsedCommand,
     entry_id: &str,
     loader: &dyn SourceLoader,
+    host: &mut HostRegistry,
 ) -> CliOutcome {
     match cmd {
         ParsedCommand::Check { diag_fmt, .. } => {
@@ -370,11 +410,11 @@ fn execute_parsed_command(
 
             // Stage 5.5 (`specs/007-host-ffi.md` §2.1 & `NEG-01`): reject unbound custom externs
             // with structured `E-FFI-UNBOUND-EXTERN` diagnostic (exit code `1`) before step `0`.
-            if let Err(diags) = validate_host_bindings(&artifact, &HostRegistry::empty()) {
+            if let Err(diags) = validate_host_bindings(&artifact, host) {
                 return CliOutcome::diagnostics(diags, diag_fmt);
             }
 
-            match run_proc(&artifact, &canon_entry, rt_args, DEFAULT_STEP_BUDGET) {
+            match run_proc_with_host(&artifact, &canon_entry, rt_args, DEFAULT_STEP_BUDGET, host) {
                 Ok((outs, trace)) => {
                     let out_strs: Vec<String> = outs.iter().map(format_rtval).collect();
                     let body = format!(
@@ -387,9 +427,15 @@ fn execute_parsed_command(
                     );
                     CliOutcome::ok(body)
                 }
-                Err(eval_err) => CliOutcome::cli_error(format!(
-                    "runtime execution of `{entry}` failed: {eval_err}"
-                )),
+                Err(eval_err) => {
+                    let sp = ffi_eval_span(&artifact, &eval_err);
+                    if let Some(diag) = eval_err.to_ffi_diagnostic(sp) {
+                        return CliOutcome::diagnostics(vec![diag], diag_fmt);
+                    }
+                    CliOutcome::cli_error(format!(
+                        "runtime execution of `{entry}` failed: {eval_err}"
+                    ))
+                }
             }
         }
 
@@ -405,7 +451,7 @@ fn execute_parsed_command(
                     Err(diags) => return CliOutcome::diagnostics(diags, diag_fmt),
                 };
 
-            if let Err(diags) = validate_host_bindings(&artifact, &HostRegistry::empty()) {
+            if let Err(diags) = validate_host_bindings(&artifact, host) {
                 return CliOutcome::diagnostics(diags, diag_fmt);
             }
 
@@ -433,9 +479,16 @@ fn execute_parsed_command(
                 vec![(Tag::ORIGIN, initial_ext_inputs)]
             };
 
-            let trace = match sim.run_timed(stimuli) {
+            let trace = match sim.run_timed_with_host(stimuli, host) {
                 Ok(t) => t,
                 Err(e) => {
+                    let sp = match &e {
+                        ReactorSimError::Eval { source, .. } => ffi_eval_span(&artifact, source),
+                        _ => Span::synthetic(reactor.clone()),
+                    };
+                    if let Some(diag) = e.to_ffi_diagnostic(sp) {
+                        return CliOutcome::diagnostics(vec![diag], diag_fmt);
+                    }
                     return CliOutcome::cli_error(format!(
                         "simulation of reactor `{reactor}` aborted: {e}"
                     ));
@@ -1010,6 +1063,7 @@ reactor RetryWorker {
   state attempts : Int = 0;
   output done    : Int;
   logical action retry : Buf [min_delay: 0, min_spacing: 0, policy: Defer];
+  decreases 3 - attempts;
 
   reaction boot priority 1 (
     state:    attempts : Int / Int,
@@ -1190,7 +1244,14 @@ reactor BadBroadcast {
             "OK: verified conservation.lam (3 proc(s), 3 reactor(s))\n"
         );
 
-        // POS-04: `laminar run retry_worker.lam --reactor RetryWorker --steps 5`
+        // POS-04: `laminar verify retry_worker.lam` & `laminar run retry_worker.lam --reactor RetryWorker`
+        let ver_04 = exec_mem(&["verify", "retry_worker.lam"]);
+        assert_eq!(ver_04.exit_code, 0);
+        assert_eq!(
+            ver_04.stdout,
+            "OK: verified retry_worker.lam (3 proc(s), 1 reactor(s))\n"
+        );
+
         let run_04 = exec_mem(&[
             "run",
             "retry_worker.lam",
@@ -1449,5 +1510,223 @@ proc send_empty() -> 1 {
         assert_eq!(run_ext.exit_code, 1, "{run_ext:?}");
         assert!(run_ext.stderr.is_empty());
         assert!(run_ext.stdout.starts_with("{\"code\":\"E-FFI-UNBOUND-EXTERN\""));
+    }
+
+    #[test]
+    fn spec_008_009_010_cli_host_monitors_slice_bytes_and_zeno_check_vs_verify() {
+        use laminar_core::PlainType;
+        use laminar_lpvm::{frozen_bytes_type, ExternSig, HostPurity, HostRegistry, RtVal};
+
+        let virtual_fs = BTreeMap::from([
+            (
+                "bad_scalar_return.lam",
+                "\
+extern proc read_u16_be(pkt: !Bytes, off: Int) -> Int
+  requires 0 <= off && off + 2 <= len(pkt)
+  ensures  0 <= result && result <= 65535;
+
+requires 0 <= off && off + 2 <= len(pkt)
+proc decode_port(pkt: !Bytes, off: Int) -> Int {
+  let port = read_u16_be(pkt, off);
+  assert 0 <= port;
+  port
+}
+",
+            ),
+            (
+                "strip_header.lam",
+                "\
+extern proc len_bytes(s: !Bytes) -> Int;
+extern proc eq_bytes(a: !Bytes, b: !Bytes) -> Bool;
+extern proc slice_bytes(s: !Bytes, off: Int, n: Int) -> !Bytes;
+
+ensures 0 <= len(result) && len(result) <= len(pkt)
+proc strip_lam_header(pkt: !Bytes) -> !Bytes {
+  if len_bytes(pkt) < 4 {
+    b\"\"
+  } else {
+    let hdr = slice_bytes(pkt, 0, 4);
+    assert len_bytes(hdr) == 4;
+    if eq_bytes(hdr, b\"LAM\\x01\") {
+      let plen = len_bytes(pkt);
+      let body = slice_bytes(pkt, 4, plen - 4);
+      assert len_bytes(body) == plen - 4;
+      body
+    } else {
+      b\"\"
+    }
+  }
+}
+",
+            ),
+            (
+                "bad_eq_converse.lam",
+                "\
+extern proc len_bytes(s: !Bytes) -> Int;
+extern proc eq_bytes(a: !Bytes, b: !Bytes) -> Bool;
+
+proc reject_eq_converse(pkt: !Bytes) -> Int {
+  if eq_bytes(pkt, b\"LAM\\x01\") {
+    1
+  } else {
+    assert len_bytes(pkt) != 4;
+    0
+  }
+}
+",
+            ),
+            (
+                "retry_unannotated.lam",
+                "\
+extern proc alloc_buf(seed: Int) -> Buf;
+extern proc append_int(b: Buf / Buf, x: Int) -> 1;
+extern proc checksum_and_free(b: Buf) -> Int;
+
+reactor RetryWorker {
+  state attempts : Int = 0;
+  output done    : Int;
+  logical action retry : Buf [min_delay: 0, min_spacing: 0, policy: Defer];
+
+  reaction boot priority 1 (
+    state:    attempts : Int / Int,
+    triggers: (startup),
+    actions:  (retry : ActCap(Buf))
+  ) -> 1 {
+    ~attempts := 1;
+    schedule(~retry, 0, alloc_buf(10));
+  }
+
+  reaction step priority 2 (
+    state:    attempts : Int / Int,
+    triggers: (b : retry),
+    effects:  (done : OutShare(Int)),
+    actions:  (retry : ActCap(Buf))
+  ) -> 1 {
+    append_int(~b, attempts);
+    if attempts >= 3 {
+      set(~done, checksum_and_free(b));
+    } else {
+      ~attempts := attempts + 1;
+      schedule(~retry, 0, b);
+    }
+  }
+}
+",
+            ),
+        ]);
+
+        let load_v = |p: &str| {
+            virtual_fs
+                .get(p)
+                .map(|s| (*s).to_string())
+                .ok_or_else(|| format!("missing virtual file `{p}`"))
+        };
+
+        // 1. Spec 008 NEG-01: `laminar run` with faulty host callback emits `E-FFI-CONTRACT-VIOLATION`
+        //    with exit code `1` on `stdout` in both `text` and `json` modes!
+        let mut bad_host = HostRegistry::new();
+        bad_host
+            .register_raw(
+                ExternSig::new(
+                    "read_u16_be",
+                    vec![frozen_bytes_type(), PlainType::int()],
+                    vec![PlainType::int()],
+                ),
+                HostPurity::EffectRoot,
+                |_ctx, _args| Ok(vec![RtVal::Int(-1)]),
+            )
+            .expect("register bad read_u16_be");
+
+        let mon_txt = super::run_cli_with_host(
+            [
+                "run",
+                "bad_scalar_return.lam",
+                "--entry",
+                "decode_port",
+                "--arg",
+                "b\"\\x01\\xbb\"",
+                "--arg",
+                "0",
+            ],
+            load_v,
+            &mut bad_host,
+        );
+        assert_eq!(mon_txt.exit_code, 1, "{mon_txt:?}");
+        assert!(mon_txt.stderr.is_empty());
+        assert!(mon_txt
+            .stdout
+            .starts_with("FAIL [E-FFI-CONTRACT-VIOLATION] bad_scalar_return.lam:1:1"));
+
+        let mon_json = super::run_cli_with_host(
+            [
+                "run",
+                "bad_scalar_return.lam",
+                "--entry",
+                "decode_port",
+                "--arg",
+                "b\"\\x01\\xbb\"",
+                "--arg",
+                "0",
+                "--diagnostics=json",
+            ],
+            load_v,
+            &mut bad_host,
+        );
+        assert_eq!(mon_json.exit_code, 1);
+        assert!(mon_json.stderr.is_empty());
+        assert!(mon_json
+            .stdout
+            .starts_with("{\"code\":\"E-FFI-CONTRACT-VIOLATION\",\"location\":{\"file\":\"bad_scalar_return.lam\",\"start_line\":1,\"start_col\":1"));
+
+        // 2. Spec 009 POS-01 & NEG-03: `strip_header.lam` and `bad_eq_converse.lam`
+        let ver_strip = run_cli(["verify", "strip_header.lam"], load_v);
+        assert_eq!(ver_strip.exit_code, 0, "{ver_strip:?}");
+
+        let run_strip = run_cli(
+            [
+                "run",
+                "strip_header.lam",
+                "--entry",
+                "strip_lam_header",
+                "--arg",
+                "b\"LAM\\x01\\xde\\xad\"",
+            ],
+            load_v,
+        );
+        assert_eq!(run_strip.exit_code, 0, "{run_strip:?}");
+        assert!(run_strip.stdout.contains("outputs = [b\"\\xde\\xad\"]"));
+
+        let chk_conv = run_cli(["check", "bad_eq_converse.lam"], load_v);
+        assert_eq!(chk_conv.exit_code, 0);
+        let ver_conv = run_cli(["verify", "bad_eq_converse.lam", "--diagnostics=json"], load_v);
+        assert_eq!(ver_conv.exit_code, 1);
+        assert!(ver_conv.stdout.starts_with("{\"code\":\"E-VERIFY-UNPROVEN-ASSERT\""));
+
+        // 3. Spec 010 NEG-01: `laminar check` accepts unannotated zero-delay cycle (`0`),
+        //    while `laminar verify` and `laminar run` reject it with `E-VERIFY-ZENO-MICROSTEP` (`1`)!
+        let chk_zeno = run_cli(["check", "retry_unannotated.lam"], load_v);
+        assert_eq!(chk_zeno.exit_code, 0, "{chk_zeno:?}");
+        assert_eq!(chk_zeno.stdout, "OK: checked retry_unannotated.lam\n");
+
+        let ver_zeno = run_cli(["verify", "retry_unannotated.lam"], load_v);
+        assert_eq!(ver_zeno.exit_code, 1);
+        assert!(ver_zeno
+            .stdout
+            .starts_with("FAIL [E-VERIFY-ZENO-MICROSTEP] retry_unannotated.lam:5:1"));
+
+        let run_zeno = run_cli(
+            [
+                "run",
+                "retry_unannotated.lam",
+                "--reactor",
+                "RetryWorker",
+                "--diagnostics=json",
+            ],
+            load_v,
+        );
+        assert_eq!(run_zeno.exit_code, 1);
+        assert!(run_zeno
+            .stdout
+            .starts_with("{\"code\":\"E-VERIFY-ZENO-MICROSTEP\""));
     }
 }

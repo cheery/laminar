@@ -12,6 +12,7 @@ reactor RetryWorker {
   state attempts : Int = 0;
   output done    : Int;
   logical action retry : Buf [min_delay: 0, min_spacing: 0, policy: Defer];
+  decreases 3 - attempts;
 
   reaction boot priority 1 (
     state:    attempts : Int / Int,
@@ -161,6 +162,79 @@ proc inspect_pkt(pkt: !Bytes) -> Int {
     assert!(String::from_utf8(pkg_run.stdout)
         .unwrap()
         .contains("outputs = [7]"));
+
+    // 5. Horizon-3 subprocess checks: `laminar verify retry_worker.lam` (`0`),
+    //    unannotated Zeno `check` (`0`) vs `verify` (`1`, `E-VERIFY-ZENO-MICROSTEP`),
+    //    and `slice_bytes` + `eq_bytes` subprocess execution (`0`)!
+    let ver_ok = Command::new(bin)
+        .args(["verify", valid_path.to_str().unwrap()])
+        .output()
+        .expect("spawn laminar verify retry_worker");
+    assert_eq!(ver_ok.status.code(), Some(0));
+    assert!(String::from_utf8(ver_ok.stdout)
+        .unwrap()
+        .starts_with("OK: verified "));
+
+    let unannot_path = tmp_dir.join("retry_unannotated.lam");
+    fs::write(
+        &unannot_path,
+        RETRY_WORKER_SRC.replace("  decreases 3 - attempts;\n", ""),
+    )
+    .unwrap();
+    let chk_unannot = Command::new(bin)
+        .args(["check", unannot_path.to_str().unwrap()])
+        .output()
+        .expect("spawn laminar check retry_unannotated");
+    assert_eq!(chk_unannot.status.code(), Some(0));
+
+    let ver_unannot = Command::new(bin)
+        .args(["verify", unannot_path.to_str().unwrap()])
+        .output()
+        .expect("spawn laminar verify retry_unannotated");
+    assert_eq!(ver_unannot.status.code(), Some(1));
+    assert!(String::from_utf8(ver_unannot.stdout)
+        .unwrap()
+        .contains("E-VERIFY-ZENO-MICROSTEP"));
+
+    let slice_path = tmp_dir.join("strip_hdr.lam");
+    fs::write(
+        &slice_path,
+        "\
+extern proc len_bytes(s: !Bytes) -> Int;
+extern proc eq_bytes(a: !Bytes, b: !Bytes) -> Bool;
+extern proc slice_bytes(s: !Bytes, off: Int, n: Int) -> !Bytes;
+
+ensures 0 <= len(result) && len(result) <= len(pkt)
+proc strip_lam_header(pkt: !Bytes) -> !Bytes {
+  if len_bytes(pkt) < 4 {
+    b\"\"
+  } else {
+    let hdr = slice_bytes(pkt, 0, 4);
+    if eq_bytes(hdr, b\"LAM\\x01\") {
+      slice_bytes(pkt, 4, len_bytes(pkt) - 4)
+    } else {
+      b\"\"
+    }
+  }
+}
+",
+    )
+    .unwrap();
+    let slice_run = Command::new(bin)
+        .args([
+            "run",
+            slice_path.to_str().unwrap(),
+            "--entry",
+            "strip_lam_header",
+            "--arg",
+            "b\"LAM\\x01\\xde\\xad\"",
+        ])
+        .output()
+        .expect("spawn slice_bytes laminar run");
+    assert_eq!(slice_run.status.code(), Some(0));
+    assert!(String::from_utf8(slice_run.stdout)
+        .unwrap()
+        .contains("outputs = [b\"\\xde\\xad\"]"));
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }

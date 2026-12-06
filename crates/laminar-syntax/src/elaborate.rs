@@ -13,7 +13,10 @@ use laminar_flow::{
     LensExprKind, ProcParam,
 };
 use laminar_lpvm::RtVal;
-use laminar_pipeline::{bridge::canonicalize_flow_lpvm, CompiledArtifact, ProgramUnit};
+use laminar_pipeline::{
+    bridge::{canonicalize_flow_lpvm, inline_nonrecursive_helpers_into},
+    CompiledArtifact, ProgramUnit,
+};
 use laminar_reactor::{
     actq_type, flatten_hierarchy, maybe_type, AccessKind, ActionCapBinding, EffectBinding,
     FlattenedHierarchy, InstanceId, PortRef, ReactionBlock, ReactionBody, ReactionDecl, ReactionOp,
@@ -352,7 +355,7 @@ pub(crate) fn elaborate_linked_surface(
         lowered_reactors.push(ReactorDecl {
             name: r_surf.name.clone(),
             state: state_decl,
-            decreases: None,
+            decreases: r_surf.decreases.clone(),
             inputs: r_surf.inputs.clone(),
             outputs: r_surf.outputs.clone(),
             actions: r_surf.actions.clone(),
@@ -1084,6 +1087,11 @@ fn elaborate_reaction(
     let temp_flow = FlowModule::new(temp_externs, vec![synth_proc]);
     let mut lowered_lpvm = laminar_flow::compile_module(&temp_flow)?;
     canonicalize_flow_lpvm(&temp_flow, &mut lowered_lpvm);
+    inline_nonrecursive_helpers_into(
+        &mut lowered_lpvm,
+        &synth_name,
+        &format!("{synth_name}_branch_"),
+    );
 
     let main_proc = lowered_lpvm
         .procs

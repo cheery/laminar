@@ -1563,6 +1563,7 @@ impl ProcVerifyWalker<'_, '_> {
             if psi.has_var(&def.name) {
                 psi.forget_var(&def.name);
             }
+            self.lin_defs.remove(&def.name);
             seed_reg_axioms(psi, def);
         }
 
@@ -1581,6 +1582,9 @@ impl ProcVerifyWalker<'_, '_> {
             } => {
                 self.apply_prim_post(op, inputs, outputs, psi);
                 self.record_goal_provenance(op, inputs, outputs);
+                if outputs.len() == 1 {
+                    self.propagate_parallel_linear_diffs(&outputs[0].name, psi);
+                }
             }
             LpvmGoal::Call {
                 callee,
@@ -1593,6 +1597,9 @@ impl ProcVerifyWalker<'_, '_> {
                     self.apply_prim_post(callee, inputs, outputs, psi);
                 }
                 self.record_goal_provenance(callee, inputs, outputs);
+                if outputs.len() == 1 {
+                    self.propagate_parallel_linear_diffs(&outputs[0].name, psi);
+                }
             }
             LpvmGoal::InspectTag { tag_out, .. } => {
                 psi.add_var_ge(&tag_out.name, 0);
@@ -2008,6 +2015,86 @@ impl ProcVerifyWalker<'_, '_> {
             }
         }
         val
+    }
+
+    /// Propagates exact 2-variable difference bounds across parallel `add_int` / `sub_int`
+    /// definitions along the current single-assignment path (`(x1 + y1) - (x2 + y2) =
+    /// (x1 - x2) + (y1 - y2)`), discharging symbolic multicast conservation invariants such as
+    /// `PacketRouter` (`specs/009-bytes-slicing.md` `POS-04`).
+    fn propagate_parallel_linear_diffs(&self, new_reg: &str, psi: &mut OctDomain) {
+        if psi.is_bot() {
+            return;
+        }
+        let Some(new_def) = self.lin_defs.get(new_reg).cloned() else {
+            return;
+        };
+        match new_def {
+            LinDef::Add(raw_a2, raw_b2) => {
+                let a2 = self.resolve_copy_val(raw_a2);
+                let b2 = self.resolve_copy_val(raw_b2);
+                let peers: Vec<(String, LpvmVal, LpvmVal)> = self
+                    .lin_defs
+                    .iter()
+                    .filter_map(|(k, d)| {
+                        if k == new_reg {
+                            return None;
+                        }
+                        match d {
+                            LinDef::Add(a1, b1) => Some((
+                                k.clone(),
+                                self.resolve_copy_val(a1.clone()),
+                                self.resolve_copy_val(b1.clone()),
+                            )),
+                            _ => None,
+                        }
+                    })
+                    .collect();
+                for (prev_reg, a1, b1) in peers {
+                    for (x1, x2, y1, y2) in [(&a1, &a2, &b1, &b2), (&a1, &b2, &b1, &a2)] {
+                        let (la, ua) = val_diff_bounds(x1, x2, psi);
+                        let (lb, ub) = val_diff_bounds(y1, y2, psi);
+                        if let (Some(u1), Some(u2)) = (ua, ub) {
+                            psi.add_diff_le(&prev_reg, new_reg, u1 + u2);
+                        }
+                        if let (Some(l1), Some(l2)) = (la, lb) {
+                            psi.add_diff_le(new_reg, &prev_reg, -(l1 + l2));
+                        }
+                    }
+                }
+            }
+            LinDef::Sub(raw_a2, raw_b2) => {
+                let a2 = self.resolve_copy_val(raw_a2);
+                let b2 = self.resolve_copy_val(raw_b2);
+                let peers: Vec<(String, LpvmVal, LpvmVal)> = self
+                    .lin_defs
+                    .iter()
+                    .filter_map(|(k, d)| {
+                        if k == new_reg {
+                            return None;
+                        }
+                        match d {
+                            LinDef::Sub(a1, b1) => Some((
+                                k.clone(),
+                                self.resolve_copy_val(a1.clone()),
+                                self.resolve_copy_val(b1.clone()),
+                            )),
+                            _ => None,
+                        }
+                    })
+                    .collect();
+                for (prev_reg, a1, b1) in peers {
+                    let (la, ua) = val_diff_bounds(&a1, &a2, psi);
+                    let (lb, ub) = val_diff_bounds(&b2, &b1, psi);
+                    if let (Some(u1), Some(u2)) = (ua, ub) {
+                        psi.add_diff_le(&prev_reg, new_reg, u1 + u2);
+                    }
+                    if let (Some(l1), Some(l2)) = (la, lb) {
+                        psi.add_diff_le(new_reg, &prev_reg, -(l1 + l2));
+                    }
+                }
+            }
+            LinDef::Copy(_) => {}
+        }
     }
 
     fn singleton_val(&self, val: &LpvmVal, psi: &OctDomain) -> Option<i128> {
@@ -3183,6 +3270,25 @@ fn val_bounds(val: &LpvmVal, psi: &OctDomain) -> (Option<i128>, Option<i128>) {
     }
 }
 
+fn val_diff_bounds(lhs: &LpvmVal, rhs: &LpvmVal, psi: &OctDomain) -> (Option<i128>, Option<i128>) {
+    match (lhs, rhs) {
+        (LpvmVal::Reg(a), LpvmVal::Reg(b)) => psi.diff_bounds(a, b),
+        _ => {
+            let (l1, u1) = val_bounds(lhs, psi);
+            let (l2, u2) = val_bounds(rhs, psi);
+            let lo = match (l1, u2) {
+                (Some(a), Some(b)) => Some(a - b),
+                _ => None,
+            };
+            let hi = match (u1, l2) {
+                (Some(a), Some(b)) => Some(a - b),
+                _ => None,
+            };
+            (lo, hi)
+        }
+    }
+}
+
 fn subst_rel_atom(
     atom: &RelAtom,
     formal_in: &[String],
@@ -3324,50 +3430,85 @@ fn instantiate_proc_summary(
         return OctDomain::bot();
     }
     let mut inst = summary.clone();
-    let mut rename_map = BTreeMap::new();
+    let base_vars: Vec<String> = inst.vars().to_vec();
 
-    for (formal, actual) in callee_proc.inputs.iter().zip(actual_in.iter()) {
+    // Stage formal inputs and outputs into disjoint `__fin_{i}` / `__fout_{j}` variables
+    // BEFORE binding literals or actual registers (`BUG-008`: preserves pass-through
+    // `formal_in == formal_out` identities such as `_id_Int(v_0 ; v_0)` and aliased
+    // caller arguments `f(x_0, x_0)`).
+    for (i, formal) in callee_proc.inputs.iter().enumerate() {
+        equate_formal_to_staging(&mut inst, &base_vars, &formal.name, &format!("__fin_{i}"));
+    }
+    for (j, formal) in callee_proc.outputs.iter().enumerate() {
+        equate_formal_to_staging(&mut inst, &base_vars, &formal.name, &format!("__fout_{j}"));
+    }
+
+    let mut keep_actual = BTreeSet::new();
+
+    for (i, actual) in actual_in.iter().enumerate() {
+        let fin = format!("__fin_{i}");
         match actual {
             LpvmVal::IntLit(c) => {
-                inst.add_var_eq(&formal.name, i128::from(*c));
-                inst.forget_var(&formal.name);
+                inst.add_var_eq(&fin, i128::from(*c));
             }
             LpvmVal::BoolLit(b) => {
-                inst.add_var_eq(&formal.name, i128::from(*b));
-                inst.forget_var(&formal.name);
+                inst.add_var_eq(&fin, i128::from(*b));
             }
             LpvmVal::Bytes(lit) => {
-                let len_formal = format!("len({})", formal.name);
                 let k = i128::try_from(lit.len()).unwrap_or(i128::from(i64::MAX));
-                inst.add_var_eq(&len_formal, k);
-                inst.forget_var(&len_formal);
-                inst.forget_var(&formal.name);
+                inst.add_var_eq(&format!("len({fin})"), k);
             }
             LpvmVal::Reg(act_reg) => {
-                rename_reg_and_measures(&inst, &formal.name, act_reg, &mut rename_map);
+                bind_staging_to_actual(&mut inst, &fin, act_reg, &mut keep_actual);
             }
         }
     }
 
-    for (formal, actual) in callee_proc.outputs.iter().zip(actual_out.iter()) {
-        rename_reg_and_measures(&inst, &formal.name, &actual.name, &mut rename_map);
+    for (j, actual) in actual_out.iter().enumerate() {
+        let fout = format!("__fout_{j}");
+        bind_staging_to_actual(&mut inst, &fout, &actual.name, &mut keep_actual);
     }
 
-    inst.rename_vars(&rename_map);
+    inst.retain_vars(&keep_actual);
     inst
 }
 
-fn rename_reg_and_measures(
-    oct: &OctDomain,
-    from: &str,
-    to: &str,
-    rename_map: &mut BTreeMap<String, String>,
+fn equate_formal_to_staging(
+    oct: &mut OctDomain,
+    base_vars: &[String],
+    formal_name: &str,
+    staging: &str,
 ) {
-    rename_map.insert(from.to_string(), to.to_string());
-    let suffix = format!("({})", from);
-    for v in oct.vars() {
+    if oct.has_var(formal_name) {
+        oct.add_diff_eq(staging, formal_name, 0);
+    }
+    let suffix = format!("({formal_name})");
+    for v in base_vars {
         if let Some(prefix) = v.strip_suffix(&suffix) {
-            rename_map.insert(v.clone(), format!("{}({})", prefix, to));
+            oct.add_diff_eq(&format!("{prefix}({staging})"), v, 0);
         }
+    }
+}
+
+fn bind_staging_to_actual(
+    oct: &mut OctDomain,
+    staging: &str,
+    act_reg: &str,
+    keep_actual: &mut BTreeSet<String>,
+) {
+    if oct.has_var(staging) {
+        oct.add_diff_eq(act_reg, staging, 0);
+        keep_actual.insert(act_reg.to_string());
+    }
+    let suffix = format!("({staging})");
+    let meas_matches: Vec<String> = oct
+        .vars()
+        .iter()
+        .filter_map(|v| v.strip_suffix(&suffix).map(str::to_string))
+        .collect();
+    for prefix in meas_matches {
+        let act_meas = format!("{prefix}({act_reg})");
+        oct.add_diff_eq(&act_meas, &format!("{prefix}({staging})"), 0);
+        keep_actual.insert(act_meas);
     }
 }

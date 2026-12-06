@@ -12,24 +12,12 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Ready
 
-### C-028: Wire `CompiledArtifact` foreign contract monitors (fixing `BUG-006`), `slice_bytes`, and `_zeno_step_<root>` verification across `crates/laminar-pipeline/`
-
-- **depends_on**: C-025, C-026, C-027
-- **owns**: crates/laminar-pipeline/
-- **because**: Connects `laminar-lpvm`, `laminar-verify`, and `laminar-reactor` Horizon-3 features end-to-end through `compile_and_verify`, `run_proc_with_host`, and `ReactorSim`, while fixing `BUG-006` parameter shadowing in `resolve_contracts_for_proc`.
-- **postcondition**: End-to-end pipeline tests for `E-FFI-CONTRACT-VIOLATION`, `BUG-006`, `slice_bytes` + `eq_bytes`, and Zeno microstep bounds pass in `crates/laminar-pipeline/`.
-- **verify**: `cargo test --offline -p laminar-pipeline && ./gate`
-
-### C-029: Implement `.lam` `reactor` `decreases` syntax/elaboration, CLI Horizon-3 diagnostics, and `T03` graduation across `crates/laminar-syntax/` and `crates/laminar-cli/`
-
-- **depends_on**: C-028
-- **owns**: crates/laminar-syntax/, crates/laminar-cli/
-- **because**: Exposes `specs/008-host-contract-monitors.md`, `specs/009-bytes-slicing.md`, and `specs/010-reactor-zeno-bounds.md` in `.lam` surface syntax and `laminar` CLI (`POS-04` `RetryWorker` Zeno proof) so `T03` graduates into executable compiler checks (`DEC-002`).
-- **postcondition**: Surface/CLI e2e suites pass for all `008`–`010` positive and negative cases across the workspace.
-- **verify**: `cargo test --offline && ./gate`
+_Empty — all Horizon-1, Horizon-2, and Horizon-3 cards completed (`161/161` workspace tests passing)._
 
 ## Done
 
+- `C-029`: Implement `.lam` `reactor` `decreases` syntax/elaboration, CLI Horizon-3 diagnostics (`E-FFI-CONTRACT-VIOLATION`, `E-VERIFY-ZENO-MICROSTEP`), and `T03` graduation across `crates/laminar-syntax/` and `crates/laminar-cli/` (`18/18` syntax + `6/6` CLI tests, `2026-12-06`).
+- `C-028`: Wire `CompiledArtifact` foreign contract monitors (fixing `BUG-006`), `slice_bytes`, and `_zeno_step_<root>` verification across `crates/laminar-pipeline/` (`19/19` tests, `2026-12-06`).
 - `C-027`: Implement `crates/laminar-reactor/` zero-delay logical action graph (`G_0`) Tarjan SCC analysis, lowest-governing-ancestor `ReactorDecl::decreases` resolution, and forward-closed sink cones `C*` (`30/30` tests, `2026-12-06`).
 - `C-026`: Implement `crates/laminar-verify/` 4-case `slice_bytes` `Oct_≠` bounds (`LinDef`), asymmetric `eq_bytes` branch length refinement (`EqBytesWitness`), and Zeno variant verifier (`E-VERIFY-ZENO-MICROSTEP`, `34/34` tests, `2026-12-06`).
 - `C-025`: Implement `crates/laminar-lpvm/` `O(1)` `Arc<[i64]>` `BytesView` (`slice_bytes`) and Layer-3 `PreCallSnapshot` / `i128` host `ensures` contract monitors (`E-FFI-CONTRACT-VIOLATION`, `19/19` tests, `2026-12-06`).

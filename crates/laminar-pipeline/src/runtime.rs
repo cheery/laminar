@@ -8,8 +8,9 @@ use std::fmt;
 
 use laminar_core::{Diagnostic, PlainType, ScalarType, Span};
 use laminar_lpvm::{
-    eval_proc, eval_proc_in_state, eval_proc_with_host, extract_capabilities, val_matches_type,
-    EvalError, ExecState, ExecTrace, HostRegistry, ResTag, RtVal, ZipVal, E_FFI_INVALID_INGRESS,
+    eval_proc, eval_proc_in_state_with_contracts, eval_proc_with_host_contracts,
+    extract_capabilities, val_matches_type, ContractCheckMode, EvalError, ExecState, ExecTrace,
+    HostRegistry, ResTag, RtVal, ZipVal, E_FFI_INVALID_INGRESS,
 };
 use laminar_reactor::{
     clamp_physical_floor, ActionNodeId, ActionOrigin, EventQueue, InstanceId, PortNodeId,
@@ -40,7 +41,9 @@ pub fn run_proc(
 }
 
 /// Evaluates `entry(args)` deterministically in `artifact.lpvm` with capability-safe
-/// host `extern proc` bindings from `host` (`specs/007-host-ffi.md` §2).
+/// host `extern proc` bindings from `host` and automatic Layer-3 contract monitoring
+/// (`EnsuresOnly` when `artifact.verify_horn`, `RequiresAndEnsures` when unverified,
+/// or `Disabled` if explicitly set on `host`; `specs/008-host-contract-monitors.md` §2.3).
 pub fn run_proc_with_host(
     artifact: &CompiledArtifact,
     entry: &str,
@@ -48,7 +51,40 @@ pub fn run_proc_with_host(
     step_budget: usize,
     host: &mut HostRegistry,
 ) -> Result<(Vec<RtVal>, ExecTrace), EvalError> {
-    eval_proc_with_host(&artifact.lpvm, entry, args, step_budget, host)
+    let mode = effective_artifact_contract_mode(artifact, Some(host));
+    run_proc_with_host_mode(artifact, entry, args, step_budget, host, mode)
+}
+
+/// Evaluates `entry(args)` in `artifact.lpvm` with `host` bindings and an explicit
+/// Layer-3 [`ContractCheckMode`] override (`specs/008-host-contract-monitors.md` §2.3).
+pub fn run_proc_with_host_mode(
+    artifact: &CompiledArtifact,
+    entry: &str,
+    args: Vec<RtVal>,
+    step_budget: usize,
+    host: &mut HostRegistry,
+    mode: ContractCheckMode,
+) -> Result<(Vec<RtVal>, ExecTrace), EvalError> {
+    eval_proc_with_host_contracts(
+        &artifact.lpvm,
+        entry,
+        args,
+        step_budget,
+        host,
+        &artifact.extern_contracts,
+        mode,
+    )
+}
+
+fn effective_artifact_contract_mode(
+    artifact: &CompiledArtifact,
+    host: Option<&HostRegistry>,
+) -> ContractCheckMode {
+    if host.is_some_and(|h| h.contract_mode() == ContractCheckMode::Disabled) {
+        ContractCheckMode::Disabled
+    } else {
+        artifact.default_contract_mode()
+    }
 }
 
 /// Constructs an `Absent` port stimulus (`inl(()) : 1 ⊕ A`).
@@ -307,6 +343,16 @@ impl fmt::Display for ReactorSimError {
 }
 
 impl std::error::Error for ReactorSimError {}
+
+impl ReactorSimError {
+    /// Renders underlying host-boundary `EvalError` faults (`E-FFI-*`) into structured [`Diagnostic`]s.
+    pub fn to_ffi_diagnostic(&self, span: Span) -> Option<Diagnostic> {
+        match self {
+            Self::Eval { source, .. } => source.to_ffi_diagnostic(span),
+            _ => None,
+        }
+    }
+}
 
 /// Post-tag snapshot recorded after executing a single superdense tag `g = (t, m)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1272,12 +1318,15 @@ impl<'a> ReactorSim<'a> {
             }
             (outs, trace)
         } else {
-            let outs = eval_proc_in_state(
+            let mode = effective_artifact_contract_mode(self.artifact, host.as_deref());
+            let outs = eval_proc_in_state_with_contracts(
                 &self.artifact.lpvm,
                 &self.abi.step_proc_name,
                 args,
                 &mut self.exec_state,
                 host,
+                &self.artifact.extern_contracts,
+                mode,
             )
             .map_err(|source| ReactorSimError::Eval { tag, source })?;
             let post_snap = self.exec_state.trace_snapshot();
@@ -1368,12 +1417,15 @@ impl<'a> ReactorSim<'a> {
             }
             args.extend(vec![port_absent(); self.abi.root_inputs.len()]);
 
-            let outs = eval_proc_in_state(
+            let mode = effective_artifact_contract_mode(self.artifact, Some(host));
+            let outs = eval_proc_in_state_with_contracts(
                 &self.artifact.lpvm,
                 &self.abi.step_proc_name,
                 args,
                 &mut self.exec_state,
                 Some(host),
+                &self.artifact.extern_contracts,
+                mode,
             )
             .map_err(|source| ReactorSimError::Eval { tag, source })?;
 
@@ -1449,12 +1501,15 @@ impl<'a> ReactorSim<'a> {
             args.push(RtVal::List(Vec::new()));
         }
 
-        let outs = eval_proc_in_state(
+        let mode = effective_artifact_contract_mode(self.artifact, host.as_deref());
+        let outs = eval_proc_in_state_with_contracts(
             &self.artifact.lpvm,
             &lc.proc_name,
             args,
             &mut self.exec_state,
             host,
+            &self.artifact.extern_contracts,
+            mode,
         )
         .map_err(|source| ReactorSimError::Eval { tag, source })?;
 

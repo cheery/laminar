@@ -15,6 +15,14 @@ Required template for each fault under `## Faults`:
 
 ## Faults
 
+### BUG-006: `resolve_contracts_for_proc` shadows parameters named `out` or `ret` with return slot `out_0`
+
+- **status**: open
+- **symptom**: In `.lam` procedures or `extern proc` declarations with a parameter named `out` or `ret` (e.g. `ensures result >= ret` on `proc dec_bad(ret: Int) -> Int { ret - 1 }`), Stage-3 contract resolution rewrites `ret` (and `out`) to the return register `out_0` instead of input `ret_0`, collapsing `result >= ret` to the vacuous tautology `out_0 >= out_0` and unsoundly accepting falsified postconditions.
+- **repro**: `cargo test --offline -p laminar-pipeline`
+- **root_cause**: `resolve_contracts_for_proc` (`crates/laminar-pipeline/src/bridge.rs`) pre-populates `alias_map` with internal fallback return aliases `"out"` and `"ret"` (and stem `"out"` from `out_0`) before binding declared `FlowProcDecl::params` via `or_insert_with`, allowing non-keyword return fallbacks to shadow user parameter names (`specs/008-host-contract-monitors.md` §2.1).
+- **regression_test**: pending
+
 ### BUG-005: `build_pipeline_prim_registry` classifies scalar-returning custom `extern proc`s as `Pure`
 
 - **status**: fixed

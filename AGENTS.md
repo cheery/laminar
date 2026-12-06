@@ -9,7 +9,7 @@ AI-written, machine-proven, human-audited language uniting Flow Typing, LPVM, an
 - `BOARD.md` — DAG Kanban (`depends_on` + disjoint `owns` footprints; `WIP <= 1` per worker).
 - `BUGS.md` — Fault address registry (`BUG-NNN` assigned *before* fixing; regression test required).
 - `JOURNAL.md` — Newest-first rolling handoff + 3-question artifact-backed Kaizen (`<= 10`).
-- `specs/` — Formal specs (`000`–`007`) with worked positive and negative repair diagnostics.
+- `specs/` — Formal specs (`000`–`010`) with worked positive and negative repair diagnostics.
 - `crates/` — 8 pure-`std` crates (`laminar-{core,lpvm,flow,verify,reactor,pipeline,syntax,cli}`).
 - `scripts/gate.py` & `scripts/test_gate.py` — Sub-second repository gates + gate unit tests.
 

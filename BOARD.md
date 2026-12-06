@@ -12,32 +12,51 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Ready
 
-### C-022: Specify runtime-monitored `extern proc` `ensures` contracts at the `HostCallCtx` boundary (`OQ-007-1`)
+### C-025: Implement `BytesView` zero-copy `slice_bytes` and Layer-3 `HostCallCtx` `ensures` contract monitors (`E-FFI-CONTRACT-VIOLATION`) in `crates/laminar-lpvm/`
 
-- **depends_on**: C-019, C-021
-- **owns**: specs/008-host-contract-monitors.md
-- **because**: Turns trusted `extern proc` `ensures` axioms (`BUG-003`) into nanosecond runtime-checked postconditions (`E-FFI-CONTRACT-VIOLATION`) without `unsafe` code (`OQ-007-1`).
-- **postcondition**: Complete `008` specification defining concrete `RelAtom` evaluation over `RtVal` scalars/measures and worked positive/negative repair diagnostics.
-- **verify**: `./gate`
+- **depends_on**: C-022, C-023
+- **owns**: crates/laminar-lpvm/
+- **because**: Enforces `specs/008-host-contract-monitors.md` foreign `RelAtom` postconditions over zero-copy `PreCallSnapshot` and `specs/009-bytes-slicing.md` `O(1)` `Arc<[i64]>` range views without `unsafe`.
+- **postcondition**: `slice_bytes`, `BytesView`, and `HostRegistry` / `invoke_host_checked` `E-FFI-CONTRACT-VIOLATION` unit tests pass in `crates/laminar-lpvm/` with zero clippy warnings.
+- **verify**: `cargo test --offline -p laminar-lpvm && ./gate`
 
-### C-023: Specify zero-copy `!Bytes` sub-slicing (`slice_bytes`) and `eq_bytes` branch length refinement (`OQ-006-3`, `OQ-006-4`)
+### C-026: Implement `slice_bytes` 3-measure `Oct_≠` bounds, `eq_bytes` guard length refinement, and Zeno variant checking (`E-VERIFY-ZENO-MICROSTEP`) in `crates/laminar-verify/`
 
-- **depends_on**: C-018, C-021
-- **owns**: specs/009-bytes-slicing.md
-- **because**: Enables zero-copy protocol payload forwarding after header stripping with static `Oct_≠` `len(result) == n` bounds (`OQ-006-3`, `OQ-006-4`).
-- **postcondition**: Complete `009` specification covering `slice_bytes` preconditions, `O(1)` shared range views, `eq_bytes` guard refinement, and worked positive/negative diagnostics.
-- **verify**: `./gate`
+- **depends_on**: C-023, C-024
+- **owns**: crates/laminar-verify/
+- **because**: Mechanizes `specs/009-bytes-slicing.md` (`Slice-Bound-Check`, `EqBytesWitness`) and `specs/010-reactor-zeno-bounds.md` (`Zeno-Bounded`, `Zeno-Strict`, `Zeno-NonIncrease`) in `Oct_≠`.
+- **postcondition**: Positive and negative `Oct_≠` unit tests for `slice_bytes`, `eq_bytes` refinement, and Zeno variant obligations pass in `crates/laminar-verify/`.
+- **verify**: `cargo test --offline -p laminar-verify && ./gate`
 
-### C-024: Specify cross-tag reactor ranking invariants (`decreases` on `Reactor⁰` state) to bound Zeno microsteps (`T03`)
+### C-027: Implement zero-delay logical action graph (`G_0`) SCC analysis and `ReactorDecl::decreases` metadata in `crates/laminar-reactor/`
 
-- **depends_on**: C-017, C-021
-- **owns**: specs/010-reactor-zeno-bounds.md
-- **because**: Discharges `T03` (Blind Spot 2 in `specs/004-surface-and-pipeline.md`) by proving `delay == 0` `logical action` chains terminate in finite microsteps via `Oct_≠` state variants.
-- **postcondition**: Complete `010` specification defining superdense microstep variant obligations on `step_tag` and worked positive/negative Zeno counterexamples.
-- **verify**: `./gate`
+- **depends_on**: C-024
+- **owns**: crates/laminar-reactor/
+- **because**: Identifies cyclic zero-delay, zero-spacing `logical action` SCCs and lowers pure-microstep verification metadata per `specs/010-reactor-zeno-bounds.md`.
+- **postcondition**: Acyclic fast-path (`min_delay >= 1`, `min_spacing >= 1`, DAG `G_0`) and cyclic `G_0` SCC unit tests pass in `crates/laminar-reactor/`.
+- **verify**: `cargo test --offline -p laminar-reactor && ./gate`
+
+### C-028: Wire `CompiledArtifact` foreign contract monitors (fixing `BUG-006`), `slice_bytes`, and `_zeno_step_<root>` verification across `crates/laminar-pipeline/`
+
+- **depends_on**: C-025, C-026, C-027
+- **owns**: crates/laminar-pipeline/
+- **because**: Connects `laminar-lpvm`, `laminar-verify`, and `laminar-reactor` Horizon-3 features end-to-end through `compile_and_verify`, `run_proc_with_host`, and `ReactorSim`, while fixing `BUG-006` parameter shadowing in `resolve_contracts_for_proc`.
+- **postcondition**: End-to-end pipeline tests for `E-FFI-CONTRACT-VIOLATION`, `BUG-006`, `slice_bytes` + `eq_bytes`, and Zeno microstep bounds pass in `crates/laminar-pipeline/`.
+- **verify**: `cargo test --offline -p laminar-pipeline && ./gate`
+
+### C-029: Implement `.lam` `reactor` `decreases` syntax/elaboration, CLI Horizon-3 diagnostics, and `T03` graduation across `crates/laminar-syntax/` and `crates/laminar-cli/`
+
+- **depends_on**: C-028
+- **owns**: crates/laminar-syntax/, crates/laminar-cli/
+- **because**: Exposes `specs/008-host-contract-monitors.md`, `specs/009-bytes-slicing.md`, and `specs/010-reactor-zeno-bounds.md` in `.lam` surface syntax and `laminar` CLI (`POS-04` `RetryWorker` Zeno proof) so `T03` graduates into executable compiler checks (`DEC-002`).
+- **postcondition**: Surface/CLI e2e suites pass for all `008`–`010` positive and negative cases across the workspace.
+- **verify**: `cargo test --offline && ./gate`
 
 ## Done
 
+- `C-024`: Specify cross-tag reactor ranking invariants (`decreases` on `Reactor⁰` state), zero-delay `G_0` cycle analysis, and `E-VERIFY-ZENO-MICROSTEP` in `specs/010-reactor-zeno-bounds.md` (`2026-12-06`).
+- `C-023`: Specify `O(1)` zero-copy `!Bytes` sub-slicing (`slice_bytes`, `BytesView`) and `eq_bytes` branch length refinement in `specs/009-bytes-slicing.md` (`2026-12-06`).
+- `C-022`: Specify Layer-3 runtime-monitored `extern proc` `ensures` contracts (`PreCallSnapshot`, `E-FFI-CONTRACT-VIOLATION`) in `specs/008-host-contract-monitors.md` (`2026-12-06`).
 - `C-021`: Implement `crates/laminar-cli/` `--package-root <dir>` multi-file driver, `--arg 'b"..."'` literal I/O, and Stage-5.5 `E-FFI-UNBOUND-EXTERN` CLI checks (`5/5` unit + binary e2e tests, `2026-12-06`).
 - `C-020`: Implement `crates/laminar-syntax/` 3-color DFS multi-file `.lam` loader (`G_mod`, `E-IMPORT-*`, `slug(stem)__name` linker), `b"..."` lexer (`E-LEX-*`), and contextual `ActionAttr` `capacity` parser (`16/16` tests, `2026-12-06`).
 - `C-019`: Implement `crates/laminar-pipeline/` `Extern-Effect-Default` (fixing `BUG-005`), `validate_host_bindings`, `ReactorSim::try_push_physical`, `_lifecycle_{startup,shutdown}_*` synthesis, and `ShutdownMode` drainage (`15/15` tests, `2026-12-06`).

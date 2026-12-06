@@ -12,6 +12,7 @@ name = "laminar"
 path = "src/main.rs"
 
 [dependencies]
+laminar-codegen = { path = "../laminar-codegen" }
 laminar-core = { path = "../laminar-core" }
 laminar-lpvm = { path = "../laminar-lpvm" }
 laminar-pipeline = { path = "../laminar-pipeline" }

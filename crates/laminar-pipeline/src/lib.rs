@@ -23,6 +23,9 @@ pub mod bridge;
 pub mod pipeline;
 pub mod runtime;
 
+pub use laminar_verify::{
+    GoalCoord, OverflowPolicy, OverflowSafeSet, VerifyConfig, VerifyReport, ERR_INT_OVERFLOW,
+};
 pub use pipeline::{
     compile_and_verify, render_diagnostics, validate_host_bindings, CompileOptions,
     CompiledArtifact, DiagnosticFormat, ProgramUnit, E_PIPELINE_INVALID_CONTRACT,
@@ -53,14 +56,14 @@ mod tests {
         CAUSALITY_CYCLE_CODE,
     };
     use laminar_verify::{
-        ERR_DIV_BY_ZERO, ERR_POSTCOND_UNMET, ERR_PRECOND_UNMET, ERR_UNPROVEN_ASSERT,
-        ERR_ZENO_MICROSTEP,
+        ERR_DIV_BY_ZERO, ERR_INT_OVERFLOW, ERR_POSTCOND_UNMET, ERR_PRECOND_UNMET,
+        ERR_UNPROVEN_ASSERT, ERR_ZENO_MICROSTEP,
     };
 
     use crate::{
         compile_and_verify, port_absent, port_present, port_present_unit, render_diagnostics,
-        run_proc, CompileOptions, DiagnosticFormat, ProgramUnit, ReactorSim, ReactorSimError,
-        DEFAULT_STEP_BUDGET,
+        run_proc, CompileOptions, DiagnosticFormat, GoalCoord, OverflowPolicy, OverflowSafeSet,
+        ProgramUnit, ReactorSim, ReactorSimError, DEFAULT_STEP_BUDGET,
     };
 
     fn pt(file: &str, line: u32, col: u32) -> Span {
@@ -4867,6 +4870,606 @@ mod tests {
             .expect_err("NEG-04 MultiSchedReset must fail Zeno-NonIncrease");
             assert_eq!(d4[0].code, ERR_ZENO_MICROSTEP);
             assert!(d4[0].violation.contains("(Zeno-NonIncrease)"));
+        }
+    }
+
+    // =========================================================================
+    // Specification 011 (`C-032`): Fixed-Width `i64` Overflow Verification &
+    // Post-DCE `OverflowSafeSet` Projection in `laminar-pipeline`
+    // =========================================================================
+
+    #[test]
+    fn spec_011_fixed_width_overflow_pos_01_through_04_and_goal_coord_stability() {
+        let f = "spec011_pos.lam";
+        let buf = PlainType::resource("Buf");
+        let bytes_ty = PlainType::shared(PlainType::resource("Bytes"));
+
+        // POS-01: `clamped_step` (`assert` erasure + `len_buf` DCE collapse + GoalCoord shift)
+        {
+            let externs = vec![
+                ExternProcDecl::plain(
+                    "len_buf",
+                    vec![ProcParam::borrow("b", buf.clone(), pt(f, 1, 21))],
+                    PlainType::int(),
+                    pt(f, 1, 1),
+                ),
+                ExternProcDecl::plain(
+                    "assert_lt",
+                    vec![
+                        ProcParam::value("a", PlainType::int(), pt(f, 2, 23)),
+                        ProcParam::value("b", PlainType::int(), pt(f, 2, 31)),
+                    ],
+                    PlainType::unit(),
+                    pt(f, 2, 1),
+                ),
+            ];
+            let clamped_step = FlowProcDecl::plain(
+                "clamped_step",
+                vec![
+                    ProcParam::borrow("b", buf.clone(), pt(f, 4, 19)),
+                    ProcParam::value("x", PlainType::int(), pt(f, 4, 34)),
+                    ProcParam::value("delta", PlainType::int(), pt(f, 4, 42)),
+                ],
+                PlainType::int(),
+                Expr::let_in(
+                    "n",
+                    Expr::call(
+                        "len_buf",
+                        vec![CallArg::Lens(LensExpr::var("b", pt(f, 5, 19)))],
+                        pt(f, 5, 11),
+                    ),
+                    Expr::let_in(
+                        "_",
+                        Expr::call(
+                            "assert_lt",
+                            vec![
+                                CallArg::Val(Expr::int(0, pt(f, 6, 13))),
+                                CallArg::Val(Expr::var("n", pt(f, 6, 16))),
+                            ],
+                            pt(f, 6, 3),
+                        ),
+                        Expr::if_expr(
+                            Expr::bin_op(
+                                BinOp::Le,
+                                Expr::var("x", pt(f, 7, 6)),
+                                Expr::int(i64::MAX - 100, pt(f, 7, 11)),
+                                pt(f, 7, 6),
+                            ),
+                            Expr::bin_op(
+                                BinOp::Add,
+                                Expr::var("x", pt(f, 8, 5)),
+                                Expr::var("delta", pt(f, 8, 9)),
+                                pt(f, 8, 5),
+                            ),
+                            Expr::bin_op(
+                                BinOp::Sub,
+                                Expr::var("x", pt(f, 10, 5)),
+                                Expr::var("delta", pt(f, 10, 9)),
+                                pt(f, 10, 5),
+                            ),
+                            pt(f, 7, 3),
+                        ),
+                        pt(f, 6, 3),
+                    ),
+                    pt(f, 5, 3),
+                ),
+                pt(f, 4, 1),
+            );
+            let unit = ProgramUnit::from_flow(FlowModule {
+                externs,
+                procs: vec![clamped_step],
+            })
+            .with_contract(
+                "clamped_step",
+                ProcContracts {
+                    requires: vec![
+                        atom(CmpOp::Le, cst(1), meas("len", "b")),
+                        atom(CmpOp::Le, cst(0), var("delta")),
+                        atom(CmpOp::Le, var("delta"), cst(100)),
+                    ],
+                    ensures: vec![],
+                    decreases: None,
+                },
+            );
+
+            let expected: OverflowSafeSet = [
+                ("clamped_step".to_string(), vec![false], 0usize),
+                ("clamped_step".to_string(), vec![true], 0usize),
+            ]
+            .into_iter()
+            .collect();
+
+            for opts in [
+                CompileOptions::new(),
+                CompileOptions::with_strict_i64(),
+                CompileOptions::new().with_overflow_policy(OverflowPolicy::StrictI64),
+            ] {
+                let art = compile_and_verify(&unit, &opts)
+                    .expect("POS-01 clamped_step must compile cleanly");
+                assert_eq!(art.overflow_policy, opts.overflow_policy);
+                assert!(!body_contains_assert(&art.lpvm.procs[0].body));
+                assert!(!body_contains_op(&art.lpvm.procs[0].body, "len_buf"));
+                assert_eq!(art.overflow_safe, expected);
+            }
+
+            let unverified = compile_and_verify(&unit, &CompileOptions::without_horn_verify())
+                .expect("without_horn_verify must succeed");
+            assert!(unverified.overflow_safe.is_empty());
+        }
+
+        // POS-03: `payload_bit_len` + `tile_area`
+        {
+            let externs = vec![ExternProcDecl::plain(
+                "len_bytes",
+                vec![ProcParam::value("s", bytes_ty.clone(), pt(f, 1, 23))],
+                PlainType::int(),
+                pt(f, 1, 1),
+            )];
+            let payload_bit_len = FlowProcDecl::plain(
+                "payload_bit_len",
+                vec![ProcParam::value("pkt", bytes_ty.clone(), pt(f, 4, 22))],
+                PlainType::int(),
+                Expr::let_in(
+                    "body_bytes",
+                    Expr::bin_op(
+                        BinOp::Sub,
+                        Expr::call(
+                            "len_bytes",
+                            vec![CallArg::Val(Expr::var("pkt", pt(f, 5, 30)))],
+                            pt(f, 5, 20),
+                        ),
+                        Expr::int(4, pt(f, 5, 37)),
+                        pt(f, 5, 20),
+                    ),
+                    Expr::bin_op(
+                        BinOp::Mul,
+                        Expr::var("body_bytes", pt(f, 6, 3)),
+                        Expr::int(8, pt(f, 6, 16)),
+                        pt(f, 6, 3),
+                    ),
+                    pt(f, 5, 3),
+                ),
+                pt(f, 4, 1),
+            );
+            let tile_area = FlowProcDecl::plain(
+                "tile_area",
+                vec![
+                    ProcParam::value("w", PlainType::int(), pt(f, 10, 16)),
+                    ProcParam::value("h", PlainType::int(), pt(f, 10, 24)),
+                ],
+                PlainType::int(),
+                Expr::bin_op(
+                    BinOp::Mul,
+                    Expr::var("w", pt(f, 11, 3)),
+                    Expr::var("h", pt(f, 11, 7)),
+                    pt(f, 11, 3),
+                ),
+                pt(f, 10, 1),
+            );
+
+            let unit = ProgramUnit::from_flow(FlowModule {
+                externs,
+                procs: vec![payload_bit_len, tile_area],
+            })
+            .with_contract(
+                "payload_bit_len",
+                ProcContracts {
+                    requires: vec![
+                        atom(CmpOp::Le, cst(4), meas("len", "pkt")),
+                        atom(CmpOp::Le, meas("len", "pkt"), cst(65535)),
+                    ],
+                    ensures: vec![
+                        atom(CmpOp::Le, cst(0), var("result")),
+                        atom(CmpOp::Le, var("result"), cst(524248)),
+                    ],
+                    decreases: None,
+                },
+            )
+            .with_contract(
+                "tile_area",
+                ProcContracts {
+                    requires: vec![
+                        atom(CmpOp::Le, cst(0), var("w")),
+                        atom(CmpOp::Le, var("w"), cst(4096)),
+                        atom(CmpOp::Le, cst(0), var("h")),
+                        atom(CmpOp::Le, var("h"), cst(4096)),
+                    ],
+                    ensures: vec![
+                        atom(CmpOp::Le, cst(0), var("result")),
+                        atom(CmpOp::Le, var("result"), cst(16777216)),
+                    ],
+                    decreases: None,
+                },
+            );
+
+            let art = compile_and_verify(&unit, &CompileOptions::with_strict_i64())
+                .expect("POS-03 must verify under StrictI64");
+            let expected: OverflowSafeSet = [
+                ("payload_bit_len".to_string(), vec![], 1usize),
+                ("payload_bit_len".to_string(), vec![], 2usize),
+                ("tile_area".to_string(), vec![], 0usize),
+            ]
+            .into_iter()
+            .collect();
+            assert_eq!(art.overflow_safe, expected);
+
+            let (outs, _) = run_proc(
+                &art,
+                "tile_area",
+                vec![RtVal::Int(1920), RtVal::Int(1080)],
+                DEFAULT_STEP_BUDGET,
+            )
+            .expect("tile_area execution");
+            assert_eq!(outs, vec![RtVal::Int(2_073_600)]);
+        }
+
+        // POS-04: `accumulate_clamped` (selective fast-path elision under AllowMathematical)
+        {
+            let accumulate_clamped = FlowProcDecl::plain(
+                "accumulate_clamped",
+                vec![
+                    ProcParam::value("acc", PlainType::int(), pt(f, 1, 25)),
+                    ProcParam::value("sample", PlainType::int(), pt(f, 1, 35)),
+                ],
+                PlainType::int(),
+                Expr::let_in(
+                    "clamped",
+                    Expr::if_expr(
+                        Expr::bin_op(
+                            BinOp::Lt,
+                            Expr::var("sample", pt(f, 2, 20)),
+                            Expr::int(0, pt(f, 2, 29)),
+                            pt(f, 2, 20),
+                        ),
+                        Expr::int(0, pt(f, 3, 5)),
+                        Expr::if_expr(
+                            Expr::bin_op(
+                                BinOp::Gt,
+                                Expr::var("sample", pt(f, 4, 14)),
+                                Expr::int(1000, pt(f, 4, 23)),
+                                pt(f, 4, 14),
+                            ),
+                            Expr::int(1000, pt(f, 5, 5)),
+                            Expr::var("sample", pt(f, 7, 5)),
+                            pt(f, 4, 11),
+                        ),
+                        pt(f, 2, 17),
+                    ),
+                    Expr::let_in(
+                        "scaled",
+                        Expr::bin_op(
+                            BinOp::Mul,
+                            Expr::var("clamped", pt(f, 9, 16)),
+                            Expr::int(10, pt(f, 9, 26)),
+                            pt(f, 9, 16),
+                        ),
+                        Expr::bin_op(
+                            BinOp::Add,
+                            Expr::var("acc", pt(f, 10, 3)),
+                            Expr::var("scaled", pt(f, 10, 9)),
+                            pt(f, 10, 3),
+                        ),
+                        pt(f, 9, 3),
+                    ),
+                    pt(f, 2, 3),
+                ),
+                pt(f, 1, 1),
+            );
+            let unit = ProgramUnit::from_flow(FlowModule {
+                externs: vec![],
+                procs: vec![accumulate_clamped],
+            });
+            let art_math = compile_and_verify(&unit, &CompileOptions::new())
+                .expect("POS-04 must verify under default AllowMathematical");
+            let mul_coord: GoalCoord = ("accumulate_clamped".to_string(), vec![], 1);
+            let add_coord: GoalCoord = ("accumulate_clamped".to_string(), vec![], 2);
+            assert!(
+                art_math.overflow_safe.contains(&mul_coord),
+                "expected mul_int at {mul_coord:?} in overflow_safe, got: {:?}",
+                art_math.overflow_safe
+            );
+            assert!(
+                !art_math.overflow_safe.contains(&add_coord),
+                "add_int at {add_coord:?} must NOT be in overflow_safe"
+            );
+
+            let err_strict = compile_and_verify(&unit, &CompileOptions::with_strict_i64())
+                .expect_err("POS-04 must reject unbounded acc + scaled under StrictI64");
+            assert_eq!(err_strict[0].code, ERR_INT_OVERFLOW);
+        }
+    }
+
+    #[test]
+    fn spec_011_fixed_width_overflow_neg_01_through_04_and_diagnostics() {
+        let bytes_ty = PlainType::shared(PlainType::resource("Bytes"));
+
+        // NEG-01: `tlv_slice_unchecked_sum` + repaired subtraction variant
+        {
+            let f = "tlv_overflow.lam";
+            let externs = vec![
+                ExternProcDecl::plain(
+                    "len_bytes",
+                    vec![ProcParam::value("s", bytes_ty.clone(), pt(f, 1, 23))],
+                    PlainType::int(),
+                    pt(f, 1, 1),
+                ),
+                ExternProcDecl::plain(
+                    "slice_bytes",
+                    vec![
+                        ProcParam::value("s", bytes_ty.clone(), pt(f, 2, 25)),
+                        ProcParam::value("off", PlainType::int(), pt(f, 2, 36)),
+                        ProcParam::value("n", PlainType::int(), pt(f, 2, 46)),
+                    ],
+                    bytes_ty.clone(),
+                    pt(f, 2, 1),
+                ),
+            ];
+            let bad_proc = FlowProcDecl::plain(
+                "tlv_slice_unchecked_sum",
+                vec![
+                    ProcParam::value("frame", bytes_ty.clone(), pt(f, 5, 30)),
+                    ProcParam::value("off", PlainType::int(), pt(f, 5, 45)),
+                    ProcParam::value("pay_len", PlainType::int(), pt(f, 5, 55)),
+                ],
+                bytes_ty.clone(),
+                Expr::let_in(
+                    "end",
+                    Expr::bin_op(
+                        BinOp::Add,
+                        Expr::var("off", pt(f, 6, 13)),
+                        Expr::var("pay_len", pt(f, 6, 19)),
+                        pt(f, 6, 13),
+                    ),
+                    Expr::if_expr(
+                        Expr::bin_op(
+                            BinOp::Le,
+                            Expr::var("end", pt(f, 7, 6)),
+                            Expr::call(
+                                "len_bytes",
+                                vec![CallArg::Val(Expr::var("frame", pt(f, 7, 23)))],
+                                pt(f, 7, 13),
+                            ),
+                            pt(f, 7, 6),
+                        ),
+                        Expr::call(
+                            "slice_bytes",
+                            vec![
+                                CallArg::Val(Expr::var("frame", pt(f, 8, 17))),
+                                CallArg::Val(Expr::var("off", pt(f, 8, 24))),
+                                CallArg::Val(Expr::var("pay_len", pt(f, 8, 29))),
+                            ],
+                            pt(f, 8, 5),
+                        ),
+                        Expr::bytes(vec![], pt(f, 10, 5)),
+                        pt(f, 7, 3),
+                    ),
+                    pt(f, 6, 3),
+                ),
+                pt(f, 5, 1),
+            );
+            let bad_unit = ProgramUnit::from_flow(FlowModule {
+                externs: externs.clone(),
+                procs: vec![bad_proc],
+            })
+            .with_contract(
+                "tlv_slice_unchecked_sum",
+                ProcContracts {
+                    requires: vec![
+                        atom(CmpOp::Le, cst(0), var("off")),
+                        atom(CmpOp::Le, cst(1), var("pay_len")),
+                    ],
+                    ensures: vec![],
+                    decreases: None,
+                },
+            );
+
+            compile_and_verify(&bad_unit, &CompileOptions::new())
+                .expect("NEG-01 must still verify under default AllowMathematical");
+            let diags = compile_and_verify(&bad_unit, &CompileOptions::with_strict_i64())
+                .expect_err("NEG-01 must fail under StrictI64");
+            assert_eq!(diags[0].code, ERR_INT_OVERFLOW);
+            let text = render_diagnostics(&diags, DiagnosticFormat::Text);
+            assert!(text.contains("FAIL [E-VERIFY-INT-OVERFLOW] tlv_overflow.lam:5:1"));
+            assert!(text.contains("off_0 = 1, pay_len_0 = 9223372036854775807, len(frame_0) = 0"));
+            assert!(text.contains("1 + 9223372036854775807 = 9223372036854775808"));
+            let jsonl = render_diagnostics(&diags, DiagnosticFormat::JsonLines);
+            assert!(jsonl.contains("\"code\":\"E-VERIFY-INT-OVERFLOW\""));
+
+            // Repaired subtraction check passes StrictI64 cleanly!
+            let good_proc = FlowProcDecl::plain(
+                "tlv_slice_safe_sub",
+                vec![
+                    ProcParam::value("frame", bytes_ty.clone(), pt(f, 15, 25)),
+                    ProcParam::value("off", PlainType::int(), pt(f, 15, 40)),
+                    ProcParam::value("pay_len", PlainType::int(), pt(f, 15, 50)),
+                ],
+                bytes_ty.clone(),
+                Expr::let_in(
+                    "total",
+                    Expr::call(
+                        "len_bytes",
+                        vec![CallArg::Val(Expr::var("frame", pt(f, 16, 25)))],
+                        pt(f, 16, 15),
+                    ),
+                    Expr::if_expr(
+                        Expr::bin_op(
+                            BinOp::Le,
+                            Expr::var("off", pt(f, 17, 6)),
+                            Expr::var("total", pt(f, 17, 13)),
+                            pt(f, 17, 6),
+                        ),
+                        Expr::let_in(
+                            "rem",
+                            Expr::bin_op(
+                                BinOp::Sub,
+                                Expr::var("total", pt(f, 18, 15)),
+                                Expr::var("off", pt(f, 18, 23)),
+                                pt(f, 18, 15),
+                            ),
+                            Expr::if_expr(
+                                Expr::bin_op(
+                                    BinOp::Le,
+                                    Expr::var("pay_len", pt(f, 19, 8)),
+                                    Expr::var("rem", pt(f, 19, 19)),
+                                    pt(f, 19, 8),
+                                ),
+                                Expr::call(
+                                    "slice_bytes",
+                                    vec![
+                                        CallArg::Val(Expr::var("frame", pt(f, 20, 19))),
+                                        CallArg::Val(Expr::var("off", pt(f, 20, 26))),
+                                        CallArg::Val(Expr::var("pay_len", pt(f, 20, 31))),
+                                    ],
+                                    pt(f, 20, 7),
+                                ),
+                                Expr::bytes(vec![], pt(f, 22, 7)),
+                                pt(f, 19, 5),
+                            ),
+                            pt(f, 18, 5),
+                        ),
+                        Expr::bytes(vec![], pt(f, 25, 5)),
+                        pt(f, 17, 3),
+                    ),
+                    pt(f, 16, 3),
+                ),
+                pt(f, 15, 1),
+            );
+            let good_unit = ProgramUnit::from_flow(FlowModule {
+                externs,
+                procs: vec![good_proc],
+            })
+            .with_contract(
+                "tlv_slice_safe_sub",
+                ProcContracts {
+                    requires: vec![
+                        atom(CmpOp::Le, cst(0), var("off")),
+                        atom(CmpOp::Le, cst(1), var("pay_len")),
+                    ],
+                    ensures: vec![],
+                    decreases: None,
+                },
+            );
+            let good_art = compile_and_verify(&good_unit, &CompileOptions::with_strict_i64())
+                .expect("repaired subtraction TLV slicer must pass StrictI64");
+            assert!(good_art
+                .overflow_safe
+                .contains(&("tlv_slice_safe_sub".to_string(), vec![true], 0)));
+        }
+
+        // NEG-03 + NEG-04: div_int precedence and page_byte_offset
+        {
+            let f = "neg03_04.lam";
+            let unguarded_quot = FlowProcDecl::plain(
+                "unguarded_quot",
+                vec![
+                    ProcParam::value("x", PlainType::int(), pt(f, 1, 21)),
+                    ProcParam::value("d", PlainType::int(), pt(f, 1, 29)),
+                ],
+                PlainType::int(),
+                Expr::call(
+                    "div_int",
+                    vec![
+                        CallArg::Val(Expr::var("x", pt(f, 2, 11))),
+                        CallArg::Val(Expr::var("d", pt(f, 2, 14))),
+                    ],
+                    pt(f, 2, 3),
+                ),
+                pt(f, 1, 1),
+            );
+            let div_ext = ExternProcDecl::plain(
+                "div_int",
+                vec![
+                    ProcParam::value("x", PlainType::int(), pt(f, 1, 1)),
+                    ProcParam::value("d", PlainType::int(), pt(f, 1, 1)),
+                ],
+                PlainType::int(),
+                pt(f, 1, 1),
+            );
+            let d3a = compile_and_verify(
+                &ProgramUnit::from_flow(FlowModule {
+                    externs: vec![div_ext.clone()],
+                    procs: vec![unguarded_quot],
+                }),
+                &CompileOptions::with_strict_i64(),
+            )
+            .expect_err("NEG-03A must emit E-VERIFY-DIV-BY-ZERO");
+            assert_eq!(d3a.len(), 1);
+            assert_eq!(d3a[0].code, ERR_DIV_BY_ZERO);
+
+            let div_nonzero_only = FlowProcDecl::plain(
+                "div_nonzero_only",
+                vec![
+                    ProcParam::value("x", PlainType::int(), pt(f, 5, 23)),
+                    ProcParam::value("d", PlainType::int(), pt(f, 5, 31)),
+                ],
+                PlainType::int(),
+                Expr::if_expr(
+                    Expr::bin_op(
+                        BinOp::Ne,
+                        Expr::var("d", pt(f, 6, 6)),
+                        Expr::int(0, pt(f, 6, 11)),
+                        pt(f, 6, 6),
+                    ),
+                    Expr::call(
+                        "div_int",
+                        vec![
+                            CallArg::Val(Expr::var("x", pt(f, 7, 13))),
+                            CallArg::Val(Expr::var("d", pt(f, 7, 16))),
+                        ],
+                        pt(f, 7, 5),
+                    ),
+                    Expr::int(0, pt(f, 9, 5)),
+                    pt(f, 6, 3),
+                ),
+                pt(f, 5, 1),
+            );
+            let d3b = compile_and_verify(
+                &ProgramUnit::from_flow(FlowModule {
+                    externs: vec![div_ext],
+                    procs: vec![div_nonzero_only],
+                }),
+                &CompileOptions::with_strict_i64(),
+            )
+            .expect_err("NEG-03B must emit E-VERIFY-INT-OVERFLOW at (i64::MIN, -1)");
+            assert_eq!(d3b.len(), 1);
+            assert_eq!(d3b[0].code, ERR_INT_OVERFLOW);
+            assert!(d3b[0]
+                .violation
+                .contains("x_0 = -9223372036854775808, d_0 = -1"));
+
+            let page_byte_offset = FlowProcDecl::plain(
+                "page_byte_offset",
+                vec![ProcParam::value("page_idx", PlainType::int(), pt(f, 12, 23))],
+                PlainType::int(),
+                Expr::bin_op(
+                    BinOp::Mul,
+                    Expr::var("page_idx", pt(f, 13, 3)),
+                    Expr::int(65536, pt(f, 13, 14)),
+                    pt(f, 13, 3),
+                ),
+                pt(f, 12, 1),
+            );
+            let d4 = compile_and_verify(
+                &ProgramUnit::from_flow(FlowModule {
+                    externs: vec![],
+                    procs: vec![page_byte_offset],
+                })
+                .with_contract(
+                    "page_byte_offset",
+                    ProcContracts {
+                        requires: vec![atom(CmpOp::Le, cst(0), var("page_idx"))],
+                        ensures: vec![],
+                        decreases: None,
+                    },
+                ),
+                &CompileOptions::with_strict_i64(),
+            )
+            .expect_err("NEG-04 must emit E-VERIFY-INT-OVERFLOW at page_idx_0 = 140737488355328");
+            assert_eq!(d4.len(), 1);
+            assert_eq!(d4[0].code, ERR_INT_OVERFLOW);
+            assert!(d4[0]
+                .violation
+                .contains("140737488355328 * 65536 = 9223372036854775808"));
         }
     }
 }

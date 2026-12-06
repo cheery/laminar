@@ -11,6 +11,7 @@ use laminar_lpvm::{
     is_builtin_prim, ContractCheckMode, ExternSig, HostPurity, HostRegistry, E_LPVM_REDEF,
 };
 use laminar_reactor::{ReactorModule, VerifiedReactorModule};
+use laminar_verify::{GoalCoord, OverflowPolicy, OverflowSafeSet, VerifyConfig};
 
 use crate::bridge::{
     build_pipeline_prim_registry_with_purities, canonicalize_flow_lpvm,
@@ -104,6 +105,10 @@ pub struct CompileOptions {
     /// Enables Stage 5 (`Oct_≠` relational safety & termination verification,
     /// verified `assert_cmp` erasure, and 2-phase neededness DCE). Defaults to `true`.
     pub verify_horn: bool,
+    /// Policy governing Stage-4/5 fixed-width 64-bit signed integer overflow
+    /// verification (`specs/011-fixed-width-overflow.md` §1.2). Defaults to
+    /// [`OverflowPolicy::AllowMathematical`].
+    pub overflow_policy: OverflowPolicy,
     /// Explicit opt-in Stage-4 DCE purity overrides for non-builtin `extern proc`
     /// declarations (`specs/007-host-ffi.md` §1.2 `Extern-Effect-Default`).
     /// Every non-builtin `extern proc` omitted here defaults to [`HostPurity::EffectRoot`].
@@ -117,10 +122,12 @@ impl Default for CompileOptions {
 }
 
 impl CompileOptions {
-    /// Default options with full Horn safety verification and DCE enabled.
+    /// Default options with full Horn safety verification and DCE enabled under
+    /// [`OverflowPolicy::AllowMathematical`].
     pub const fn new() -> Self {
         Self {
             verify_horn: true,
+            overflow_policy: OverflowPolicy::AllowMathematical,
             host_purities: BTreeMap::new(),
         }
     }
@@ -130,8 +137,25 @@ impl CompileOptions {
     pub const fn without_horn_verify() -> Self {
         Self {
             verify_horn: false,
+            overflow_policy: OverflowPolicy::AllowMathematical,
             host_purities: BTreeMap::new(),
         }
+    }
+
+    /// Enables Stage-5 `Oct_≠` verification and DCE under strict 64-bit signed
+    /// fixed-width integer totality (`OverflowPolicy::StrictI64`, `E-VERIFY-INT-OVERFLOW`).
+    pub const fn with_strict_i64() -> Self {
+        Self {
+            verify_horn: true,
+            overflow_policy: OverflowPolicy::StrictI64,
+            host_purities: BTreeMap::new(),
+        }
+    }
+
+    /// Builder setter overriding [`CompileOptions::overflow_policy`].
+    pub const fn with_overflow_policy(mut self, policy: OverflowPolicy) -> Self {
+        self.overflow_policy = policy;
+        self
     }
 
     /// Declares an explicit Stage-4 DCE [`HostPurity`] override for custom `extern proc` `name`.
@@ -171,6 +195,11 @@ pub struct CompiledArtifact {
     pub extern_contracts: BTreeMap<String, ProcContracts>,
     /// Whether Stage 5 `Oct_≠` verification was enabled when compiling this artifact.
     pub verify_horn: bool,
+    /// Active fixed-width overflow policy used during compilation.
+    pub overflow_policy: OverflowPolicy,
+    /// Post-DCE goal coordinates `(proc_name, switch_branch_path, goal_index)` in `self.lpvm`
+    /// statically proven free of 64-bit signed overflow (`empty` when `verify_horn == false`).
+    pub overflow_safe: BTreeSet<GoalCoord>,
 }
 
 impl CompiledArtifact {
@@ -333,7 +362,7 @@ pub fn compile_and_verify(
 
     // Stage 5: Horn Safety Verification (`Oct_≠`), Zeno Microstep Verification,
     // Assertion Erasure & 2-Phase DCE.
-    let final_lpvm = if opts.verify_horn {
+    let (final_lpvm, overflow_safe) = if opts.verify_horn {
         let prim_registry = build_pipeline_prim_registry_with_purities(
             &raw_extern_tuples,
             &unit.flow.externs,
@@ -342,10 +371,12 @@ pub fn compile_and_verify(
         );
         let effective_roots = compute_effective_roots(unit, step_proc_name.as_deref(), &merged);
         let root_refs: Vec<&str> = effective_roots.iter().map(String::as_str).collect();
-        let optimized = laminar_verify::verify_and_optimize_with_registry(
+        let verify_cfg = VerifyConfig::new().with_overflow_policy(opts.overflow_policy);
+        let (optimized, verify_report) = laminar_verify::verify_and_optimize_with_config(
             &merged,
             &root_refs,
             &prim_registry,
+            &verify_cfg,
         )?;
 
         if let Some(verified) = &verified_reactors {
@@ -361,9 +392,9 @@ pub fn compile_and_verify(
 
         // Stage 6: Post-Optimization Translation Validation (Trusted Small Kernel!).
         laminar_lpvm::verify_module(&optimized, &extern_sigs)?;
-        optimized
+        (optimized, verify_report.overflow_safe)
     } else {
-        merged
+        (merged, OverflowSafeSet::new())
     };
 
     Ok(CompiledArtifact {
@@ -375,6 +406,8 @@ pub fn compile_and_verify(
         step_proc_name,
         extern_contracts,
         verify_horn: opts.verify_horn,
+        overflow_policy: opts.overflow_policy,
+        overflow_safe,
     })
 }
 

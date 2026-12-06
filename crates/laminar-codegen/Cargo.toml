@@ -1,0 +1,11 @@
+[package]
+name = "laminar-codegen"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+laminar-core = { path = "../laminar-core" }
+
+[dev-dependencies]
+laminar-lpvm = { path = "../laminar-lpvm" }
+laminar-reactor = { path = "../laminar-reactor" }

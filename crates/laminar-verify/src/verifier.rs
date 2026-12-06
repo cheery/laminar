@@ -23,6 +23,227 @@ pub const ERR_POSTCOND_UNMET: &str = "E-VERIFY-POSTCOND-UNMET";
 pub const ERR_NONTERMINATING_RECURSION: &str = "E-VERIFY-NONTERMINATING-RECURSION";
 /// Diagnostic code: unverified or missing superdense zero-delay microstep `decreases` variant (`T03`).
 pub const ERR_ZENO_MICROSTEP: &str = "E-VERIFY-ZENO-MICROSTEP";
+/// Diagnostic code: unproven fixed-width signed 64-bit `Int` arithmetic range or
+/// `i64::MIN / -1` (`i64::MIN % -1`) obligation (`specs/011-fixed-width-overflow.md`).
+pub const ERR_INT_OVERFLOW: &str = "E-VERIFY-INT-OVERFLOW";
+
+const MIN_I64: i128 = i64::MIN as i128;
+const MAX_I64: i128 = i64::MAX as i128;
+const OCT_SAFE_BOUND: i128 = (i128::MAX / 4) / 4;
+const ISQRT_MAX_I64_PLUS_1: i128 = 3_037_000_500;
+const OVERFLOW_BLIND_SPOT: &str = "Verifies two's-complement 64-bit signed range bounds (`[-2^63, 2^63 - 1]`) via `Oct_≠` octagons and interval products; non-linear `mul_int` invariants (`x * y <= k`) are soundly over-approximated and may require explicit operand bounds.";
+
+/// Exact structural coordinate of an `LpvmGoal` in a post-DCE `LpvmModule`:
+/// `(proc_name, switch_branch_path, goal_index)` (`specs/011-fixed-width-overflow.md` §3.1).
+pub type GoalCoord = (String, Vec<bool>, usize);
+
+/// Ordered set of post-DCE `ArithOp` goal coordinates statically proven free of
+/// 64-bit signed integer overflow (`[-2^63, 2^63 - 1]`, plus `rhs != 0` and
+/// `!(lhs == i64::MIN && rhs == -1)` for `div_int` and `mod_int`).
+pub type OverflowSafeSet = BTreeSet<GoalCoord>;
+
+/// Pre-DCE internal key `(proc_name, switch_branch_path, output_reg_name)` projected
+/// onto post-DCE [`GoalCoord`] indices after assertion erasure and DCE.
+pub(crate) type PreDceSafeSet = BTreeSet<(String, Vec<bool>, String)>;
+
+/// Policy governing Stage-4/5 `Oct_≠` fixed-width 64-bit signed integer overflow
+/// verification (`specs/011-fixed-width-overflow.md` §1, discharging `OQ-003-2`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OverflowPolicy {
+    /// Default policy: verifies safety, contracts, and termination over mathematical
+    /// integers `ℤ` without emitting `E-VERIFY-INT-OVERFLOW` rejections (keeping all
+    /// `specs/003`–`specs/010` contracts green), while still computing `OverflowSafeSet`
+    /// for native backend guard elision.
+    #[default]
+    AllowMathematical,
+    /// Strict 64-bit machine-integer policy: seeds `i64` range axioms on entry scalars
+    /// and structural measures and requires `Oct_≠` to discharge fixed-width `I64`
+    /// bounds on every reachable arithmetic goal (`E-VERIFY-INT-OVERFLOW`).
+    StrictI64,
+}
+
+/// Configuration controlling Stage-1 `Oct_≠` verification in `laminar-verify`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct VerifyConfig {
+    pub overflow_policy: OverflowPolicy,
+}
+
+impl VerifyConfig {
+    /// Default verification configuration (`OverflowPolicy::AllowMathematical`).
+    pub const fn new() -> Self {
+        Self {
+            overflow_policy: OverflowPolicy::AllowMathematical,
+        }
+    }
+
+    /// Strict fixed-width `i64` verification configuration (`OverflowPolicy::StrictI64`).
+    pub const fn strict_i64() -> Self {
+        Self {
+            overflow_policy: OverflowPolicy::StrictI64,
+        }
+    }
+
+    /// Builder setter overriding [`VerifyConfig::overflow_policy`].
+    pub const fn with_overflow_policy(mut self, policy: OverflowPolicy) -> Self {
+        self.overflow_policy = policy;
+        self
+    }
+}
+
+/// Verification metadata returned by config-aware entry points
+/// (`specs/011-fixed-width-overflow.md` §3.3).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VerifyReport {
+    pub overflow_policy: OverflowPolicy,
+    pub overflow_safe: OverflowSafeSet,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArithOp {
+    Add,
+    Sub,
+    Mul,
+    Neg,
+    Div,
+    Mod,
+}
+
+impl ArithOp {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "add_int" => Some(Self::Add),
+            "sub_int" => Some(Self::Sub),
+            "mul_int" => Some(Self::Mul),
+            "neg_int" => Some(Self::Neg),
+            "div_int" => Some(Self::Div),
+            "mod_int" => Some(Self::Mod),
+            _ => None,
+        }
+    }
+
+    const fn expected_input_arity(self) -> usize {
+        match self {
+            Self::Neg => 1,
+            Self::Add | Self::Sub | Self::Mul | Self::Div | Self::Mod => 2,
+        }
+    }
+}
+
+fn classify_arith_parts<'a>(
+    op: &'a str,
+    inputs: &'a [LpvmVal],
+    outputs: &'a [TypedReg],
+) -> Option<(ArithOp, &'a str, &'a [LpvmVal], &'a TypedReg)> {
+    let arith = ArithOp::from_name(op)?;
+    if inputs.len() == arith.expected_input_arity()
+        && outputs.len() == 1
+        && outputs[0].ty == PlainType::int()
+    {
+        Some((arith, op, inputs, &outputs[0]))
+    } else {
+        None
+    }
+}
+
+fn classify_arith_goal<'a>(
+    goal: &'a LpvmGoal,
+    user_procs: &BTreeMap<&str, usize>,
+) -> Option<(ArithOp, &'a str, &'a [LpvmVal], &'a TypedReg)> {
+    match goal {
+        LpvmGoal::PrimOp {
+            op,
+            inputs,
+            outputs,
+        } => classify_arith_parts(op, inputs, outputs),
+        LpvmGoal::Call {
+            callee,
+            inputs,
+            outputs,
+        } => {
+            if user_procs.contains_key(callee.as_str()) {
+                return None;
+            }
+            classify_arith_parts(callee, inputs, outputs)
+        }
+        _ => None,
+    }
+}
+
+/// Projects a pre-DCE `(proc_name, switch_branch_path, output_reg_name)` safe set onto
+/// exact post-DCE `(proc_name, switch_branch_path, goal_index)` coordinates in `module`
+/// (`specs/011-fixed-width-overflow.md` §3.2).
+pub(crate) fn project_overflow_safe_set(
+    module: &LpvmModule,
+    pre_dce_safe: &PreDceSafeSet,
+) -> OverflowSafeSet {
+    let user_procs: BTreeMap<&str, usize> = module
+        .procs
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| (p.name.as_str(), idx))
+        .collect();
+    let mut safe = OverflowSafeSet::new();
+    let mut branch_path = Vec::new();
+    for proc_ir in &module.procs {
+        branch_path.clear();
+        project_body_overflow_safe(
+            &proc_ir.name,
+            &proc_ir.body,
+            &user_procs,
+            pre_dce_safe,
+            &mut branch_path,
+            &mut safe,
+        );
+    }
+    safe
+}
+
+fn project_body_overflow_safe(
+    proc_name: &str,
+    body: &LpvmBody,
+    user_procs: &BTreeMap<&str, usize>,
+    pre_dce_safe: &PreDceSafeSet,
+    branch_path: &mut Vec<bool>,
+    out_safe: &mut OverflowSafeSet,
+) {
+    for (goal_idx, goal) in body.goals.iter().enumerate() {
+        if let Some((_, _, _, out_reg)) = classify_arith_goal(goal, user_procs) {
+            let key = (
+                proc_name.to_string(),
+                branch_path.clone(),
+                out_reg.name.clone(),
+            );
+            if pre_dce_safe.contains(&key) {
+                out_safe.insert((proc_name.to_string(), branch_path.clone(), goal_idx));
+            }
+        }
+    }
+    if let LpvmEnd::SwitchCmp {
+        on_true, on_false, ..
+    } = &body.end
+    {
+        branch_path.push(true);
+        project_body_overflow_safe(
+            proc_name,
+            on_true,
+            user_procs,
+            pre_dce_safe,
+            branch_path,
+            out_safe,
+        );
+        branch_path.pop();
+        branch_path.push(false);
+        project_body_overflow_safe(
+            proc_name,
+            on_false,
+            user_procs,
+            pre_dce_safe,
+            branch_path,
+            out_safe,
+        );
+        branch_path.pop();
+    }
+}
 
 /// Verification specification for a zero-delay microstep SCC `_zeno_step` procedure
 /// (`specs/010-reactor-zeno-bounds.md` §4.3).
@@ -181,9 +402,33 @@ impl PrimRegistry {
             effect_class: PrimEffectClass::Pure,
         });
         self.register(PrimSpec {
+            name: "mul_int".into(),
+            inputs: vec!["x_0".into(), "y_0".into()],
+            outputs: vec!["z_0".into()],
+            requires: vec![],
+            ensures: vec![],
+            effect_class: PrimEffectClass::Pure,
+        });
+        self.register(PrimSpec {
+            name: "neg_int".into(),
+            inputs: vec!["x_0".into()],
+            outputs: vec!["z_0".into()],
+            requires: vec![],
+            ensures: vec![],
+            effect_class: PrimEffectClass::Pure,
+        });
+        self.register(PrimSpec {
             name: "div_int".into(),
             inputs: vec!["x_0".into(), "d_0".into()],
             outputs: vec!["q_0".into()],
+            requires: vec![atom(CmpOp::Ne, var("d_0"), cst(0))],
+            ensures: vec![],
+            effect_class: PrimEffectClass::Pure,
+        });
+        self.register(PrimSpec {
+            name: "mod_int".into(),
+            inputs: vec!["x_0".into(), "d_0".into()],
+            outputs: vec!["r_0".into()],
             requires: vec![atom(CmpOp::Ne, var("d_0"), cst(0))],
             ensures: vec![],
             effect_class: PrimEffectClass::Pure,
@@ -563,11 +808,40 @@ pub fn verify_module(module: &LpvmModule) -> Result<(), Vec<Diagnostic>> {
 }
 
 /// Stage 1: Verifies safety, contracts, and termination of all procedures in
-/// `module` using a custom [`PrimRegistry`].
+/// `module` using a custom [`PrimRegistry`] under default
+/// [`OverflowPolicy::AllowMathematical`].
 pub fn verify_module_with_registry(
     module: &LpvmModule,
     registry: &PrimRegistry,
 ) -> Result<(), Vec<Diagnostic>> {
+    verify_module_with_config(module, registry, &VerifyConfig::new()).map(|_| ())
+}
+
+/// Stage 1: Verifies safety, contracts, termination, and fixed-width `i64`
+/// overflow obligations according to `config`, returning a [`VerifyReport`]
+/// whose [`VerifyReport::overflow_safe`] coordinates index directly into `module`
+/// (`specs/011-fixed-width-overflow.md` §1.2 & §3).
+pub fn verify_module_with_config(
+    module: &LpvmModule,
+    registry: &PrimRegistry,
+    config: &VerifyConfig,
+) -> Result<VerifyReport, Vec<Diagnostic>> {
+    let pre_dce_safe = verify_module_collect_pre_dce(module, registry, config)?;
+    let overflow_safe = project_overflow_safe_set(module, &pre_dce_safe);
+    Ok(VerifyReport {
+        overflow_policy: config.overflow_policy,
+        overflow_safe,
+    })
+}
+
+/// Runs Stage-1 `Oct_≠` verification under `config` and returns the pre-DCE
+/// `(proc_name, switch_branch_path, output_reg_name)` overflow-safe set so
+/// callers running Stage 2/3 DCE can project it onto the post-DCE `LpvmModule`.
+pub(crate) fn verify_module_collect_pre_dce(
+    module: &LpvmModule,
+    registry: &PrimRegistry,
+    config: &VerifyConfig,
+) -> Result<PreDceSafeSet, Vec<Diagnostic>> {
     let sccs = compute_call_sccs(module);
     let mut name_to_idx = BTreeMap::new();
     let mut scc_of_proc = vec![0usize; module.procs.len()];
@@ -587,47 +861,154 @@ pub fn verify_module_with_registry(
         scc_of_proc: &scc_of_proc,
         sccs: &sccs,
     };
-    let mut inferred_summaries: BTreeMap<usize, OctDomain> = BTreeMap::new();
-    let mut diagnostics = Vec::new();
 
-    for (scc_idx, scc) in sccs.iter().enumerate() {
-        if !scc.is_recursive {
-            let p_idx = scc.members[0];
-            let proc_ir = &module.procs[p_idx];
-            let mut proc_diags = Vec::new();
-            let leaf_join = verify_Or_summarize_proc(
-                &ctx_base,
-                p_idx,
-                scc_idx,
-                &inferred_summaries,
-                true,
-                None,
-                &mut proc_diags,
-            );
-            inferred_summaries.insert(p_idx, project_proc_summary(proc_ir, leaf_join));
-            diagnostics.extend(proc_diags);
-        } else {
-            compute_kleene_scc_summary(&ctx_base, scc_idx, scc, &mut inferred_summaries);
-            for &p_idx in &scc.members {
-                let mut proc_diags = Vec::new();
-                let _ = verify_Or_summarize_proc(
-                    &ctx_base,
-                    p_idx,
-                    scc_idx,
-                    &inferred_summaries,
-                    true,
-                    None,
-                    &mut proc_diags,
-                );
-                diagnostics.extend(proc_diags);
+    let mut pre_dce_safe = PreDceSafeSet::new();
+
+    match config.overflow_policy {
+        OverflowPolicy::StrictI64 => {
+            let strict_mode = VerifyPassMode::STRICT_I64;
+            let strict_kleene = VerifyPassMode::STRICT_I64_KLEENE;
+            let mut inferred_summaries: BTreeMap<usize, OctDomain> = BTreeMap::new();
+            let mut diagnostics = Vec::new();
+
+            for scc in &sccs {
+                if !scc.is_recursive {
+                    let p_idx = scc.members[0];
+                    let proc_ir = &module.procs[p_idx];
+                    let mut proc_diags = Vec::new();
+                    let leaf_join = verify_or_summarize_proc(
+                        &ctx_base,
+                        p_idx,
+                        &inferred_summaries,
+                        strict_mode,
+                        None,
+                        Some(&mut pre_dce_safe),
+                        &mut proc_diags,
+                    );
+                    inferred_summaries.insert(p_idx, project_proc_summary(proc_ir, leaf_join));
+                    diagnostics.extend(proc_diags);
+                } else {
+                    compute_kleene_scc_summary(
+                        &ctx_base,
+                        scc,
+                        strict_kleene,
+                        &mut inferred_summaries,
+                    );
+                    for &p_idx in &scc.members {
+                        let mut proc_diags = Vec::new();
+                        let _ = verify_or_summarize_proc(
+                            &ctx_base,
+                            p_idx,
+                            &inferred_summaries,
+                            strict_mode,
+                            None,
+                            Some(&mut pre_dce_safe),
+                            &mut proc_diags,
+                        );
+                        diagnostics.extend(proc_diags);
+                    }
+                }
+            }
+
+            if diagnostics.is_empty() {
+                Ok(pre_dce_safe)
+            } else {
+                Err(diagnostics)
             }
         }
-    }
+        OverflowPolicy::AllowMathematical => {
+            // Pass 1A: Mathematical `ℤ` safety, contract, and termination verification.
+            let math_mode = VerifyPassMode::ALLOW_MATH_VERIFY;
+            let math_kleene = VerifyPassMode::ALLOW_MATH_KLEENE;
+            let mut inferred_summaries: BTreeMap<usize, OctDomain> = BTreeMap::new();
+            let mut diagnostics = Vec::new();
 
-    if diagnostics.is_empty() {
-        Ok(())
-    } else {
-        Err(diagnostics)
+            for scc in &sccs {
+                if !scc.is_recursive {
+                    let p_idx = scc.members[0];
+                    let proc_ir = &module.procs[p_idx];
+                    let mut proc_diags = Vec::new();
+                    let leaf_join = verify_or_summarize_proc(
+                        &ctx_base,
+                        p_idx,
+                        &inferred_summaries,
+                        math_mode,
+                        None,
+                        None,
+                        &mut proc_diags,
+                    );
+                    inferred_summaries.insert(p_idx, project_proc_summary(proc_ir, leaf_join));
+                    diagnostics.extend(proc_diags);
+                } else {
+                    compute_kleene_scc_summary(
+                        &ctx_base,
+                        scc,
+                        math_kleene,
+                        &mut inferred_summaries,
+                    );
+                    for &p_idx in &scc.members {
+                        let mut proc_diags = Vec::new();
+                        let _ = verify_or_summarize_proc(
+                            &ctx_base,
+                            p_idx,
+                            &inferred_summaries,
+                            math_mode,
+                            None,
+                            None,
+                            &mut proc_diags,
+                        );
+                        diagnostics.extend(proc_diags);
+                    }
+                }
+            }
+
+            if !diagnostics.is_empty() {
+                return Err(diagnostics);
+            }
+
+            // Pass 1B: Machine-width `OverflowSafeSet` classification sweep with
+            // `emit_diagnostics = false` and sound runtime-trap post-clamping.
+            let classify_mode = VerifyPassMode::ALLOW_MATH_CLASSIFY;
+            let mut machine_summaries: BTreeMap<usize, OctDomain> = BTreeMap::new();
+            for scc in &sccs {
+                if !scc.is_recursive {
+                    let p_idx = scc.members[0];
+                    let proc_ir = &module.procs[p_idx];
+                    let mut dummy_diags = Vec::new();
+                    let leaf_join = verify_or_summarize_proc(
+                        &ctx_base,
+                        p_idx,
+                        &machine_summaries,
+                        classify_mode,
+                        None,
+                        Some(&mut pre_dce_safe),
+                        &mut dummy_diags,
+                    );
+                    machine_summaries.insert(p_idx, project_proc_summary(proc_ir, leaf_join));
+                } else {
+                    compute_kleene_scc_summary(
+                        &ctx_base,
+                        scc,
+                        classify_mode,
+                        &mut machine_summaries,
+                    );
+                    for &p_idx in &scc.members {
+                        let mut dummy_diags = Vec::new();
+                        let _ = verify_or_summarize_proc(
+                            &ctx_base,
+                            p_idx,
+                            &machine_summaries,
+                            classify_mode,
+                            None,
+                            Some(&mut pre_dce_safe),
+                            &mut dummy_diags,
+                        );
+                    }
+                }
+            }
+
+            Ok(pre_dce_safe)
+        }
     }
 }
 
@@ -664,9 +1045,10 @@ pub fn verify_zeno_specs(
     };
     let zeno_names: BTreeSet<&str> = zeno_specs.iter().map(|z| z.proc_name.as_str()).collect();
     let mut inferred_summaries: BTreeMap<usize, OctDomain> = BTreeMap::new();
+    let summary_mode = VerifyPassMode::ALLOW_MATH_KLEENE;
 
     // Compute bottom-up `Oct_≠` summaries for helper procedures before checking `_zeno_step_*`.
-    for (scc_idx, scc) in sccs.iter().enumerate() {
+    for scc in &sccs {
         if !scc.is_recursive {
             let p_idx = scc.members[0];
             let proc_ir = &module.procs[p_idx];
@@ -674,18 +1056,18 @@ pub fn verify_zeno_specs(
                 continue;
             }
             let mut dummy_diags = Vec::new();
-            let leaf_join = verify_Or_summarize_proc(
+            let leaf_join = verify_or_summarize_proc(
                 &ctx_base,
                 p_idx,
-                scc_idx,
                 &inferred_summaries,
-                false,
+                summary_mode,
+                None,
                 None,
                 &mut dummy_diags,
             );
             inferred_summaries.insert(p_idx, project_proc_summary(proc_ir, leaf_join));
         } else {
-            compute_kleene_scc_summary(&ctx_base, scc_idx, scc, &mut inferred_summaries);
+            compute_kleene_scc_summary(&ctx_base, scc, summary_mode, &mut inferred_summaries);
         }
     }
 
@@ -715,15 +1097,14 @@ pub fn verify_zeno_specs(
             );
             continue;
         };
-        let scc_idx = scc_of_proc[p_idx];
         let mut zeno_diags = Vec::new();
-        let _ = verify_Or_summarize_proc(
+        let _ = verify_or_summarize_proc(
             &ctx_base,
             p_idx,
-            scc_idx,
             &inferred_summaries,
-            false,
+            summary_mode,
             Some(zeno),
+            None,
             &mut zeno_diags,
         );
         diagnostics.extend(zeno_diags);
@@ -738,8 +1119,8 @@ pub fn verify_zeno_specs(
 
 fn compute_kleene_scc_summary(
     ctx_base: &ModuleVerifyCtx<'_>,
-    scc_idx: usize,
     scc: &CallScc,
+    mode: VerifyPassMode,
     inferred_summaries: &mut BTreeMap<usize, OctDomain>,
 ) {
     let needs_kleene = scc
@@ -762,12 +1143,12 @@ fn compute_kleene_scc_summary(
                 continue;
             }
             let mut dummy_diags = Vec::new();
-            let raw = verify_Or_summarize_proc(
+            let raw = verify_or_summarize_proc(
                 ctx_base,
                 p_idx,
-                scc_idx,
                 inferred_summaries,
-                false,
+                mode,
+                None,
                 None,
                 &mut dummy_diags,
             );
@@ -790,6 +1171,74 @@ fn compute_kleene_scc_summary(
         }
         if !any_changed {
             break;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct VerifyPassMode {
+    emit_diagnostics: bool,
+    machine_width: bool,
+    emit_overflow_diagnostics: bool,
+    clamp_arith_on_fail: bool,
+}
+
+impl VerifyPassMode {
+    const ALLOW_MATH_VERIFY: Self = Self {
+        emit_diagnostics: true,
+        machine_width: false,
+        emit_overflow_diagnostics: false,
+        clamp_arith_on_fail: false,
+    };
+    const ALLOW_MATH_KLEENE: Self = Self {
+        emit_diagnostics: false,
+        machine_width: false,
+        emit_overflow_diagnostics: false,
+        clamp_arith_on_fail: false,
+    };
+    const ALLOW_MATH_CLASSIFY: Self = Self {
+        emit_diagnostics: false,
+        machine_width: true,
+        emit_overflow_diagnostics: false,
+        clamp_arith_on_fail: true,
+    };
+    const STRICT_I64: Self = Self {
+        emit_diagnostics: true,
+        machine_width: true,
+        emit_overflow_diagnostics: true,
+        clamp_arith_on_fail: false,
+    };
+    const STRICT_I64_KLEENE: Self = Self {
+        emit_diagnostics: false,
+        machine_width: true,
+        emit_overflow_diagnostics: false,
+        clamp_arith_on_fail: false,
+    };
+}
+
+#[derive(Clone, Copy, Debug)]
+struct NormCmp<'a> {
+    op: CmpOp,
+    lhs_var: Option<&'a str>,
+    lhs_c: i128,
+    rhs_var: Option<&'a str>,
+    rhs_c: i128,
+}
+
+impl<'a> NormCmp<'a> {
+    const fn new(
+        op: CmpOp,
+        lhs_var: Option<&'a str>,
+        lhs_c: i128,
+        rhs_var: Option<&'a str>,
+        rhs_c: i128,
+    ) -> Self {
+        Self {
+            op,
+            lhs_var,
+            lhs_c,
+            rhs_var,
+            rhs_c,
         }
     }
 }
@@ -833,36 +1282,36 @@ enum AncestorStep {
     },
 }
 
-#[allow(non_snake_case)]
-fn verify_Or_summarize_proc(
+fn verify_or_summarize_proc(
     ctx: &ModuleVerifyCtx<'_>,
     proc_idx: usize,
-    scc_idx: usize,
     inferred_summaries: &BTreeMap<usize, OctDomain>,
-    emit_diagnostics: bool,
+    mode: VerifyPassMode,
     zeno_spec: Option<&ZenoSpec>,
+    overflow_safe_out: Option<&mut PreDceSafeSet>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> OctDomain {
     let proc_ir = &ctx.module.procs[proc_idx];
+    let scc_idx = ctx.scc_of_proc[proc_idx];
     let is_recursive_scc = ctx.sccs[scc_idx].is_recursive;
 
     // Seed entry state `ψ_0 = ⟦requires_p⟧ ⊓ MeasureAxioms(v_in*)`.
     let mut psi_0 = OctDomain::top();
     for inp in &proc_ir.inputs {
-        seed_reg_axioms(&mut psi_0, inp);
+        seed_reg_axioms(&mut psi_0, inp, mode.machine_width);
     }
     for req in &proc_ir.contracts.requires {
-        seed_atom_measure_axioms(&mut psi_0, req);
+        seed_atom_measure_axioms(&mut psi_0, req, mode.machine_width);
         psi_0.add_rel_atom(req);
     }
     for ens in &proc_ir.contracts.ensures {
-        seed_input_measures_from_atom(&mut psi_0, ens, &proc_ir.inputs);
+        seed_input_measures_from_atom(&mut psi_0, ens, &proc_ir.inputs, mode.machine_width);
     }
     if let Some(dec) = &proc_ir.contracts.decreases {
-        seed_var_expr_measure_axioms(&mut psi_0, dec);
+        seed_var_expr_measure_axioms(&mut psi_0, dec, mode.machine_width);
     }
     if let Some(zeno) = zeno_spec {
-        seed_var_expr_measure_axioms(&mut psi_0, &zeno.variant_in);
+        seed_var_expr_measure_axioms(&mut psi_0, &zeno.variant_in, mode.machine_width);
         ensure_var_expr_vars(&mut psi_0, &zeno.variant_in);
     }
 
@@ -870,7 +1319,7 @@ fn verify_Or_summarize_proc(
     // if a procedure is in a recursive SCC without `decreases` and has no self/mutual call
     // reached (e.g., unreachable branch), still check at recursive call sites (and if never
     // reached on non-bot paths, enforce declaration on recursive SCCs).
-    if emit_diagnostics && is_recursive_scc && proc_ir.contracts.decreases.is_none() {
+    if mode.emit_diagnostics && is_recursive_scc && proc_ir.contracts.decreases.is_none() {
         diagnostics.push(
             Diagnostic::new(
                 ERR_NONTERMINATING_RECURSION,
@@ -909,10 +1358,12 @@ fn verify_Or_summarize_proc(
         scc_idx,
         inferred_summaries,
         entry_targets,
-        emit_diagnostics,
+        mode,
         zeno_spec,
         lin_defs: BTreeMap::new(),
         eq_witnesses: Vec::new(),
+        branch_path: Vec::new(),
+        overflow_safe_out,
         diagnostics,
     };
 
@@ -926,14 +1377,55 @@ struct ProcVerifyWalker<'a, 'b> {
     scc_idx: usize,
     inferred_summaries: &'a BTreeMap<usize, OctDomain>,
     entry_targets: Vec<String>,
-    emit_diagnostics: bool,
+    mode: VerifyPassMode,
     zeno_spec: Option<&'a ZenoSpec>,
     lin_defs: BTreeMap<String, LinDef>,
     eq_witnesses: Vec<EqBytesWitness>,
+    branch_path: Vec<bool>,
+    overflow_safe_out: Option<&'b mut PreDceSafeSet>,
     diagnostics: &'b mut Vec<Diagnostic>,
 }
 
 impl ProcVerifyWalker<'_, '_> {
+    fn record_arith_safe(&mut self, out_reg: &str) {
+        if let Some(safe_out) = self.overflow_safe_out.as_deref_mut() {
+            safe_out.insert((
+                self.proc_ir.name.clone(),
+                self.branch_path.clone(),
+                out_reg.to_string(),
+            ));
+        }
+    }
+
+    fn record_unreachable_arith_body(&mut self, body: &LpvmBody) {
+        if self.overflow_safe_out.is_none() {
+            return;
+        }
+        self.record_unreachable_arith_from(&body.goals, &body.end);
+    }
+
+    fn record_unreachable_arith_from(&mut self, goals: &[LpvmGoal], end: &LpvmEnd) {
+        if self.overflow_safe_out.is_none() {
+            return;
+        }
+        for goal in goals {
+            if let Some((_, _, _, out_reg)) = classify_arith_goal(goal, self.mctx.name_to_idx) {
+                self.record_arith_safe(&out_reg.name);
+            }
+        }
+        if let LpvmEnd::SwitchCmp {
+            on_true, on_false, ..
+        } = end
+        {
+            self.branch_path.push(true);
+            self.record_unreachable_arith_body(on_true);
+            self.branch_path.pop();
+            self.branch_path.push(false);
+            self.record_unreachable_arith_body(on_false);
+            self.branch_path.pop();
+        }
+    }
+
     fn walk_body(
         &mut self,
         body: &LpvmBody,
@@ -941,6 +1433,7 @@ impl ProcVerifyWalker<'_, '_> {
         ancestors: &mut Vec<AncestorStep>,
     ) -> OctDomain {
         if psi.is_unsat_bounded(DEFAULT_MAX_SPLITS) {
+            self.record_unreachable_arith_body(body);
             return OctDomain::bot();
         }
 
@@ -948,20 +1441,27 @@ impl ProcVerifyWalker<'_, '_> {
         let base_eq_len = self.eq_witnesses.len();
         let saved_lin_defs = self.lin_defs.clone();
 
-        for goal in &body.goals {
+        for (goal_idx, goal) in body.goals.iter().enumerate() {
             if psi.is_unsat_bounded(DEFAULT_MAX_SPLITS) {
+                self.record_unreachable_arith_from(&body.goals[goal_idx..], &body.end);
                 ancestors.truncate(base_len);
                 self.eq_witnesses.truncate(base_eq_len);
                 self.lin_defs = saved_lin_defs;
                 return OctDomain::bot();
             }
 
-            if self.emit_diagnostics {
-                self.check_goal_obligations(goal, &psi, ancestors);
-            }
+            let arith_safe = if self.mode.emit_diagnostics {
+                self.check_goal_obligations(goal, &psi, ancestors)
+            } else if self.mode.machine_width
+                && (self.overflow_safe_out.is_some() || !self.mode.clamp_arith_on_fail)
+            {
+                self.check_arith_goal_only(goal, &psi, ancestors)
+            } else {
+                false
+            };
 
             let pre = psi.clone();
-            self.apply_goal_forward(goal, &mut psi);
+            self.apply_goal_forward(goal, &mut psi, arith_safe);
             ancestors.push(AncestorStep::Goal {
                 pre_state: pre,
                 goal: goal.clone(),
@@ -971,7 +1471,7 @@ impl ProcVerifyWalker<'_, '_> {
         let result = match &body.end {
             LpvmEnd::Done => {
                 if !psi.is_unsat_bounded(DEFAULT_MAX_SPLITS) {
-                    if self.emit_diagnostics {
+                    if self.mode.emit_diagnostics {
                         self.check_leaf_ensures(&psi, ancestors);
                     }
                     if let Some(zeno) = self.zeno_spec {
@@ -999,7 +1499,9 @@ impl ProcVerifyWalker<'_, '_> {
                     rhs_c,
                 );
                 apply_eq_bytes_refinements(&mut psi_pos, &self.eq_witnesses);
+                self.branch_path.push(true);
                 let out_pos = if psi_pos.is_unsat_bounded(DEFAULT_MAX_SPLITS) {
+                    self.record_unreachable_arith_body(on_true);
                     OctDomain::bot()
                 } else {
                     ancestors.push(AncestorStep::Guard {
@@ -1015,6 +1517,7 @@ impl ProcVerifyWalker<'_, '_> {
                     ancestors.pop();
                     r
                 };
+                self.branch_path.pop();
 
                 let neg_op = op.complement();
                 let mut psi_neg = psi.clone();
@@ -1026,7 +1529,9 @@ impl ProcVerifyWalker<'_, '_> {
                     rhs_c,
                 );
                 apply_eq_bytes_refinements(&mut psi_neg, &self.eq_witnesses);
+                self.branch_path.push(false);
                 let out_neg = if psi_neg.is_unsat_bounded(DEFAULT_MAX_SPLITS) {
+                    self.record_unreachable_arith_body(on_false);
                     OctDomain::bot()
                 } else {
                     ancestors.push(AncestorStep::Guard {
@@ -1042,6 +1547,7 @@ impl ProcVerifyWalker<'_, '_> {
                     ancestors.pop();
                     r
                 };
+                self.branch_path.pop();
 
                 out_pos.join(&out_neg)
             }
@@ -1053,22 +1559,35 @@ impl ProcVerifyWalker<'_, '_> {
         result
     }
 
+    fn check_arith_goal_only(
+        &mut self,
+        goal: &LpvmGoal,
+        psi: &OctDomain,
+        ancestors: &[AncestorStep],
+    ) -> bool {
+        let Some((arith, op, inputs, out_reg)) = classify_arith_goal(goal, self.mctx.name_to_idx)
+        else {
+            return false;
+        };
+        let safe = self.check_arith_obligations(goal, arith, op, inputs, psi, ancestors);
+        if safe {
+            self.record_arith_safe(&out_reg.name);
+        }
+        safe
+    }
+
     fn check_goal_obligations(
         &mut self,
         goal: &LpvmGoal,
         psi: &OctDomain,
         ancestors: &[AncestorStep],
-    ) {
+    ) -> bool {
         match goal {
             LpvmGoal::AssertCmp { op, lhs, rhs } => {
                 let (lv, lc) = val_to_norm(lhs);
                 let (rv, rc) = val_to_norm(rhs);
                 if let Some((witness, site_state)) = self.find_counterexample(
-                    *op,
-                    lv.as_deref(),
-                    lc,
-                    rv.as_deref(),
-                    rc,
+                    NormCmp::new(*op, lv.as_deref(), lc, rv.as_deref(), rc),
                     psi,
                     ancestors,
                 ) {
@@ -1099,15 +1618,14 @@ impl ProcVerifyWalker<'_, '_> {
                         ),
                     );
                 }
+                false
             }
 
             LpvmGoal::PrimOp {
                 op,
                 inputs,
                 outputs,
-            } => {
-                self.check_prim_obligations(goal, op, inputs, outputs, psi, ancestors);
-            }
+            } => self.check_prim_obligations(goal, op, inputs, outputs, psi, ancestors),
 
             LpvmGoal::Call {
                 callee,
@@ -1123,9 +1641,10 @@ impl ProcVerifyWalker<'_, '_> {
                         psi,
                         ancestors,
                     );
+                    false
                 } else {
                     // Unresolved external call treated via primitive registry if registered.
-                    self.check_prim_obligations(goal, callee, inputs, outputs, psi, ancestors);
+                    self.check_prim_obligations(goal, callee, inputs, outputs, psi, ancestors)
                 }
             }
 
@@ -1135,7 +1654,7 @@ impl ProcVerifyWalker<'_, '_> {
             | LpvmGoal::PackInl { .. }
             | LpvmGoal::PackInr { .. }
             | LpvmGoal::PackPair { .. }
-            | LpvmGoal::UnpackPair { .. } => {}
+            | LpvmGoal::UnpackPair { .. } => false,
         }
     }
 
@@ -1147,66 +1666,37 @@ impl ProcVerifyWalker<'_, '_> {
         outputs: &[TypedReg],
         psi: &OctDomain,
         ancestors: &[AncestorStep],
-    ) {
+    ) -> bool {
         if op == "slice_bytes" && inputs.len() == 3 && outputs.len() == 1 {
             self.check_slice_bytes_obligations(goal, inputs, psi, ancestors);
-            return;
+            return false;
         }
 
-        if op == "div_int" && inputs.len() >= 2 {
-            let divisor = &inputs[1];
-            let (dv, dc) = val_to_norm(divisor);
-            if let Some((witness, site_state)) = self.find_counterexample(
-                CmpOp::Ne,
-                dv.as_deref(),
-                dc,
-                None,
-                0,
-                psi,
-                ancestors,
-            ) {
-                let wit_str = self.format_entry_witness(&witness);
-                let div_val = eval_val_in_state(divisor, &site_state).unwrap_or(0);
-                self.diagnostics.push(
-                    Diagnostic::new(
-                        ERR_DIV_BY_ZERO,
-                        self.proc_ir.span.clone(),
-                        format!(
-                            "Primitive `{}` requires `{} != 0`, but entry witness `{}` produces `{} = {}`.",
-                            goal, divisor, wit_str, divisor, div_val
-                        ),
-                    )
-                    .with_repairs([
-                        format!(
-                            "Guard `div_int` inside `switch_cmp !=({}, 0)` with an explicit zero-divisor fallback branch",
-                            divisor
-                        ),
-                        format!(
-                            "strengthen `{}`'s `requires` contract to exclude `{}`",
-                            self.proc_ir.name, wit_str
-                        ),
-                    ])
-                    .with_blind_spot(
-                        "Proves divisor non-zero over mathematical integers `ℤ`; signed `MIN_INT / -1` fixed-width overflow is not checked until machine-width lowering.",
-                    ),
-                );
+        if let Some((arith, arith_name, arith_ins, out_reg)) =
+            classify_arith_parts(op, inputs, outputs)
+        {
+            let safe =
+                self.check_arith_obligations(goal, arith, arith_name, arith_ins, psi, ancestors);
+            if safe {
+                self.record_arith_safe(&out_reg.name);
             }
-            return;
+            return safe;
+        }
+
+        if (op == "div_int" || op == "mod_int") && inputs.len() >= 2 {
+            self.check_divisor_nonzero(goal, op, &inputs[1], psi, ancestors);
+            return false;
         }
 
         let Some(spec) = self.mctx.registry.get(op) else {
-            return;
+            return false;
         };
         for req in &spec.requires {
             let inst = subst_rel_atom(req, &spec.inputs, &spec.outputs, inputs, outputs);
             let (lv, lc) = OctDomain::normalize_lin_term(&inst.lhs);
             let (rv, rc) = OctDomain::normalize_lin_term(&inst.rhs);
             if let Some((witness, _)) = self.find_counterexample(
-                inst.op,
-                lv.as_deref(),
-                lc,
-                rv.as_deref(),
-                rc,
+                NormCmp::new(inst.op, lv.as_deref(), lc, rv.as_deref(), rc),
                 psi,
                 ancestors,
             ) {
@@ -1238,6 +1728,658 @@ impl ProcVerifyWalker<'_, '_> {
                 break;
             }
         }
+        false
+    }
+
+    fn check_divisor_nonzero(
+        &mut self,
+        goal: &LpvmGoal,
+        op: &str,
+        divisor: &LpvmVal,
+        psi: &OctDomain,
+        ancestors: &[AncestorStep],
+    ) -> bool {
+        let (dv, dc) = val_to_norm(divisor);
+        if let Some((witness, site_state)) = self.find_counterexample(
+            NormCmp::new(CmpOp::Ne, dv.as_deref(), dc, None, 0),
+            psi,
+            ancestors,
+        ) {
+            if self.mode.emit_diagnostics {
+                let wit_str = self.format_entry_witness(&witness);
+                let div_val = eval_val_in_state(divisor, &site_state).unwrap_or(0);
+                self.diagnostics.push(
+                    Diagnostic::new(
+                        ERR_DIV_BY_ZERO,
+                        self.proc_ir.span.clone(),
+                        format!(
+                            "Primitive `{}` requires `{} != 0`, but entry witness `{}` produces `{} = {}`.",
+                            goal, divisor, wit_str, divisor, div_val
+                        ),
+                    )
+                    .with_repairs([
+                        format!(
+                            "Guard `{}` inside `switch_cmp !=({}, 0)` with an explicit zero-divisor fallback branch",
+                            op, divisor
+                        ),
+                        format!(
+                            "strengthen `{}`'s `requires` contract to exclude `{}`",
+                            self.proc_ir.name, wit_str
+                        ),
+                    ])
+                    .with_blind_spot(
+                        "Proves divisor non-zero over mathematical integers `ℤ`; signed `MIN_INT / -1` fixed-width overflow is not checked until machine-width lowering.",
+                    ),
+                );
+            }
+            return false;
+        }
+        true
+    }
+
+    fn check_arith_obligations(
+        &mut self,
+        goal: &LpvmGoal,
+        arith: ArithOp,
+        op: &str,
+        inputs: &[LpvmVal],
+        psi: &OctDomain,
+        ancestors: &[AncestorStep],
+    ) -> bool {
+        match arith {
+            ArithOp::Div | ArithOp::Mod => {
+                // Step 1: Divisor non-zero has unconditional first priority (`E-VERIFY-DIV-BY-ZERO`).
+                if !self.check_divisor_nonzero(goal, op, &inputs[1], psi, ancestors) {
+                    return false;
+                }
+                if !self.mode.machine_width {
+                    return false;
+                }
+                // Step 2: Signed `i64::MIN / -1` and `i64::MIN % -1` exclusion.
+                let (lv, lc) = val_to_norm(&inputs[0]);
+                let (rv, rc) = val_to_norm(&inputs[1]);
+                let mut err = psi.clone();
+                err.add_cmp_normalized(CmpOp::Eq, lv.as_deref(), lc, None, MIN_I64);
+                err.add_cmp_normalized(CmpOp::Eq, rv.as_deref(), rc, None, -1);
+                if let Some((witness, _site_state)) = self.propagate_err_backward(err, ancestors) {
+                    if self.mode.emit_overflow_diagnostics {
+                        self.emit_div_min_overflow_diag(goal, op, &inputs[0], &inputs[1], &witness);
+                    }
+                    return false;
+                }
+                true
+            }
+            ArithOp::Add => {
+                if !self.mode.machine_width {
+                    return false;
+                }
+                self.check_add_overflow(goal, inputs, psi, ancestors)
+            }
+            ArithOp::Sub => {
+                if !self.mode.machine_width {
+                    return false;
+                }
+                self.check_sub_overflow(goal, inputs, psi, ancestors)
+            }
+            ArithOp::Neg => {
+                if !self.mode.machine_width {
+                    return false;
+                }
+                self.check_neg_overflow(goal, inputs, psi, ancestors)
+            }
+            ArithOp::Mul => {
+                if !self.mode.machine_width {
+                    return false;
+                }
+                self.check_mul_overflow(goal, inputs, psi, ancestors)
+            }
+        }
+    }
+
+    fn check_add_overflow(
+        &mut self,
+        goal: &LpvmGoal,
+        inputs: &[LpvmVal],
+        psi: &OctDomain,
+        ancestors: &[AncestorStep],
+    ) -> bool {
+        let (lv, lc) = val_to_norm(&inputs[0]);
+        let (rv, rc) = val_to_norm(&inputs[1]);
+
+        // `(Add-Ovf-Hi)`: `lhs + rhs <= MAX_I64`
+        let hi_cex = match (lv.as_deref(), rv.as_deref()) {
+            (None, None) => {
+                if lc + rc > MAX_I64 {
+                    self.propagate_err_backward(psi.clone(), ancestors)
+                } else {
+                    None
+                }
+            }
+            (Some(x), None) => self.find_counterexample(
+                NormCmp::new(CmpOp::Le, Some(x), lc + rc, None, MAX_I64),
+                psi,
+                ancestors,
+            ),
+            (None, Some(y)) => self.find_counterexample(
+                NormCmp::new(CmpOp::Le, Some(y), lc + rc, None, MAX_I64),
+                psi,
+                ancestors,
+            ),
+            (Some(x), Some(y)) => {
+                let mut err = psi.clone();
+                err.add_neg_sum_le(x, y, -(MAX_I64 + 1));
+                self.propagate_err_backward(err, ancestors)
+            }
+        };
+        if let Some((witness, site_state)) = hi_cex {
+            if self.mode.emit_overflow_diagnostics {
+                self.emit_binary_range_overflow_diag(
+                    goal,
+                    "add_int",
+                    "+",
+                    inputs,
+                    &witness,
+                    &site_state,
+                );
+            }
+            return false;
+        }
+
+        // `(Add-Ovf-Lo)`: `MIN_I64 <= lhs + rhs`
+        let lo_cex = match (lv.as_deref(), rv.as_deref()) {
+            (None, None) => {
+                if lc + rc < MIN_I64 {
+                    self.propagate_err_backward(psi.clone(), ancestors)
+                } else {
+                    None
+                }
+            }
+            (Some(x), None) => self.find_counterexample(
+                NormCmp::new(CmpOp::Le, None, MIN_I64, Some(x), lc + rc),
+                psi,
+                ancestors,
+            ),
+            (None, Some(y)) => self.find_counterexample(
+                NormCmp::new(CmpOp::Le, None, MIN_I64, Some(y), lc + rc),
+                psi,
+                ancestors,
+            ),
+            (Some(x), Some(y)) => {
+                let mut err = psi.clone();
+                err.add_sum_le(x, y, MIN_I64 - 1);
+                self.propagate_err_backward(err, ancestors)
+            }
+        };
+        if let Some((witness, site_state)) = lo_cex {
+            if self.mode.emit_overflow_diagnostics {
+                self.emit_binary_range_overflow_diag(
+                    goal,
+                    "add_int",
+                    "+",
+                    inputs,
+                    &witness,
+                    &site_state,
+                );
+            }
+            return false;
+        }
+
+        true
+    }
+
+    fn check_sub_overflow(
+        &mut self,
+        goal: &LpvmGoal,
+        inputs: &[LpvmVal],
+        psi: &OctDomain,
+        ancestors: &[AncestorStep],
+    ) -> bool {
+        if inputs[0] == inputs[1] {
+            return true;
+        }
+        let (lv, lc) = val_to_norm(&inputs[0]);
+        let (rv, rc) = val_to_norm(&inputs[1]);
+
+        // `(Sub-Ovf-Hi)`: `lhs - rhs <= MAX_I64`
+        let hi_cex = match (lv.as_deref(), rv.as_deref()) {
+            (None, None) => {
+                if lc - rc > MAX_I64 {
+                    self.propagate_err_backward(psi.clone(), ancestors)
+                } else {
+                    None
+                }
+            }
+            (Some(x), None) => self.find_counterexample(
+                NormCmp::new(CmpOp::Le, Some(x), lc - rc, None, MAX_I64),
+                psi,
+                ancestors,
+            ),
+            (None, Some(y)) => self.find_counterexample(
+                NormCmp::new(CmpOp::Le, None, lc - rc, Some(y), MAX_I64),
+                psi,
+                ancestors,
+            ),
+            (Some(x), Some(y)) => self.find_counterexample(
+                NormCmp::new(CmpOp::Le, Some(x), 0, Some(y), MAX_I64),
+                psi,
+                ancestors,
+            ),
+        };
+        if let Some((witness, site_state)) = hi_cex {
+            if self.mode.emit_overflow_diagnostics {
+                self.emit_binary_range_overflow_diag(
+                    goal,
+                    "sub_int",
+                    "-",
+                    inputs,
+                    &witness,
+                    &site_state,
+                );
+            }
+            return false;
+        }
+
+        // `(Sub-Ovf-Lo)`: `MIN_I64 <= lhs - rhs`
+        let lo_cex = match (lv.as_deref(), rv.as_deref()) {
+            (None, None) => {
+                if lc - rc < MIN_I64 {
+                    self.propagate_err_backward(psi.clone(), ancestors)
+                } else {
+                    None
+                }
+            }
+            (Some(x), None) => self.find_counterexample(
+                NormCmp::new(CmpOp::Le, None, MIN_I64, Some(x), lc - rc),
+                psi,
+                ancestors,
+            ),
+            (None, Some(y)) => self.find_counterexample(
+                NormCmp::new(CmpOp::Le, Some(y), rc - lc, None, -MIN_I64),
+                psi,
+                ancestors,
+            ),
+            (Some(x), Some(y)) => self.find_counterexample(
+                NormCmp::new(CmpOp::Le, Some(y), 0, Some(x), -MIN_I64),
+                psi,
+                ancestors,
+            ),
+        };
+        if let Some((witness, site_state)) = lo_cex {
+            if self.mode.emit_overflow_diagnostics {
+                self.emit_binary_range_overflow_diag(
+                    goal,
+                    "sub_int",
+                    "-",
+                    inputs,
+                    &witness,
+                    &site_state,
+                );
+            }
+            return false;
+        }
+
+        true
+    }
+
+    fn check_neg_overflow(
+        &mut self,
+        goal: &LpvmGoal,
+        inputs: &[LpvmVal],
+        psi: &OctDomain,
+        ancestors: &[AncestorStep],
+    ) -> bool {
+        let (xv, xc) = val_to_norm(&inputs[0]);
+
+        // `(Neg-Ovf-Hi)`: `-x <= MAX_I64`, i.e., `x >= -MAX_I64`
+        let hi_cex = match xv.as_deref() {
+            None => {
+                if -xc > MAX_I64 {
+                    self.propagate_err_backward(psi.clone(), ancestors)
+                } else {
+                    None
+                }
+            }
+            Some(rx) => self.find_counterexample(
+                NormCmp::new(CmpOp::Ge, Some(rx), 0, None, -MAX_I64),
+                psi,
+                ancestors,
+            ),
+        };
+        if let Some((witness, site_state)) = hi_cex {
+            if self.mode.emit_overflow_diagnostics {
+                self.emit_neg_overflow_diag(goal, &inputs[0], &witness, &site_state);
+            }
+            return false;
+        }
+
+        // `(Neg-Ovf-Lo)`: `MIN_I64 <= -x`, i.e., `x <= -MIN_I64`
+        let lo_cex = match xv.as_deref() {
+            None => {
+                if -xc < MIN_I64 {
+                    self.propagate_err_backward(psi.clone(), ancestors)
+                } else {
+                    None
+                }
+            }
+            Some(rx) => self.find_counterexample(
+                NormCmp::new(CmpOp::Le, Some(rx), 0, None, -MIN_I64),
+                psi,
+                ancestors,
+            ),
+        };
+        if let Some((witness, site_state)) = lo_cex {
+            if self.mode.emit_overflow_diagnostics {
+                self.emit_neg_overflow_diag(goal, &inputs[0], &witness, &site_state);
+            }
+            return false;
+        }
+
+        true
+    }
+
+    fn check_mul_overflow(
+        &mut self,
+        goal: &LpvmGoal,
+        inputs: &[LpvmVal],
+        psi: &OctDomain,
+        ancestors: &[AncestorStep],
+    ) -> bool {
+        // Case M1: Zero annihilation.
+        let s_lhs = self.singleton_val(&inputs[0], psi);
+        let s_rhs = self.singleton_val(&inputs[1], psi);
+        if s_lhs == Some(0) || s_rhs == Some(0) {
+            return true;
+        }
+
+        // Case M2: Constant / singleton multiplier `c != 0`.
+        let const_case = if let Some(c) = s_rhs {
+            Some((&inputs[0], c))
+        } else {
+            s_lhs.map(|c| (&inputs[1], c))
+        };
+        if let Some((other_val, c)) = const_case {
+            let (vv, vc) = val_to_norm(other_val);
+            let (hi_cmp, lo_cmp) = if c > 0 {
+                (
+                    NormCmp::new(CmpOp::Le, vv.as_deref(), vc, None, MAX_I64 / c),
+                    NormCmp::new(CmpOp::Ge, vv.as_deref(), vc, None, MIN_I64 / c),
+                )
+            } else {
+                let a = -c;
+                (
+                    NormCmp::new(CmpOp::Ge, vv.as_deref(), vc, None, (-MAX_I64) / a),
+                    NormCmp::new(CmpOp::Le, vv.as_deref(), vc, None, (-MIN_I64) / a),
+                )
+            };
+
+            if let Some((witness, site_state)) = self
+                .find_counterexample(hi_cmp, psi, ancestors)
+                .or_else(|| self.find_counterexample(lo_cmp, psi, ancestors))
+            {
+                if self.mode.emit_overflow_diagnostics {
+                    self.emit_binary_range_overflow_diag(
+                        goal,
+                        "mul_int",
+                        "*",
+                        inputs,
+                        &witness,
+                        &site_state,
+                    );
+                }
+                return false;
+            }
+            return true;
+        }
+
+        // Case M3: Symbolic × Symbolic `Reg(x) * Reg(y)`.
+        let (LpvmVal::Reg(x), LpvmVal::Reg(y)) = (&inputs[0], &inputs[1]) else {
+            return false;
+        };
+        let (lx, ux) = psi.var_bounds(x);
+        let (ly, uy) = psi.var_bounds(y);
+        if let (Some(lx), Some(ux), Some(ly), Some(uy)) = (lx, ux, ly, uy) {
+            if let (Some(p1), Some(p2), Some(p3), Some(p4)) = (
+                lx.checked_mul(ly),
+                lx.checked_mul(uy),
+                ux.checked_mul(ly),
+                ux.checked_mul(uy),
+            ) {
+                let p_min = p1.min(p2).min(p3).min(p4);
+                let p_max = p1.max(p2).max(p3).max(p4);
+                if p_min >= MIN_I64 && p_max <= MAX_I64 {
+                    return true;
+                }
+            }
+        }
+
+        if !self.mode.emit_overflow_diagnostics {
+            return false;
+        }
+
+        let lx_eff = lx.unwrap_or(MIN_I64).max(MIN_I64);
+        let ux_eff = ux.unwrap_or(MAX_I64).min(MAX_I64);
+        let ly_eff = ly.unwrap_or(MIN_I64).max(MIN_I64);
+        let uy_eff = uy.unwrap_or(MAX_I64).min(MAX_I64);
+
+        let mut quadrant_cex: Option<(BTreeMap<String, i64>, OctDomain)> = None;
+
+        // 1. `(+, +)` quadrant: `ux_eff * uy_eff > MAX_I64`
+        if quadrant_cex.is_none() && ux_eff >= 1 && uy_eff >= 1 && ux_eff * uy_eff > MAX_I64 {
+            if x == y {
+                let mut err = psi.clone();
+                err.add_var_ge(x, ISQRT_MAX_I64_PLUS_1);
+                quadrant_cex = self.propagate_err_backward(err, ancestors);
+            } else {
+                let mut err1 = psi.clone();
+                err1.add_var_ge(x, ux_eff);
+                err1.add_var_ge(y, (MAX_I64 / ux_eff) + 1);
+                quadrant_cex = self.propagate_err_backward(err1, ancestors).or_else(|| {
+                    let mut err2 = psi.clone();
+                    err2.add_var_ge(y, uy_eff);
+                    err2.add_var_ge(x, (MAX_I64 / uy_eff) + 1);
+                    self.propagate_err_backward(err2, ancestors)
+                });
+            }
+        }
+
+        // 2. `(-, -)` quadrant: `lx_eff * ly_eff > MAX_I64`
+        if quadrant_cex.is_none() && lx_eff <= -1 && ly_eff <= -1 && lx_eff * ly_eff > MAX_I64 {
+            if x == y {
+                let mut err = psi.clone();
+                err.add_var_le(x, -ISQRT_MAX_I64_PLUS_1);
+                quadrant_cex = self.propagate_err_backward(err, ancestors);
+            } else {
+                let mut err1 = psi.clone();
+                err1.add_var_le(x, lx_eff);
+                err1.add_var_le(y, -((MAX_I64 / (-lx_eff)) + 1));
+                quadrant_cex = self.propagate_err_backward(err1, ancestors).or_else(|| {
+                    let mut err2 = psi.clone();
+                    err2.add_var_le(y, ly_eff);
+                    err2.add_var_le(x, -((MAX_I64 / (-ly_eff)) + 1));
+                    self.propagate_err_backward(err2, ancestors)
+                });
+            }
+        }
+
+        // 3. `(+, -)` quadrant: `ux_eff * ly_eff < MIN_I64`
+        if quadrant_cex.is_none() && ux_eff >= 1 && ly_eff <= -1 && ux_eff * ly_eff < MIN_I64 {
+            let mut err1 = psi.clone();
+            err1.add_var_ge(x, ux_eff);
+            err1.add_var_le(y, -(((-MIN_I64) / ux_eff) + 1));
+            quadrant_cex = self.propagate_err_backward(err1, ancestors).or_else(|| {
+                let mut err2 = psi.clone();
+                err2.add_var_le(y, ly_eff);
+                err2.add_var_ge(x, ((-MIN_I64) / (-ly_eff)) + 1);
+                self.propagate_err_backward(err2, ancestors)
+            });
+        }
+
+        // 4. `(-, +)` quadrant: `lx_eff * uy_eff < MIN_I64`
+        if quadrant_cex.is_none() && lx_eff <= -1 && uy_eff >= 1 && lx_eff * uy_eff < MIN_I64 {
+            let mut err1 = psi.clone();
+            err1.add_var_le(x, lx_eff);
+            err1.add_var_ge(y, ((-MIN_I64) / (-lx_eff)) + 1);
+            quadrant_cex = self.propagate_err_backward(err1, ancestors).or_else(|| {
+                let mut err2 = psi.clone();
+                err2.add_var_ge(y, uy_eff);
+                err2.add_var_le(x, -(((-MIN_I64) / uy_eff) + 1));
+                self.propagate_err_backward(err2, ancestors)
+            });
+        }
+
+        if let Some((witness, site_state)) = quadrant_cex {
+            self.emit_binary_range_overflow_diag(
+                goal,
+                "mul_int",
+                "*",
+                inputs,
+                &witness,
+                &site_state,
+            );
+            return false;
+        }
+
+        // Conservative interval over-approximation fallback when relational constraints cut off corners.
+        let p1 = lx_eff * ly_eff;
+        let p2 = lx_eff * uy_eff;
+        let p3 = ux_eff * ly_eff;
+        let p4 = ux_eff * uy_eff;
+        let p_min = p1.min(p2).min(p3).min(p4);
+        let p_max = p1.max(p2).max(p3).max(p4);
+        let witness = self
+            .propagate_err_backward(psi.clone(), ancestors)
+            .map(|(w, _)| w)
+            .or_else(|| psi.extract_witness(&self.entry_targets))
+            .unwrap_or_default();
+        let wit_str = self.format_entry_witness(&witness);
+        self.diagnostics.push(
+            Diagnostic::new(
+                ERR_INT_OVERFLOW,
+                self.proc_ir.span.clone(),
+                format!(
+                    "Primitive `{}` cannot be proven within signed 64-bit `Int` (`[-9223372036854775808, 9223372036854775807]`): abstract product range `[{}, {}]` exceeds `i64` bounds (sample entry witness `{}`).",
+                    goal, p_min, p_max, wit_str
+                ),
+            )
+            .with_repairs(self.range_overflow_repairs("mul_int", &wit_str))
+            .with_blind_spot(OVERFLOW_BLIND_SPOT),
+        );
+        false
+    }
+
+    fn range_overflow_repairs(&self, op: &str, wit_str: &str) -> [String; 3] {
+        [
+            format!(
+                "Strengthen `{}`'s `requires` contract to bound operands within `i64` range (excluding `{}`)",
+                self.proc_ir.name, wit_str
+            ),
+            format!(
+                "guard `{}` behind a `switch_cmp` range check before computing the result",
+                op
+            ),
+            "compile under default `OverflowPolicy::AllowMathematical` (omit `--strict-i64`) if runtime checked overflow traps are acceptable".to_string(),
+        ]
+    }
+
+    fn emit_binary_range_overflow_diag(
+        &mut self,
+        goal: &LpvmGoal,
+        op: &str,
+        sym: &str,
+        inputs: &[LpvmVal],
+        witness: &BTreeMap<String, i64>,
+        site_state: &OctDomain,
+    ) {
+        let wit_str = self.format_entry_witness(witness);
+        let vals = eval_arith_operands_in_site(inputs, site_state);
+        let v_lhs = vals[0];
+        let v_rhs = vals[1];
+        let v_res = match sym {
+            "+" => v_lhs + v_rhs,
+            "-" => v_lhs - v_rhs,
+            _ => v_lhs * v_rhs,
+        };
+        let bound_note = if v_res > MAX_I64 {
+            "> 9223372036854775807"
+        } else {
+            "< -9223372036854775808"
+        };
+        self.diagnostics.push(
+            Diagnostic::new(
+                ERR_INT_OVERFLOW,
+                self.proc_ir.span.clone(),
+                format!(
+                    "Primitive `{}` overflows signed 64-bit `Int` (`[-9223372036854775808, 9223372036854775807]`): entry witness `{}` yields `{} {} {} = {}` (`{}`).",
+                    goal, wit_str, v_lhs, sym, v_rhs, v_res, bound_note
+                ),
+            )
+            .with_repairs(self.range_overflow_repairs(op, &wit_str))
+            .with_blind_spot(OVERFLOW_BLIND_SPOT),
+        );
+    }
+
+    fn emit_neg_overflow_diag(
+        &mut self,
+        goal: &LpvmGoal,
+        operand: &LpvmVal,
+        witness: &BTreeMap<String, i64>,
+        site_state: &OctDomain,
+    ) {
+        let wit_str = self.format_entry_witness(witness);
+        let vals = eval_arith_operands_in_site(std::slice::from_ref(operand), site_state);
+        let v_lhs = vals[0];
+        let v_res = -v_lhs;
+        let bound_note = if v_res > MAX_I64 {
+            "> 9223372036854775807"
+        } else {
+            "< -9223372036854775808"
+        };
+        self.diagnostics.push(
+            Diagnostic::new(
+                ERR_INT_OVERFLOW,
+                self.proc_ir.span.clone(),
+                format!(
+                    "Primitive `{}` overflows signed 64-bit `Int` (`[-9223372036854775808, 9223372036854775807]`): entry witness `{}` yields `-({}) = {}` (`{}`).",
+                    goal, wit_str, v_lhs, v_res, bound_note
+                ),
+            )
+            .with_repairs(self.range_overflow_repairs("neg_int", &wit_str))
+            .with_blind_spot(OVERFLOW_BLIND_SPOT),
+        );
+    }
+
+    fn emit_div_min_overflow_diag(
+        &mut self,
+        goal: &LpvmGoal,
+        op: &str,
+        lhs: &LpvmVal,
+        rhs: &LpvmVal,
+        witness: &BTreeMap<String, i64>,
+    ) {
+        let wit_str = self.format_entry_witness(witness);
+        let sym = if op == "div_int" { "/" } else { "%" };
+        self.diagnostics.push(
+            Diagnostic::new(
+                ERR_INT_OVERFLOW,
+                self.proc_ir.span.clone(),
+                format!(
+                    "Primitive `{}` overflows signed 64-bit `Int` on `i64::MIN {} -1`: entry witness `{}` produces `{} = -9223372036854775808, {} = -1` (quotient `9223372036854775808 > 9223372036854775807`).",
+                    goal, sym, wit_str, lhs, rhs
+                ),
+            )
+            .with_repairs([
+                format!(
+                    "Guard `{}` against `{} == -9223372036854775808 && {} == -1` (e.g., handle `{} == -1` explicitly via `switch_cmp`)",
+                    op, lhs, rhs, rhs
+                ),
+                format!(
+                    "strengthen `{}`'s `requires` contract with `{} >= 1` or `{} > -9223372036854775808`",
+                    self.proc_ir.name, rhs, lhs
+                ),
+                "compile under default `OverflowPolicy::AllowMathematical` (omit `--strict-i64`) if runtime checked overflow traps are acceptable".to_string(),
+            ])
+            .with_blind_spot(OVERFLOW_BLIND_SPOT),
+        );
     }
 
     fn check_proc_call_obligations(
@@ -1259,11 +2401,7 @@ impl ProcVerifyWalker<'_, '_> {
             let (lv, lc) = OctDomain::normalize_lin_term(&inst.lhs);
             let (rv, rc) = OctDomain::normalize_lin_term(&inst.rhs);
             if let Some((witness, _)) = self.find_counterexample(
-                inst.op,
-                lv.as_deref(),
-                lc,
-                rv.as_deref(),
-                rc,
+                NormCmp::new(inst.op, lv.as_deref(), lc, rv.as_deref(), rc),
                 psi,
                 ancestors,
             ) {
@@ -1355,11 +2493,13 @@ impl ProcVerifyWalker<'_, '_> {
 
         // 1. Check `0 <= curr` (`curr.lhs - curr.rhs + curr.offset >= 0`).
         if let Some((wit, site)) = self.find_counterexample(
-            CmpOp::Ge,
-            curr.pos_var.as_deref(),
-            curr.offset,
-            curr.neg_var.as_deref(),
-            0,
+            NormCmp::new(
+                CmpOp::Ge,
+                curr.pos_var.as_deref(),
+                curr.offset,
+                curr.neg_var.as_deref(),
+                0,
+            ),
             psi,
             ancestors,
         ) {
@@ -1370,11 +2510,13 @@ impl ProcVerifyWalker<'_, '_> {
 
         // 2. Check `0 <= next`.
         if let Some((wit, site)) = self.find_counterexample(
-            CmpOp::Ge,
-            next.pos_var.as_deref(),
-            next.offset,
-            next.neg_var.as_deref(),
-            0,
+            NormCmp::new(
+                CmpOp::Ge,
+                next.pos_var.as_deref(),
+                next.offset,
+                next.neg_var.as_deref(),
+                0,
+            ),
             psi,
             ancestors,
         ) {
@@ -1403,11 +2545,7 @@ impl ProcVerifyWalker<'_, '_> {
             let (lv, lc) = OctDomain::normalize_lin_term(&ens.lhs);
             let (rv, rc) = OctDomain::normalize_lin_term(&ens.rhs);
             if let Some((witness, _)) = self.find_counterexample(
-                ens.op,
-                lv.as_deref(),
-                lc,
-                rv.as_deref(),
-                rc,
+                NormCmp::new(ens.op, lv.as_deref(), lc, rv.as_deref(), rc),
                 psi,
                 ancestors,
             ) {
@@ -1441,21 +2579,16 @@ impl ProcVerifyWalker<'_, '_> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn find_counterexample(
         &self,
-        op: CmpOp,
-        lhs_var: Option<&str>,
-        lhs_c: i128,
-        rhs_var: Option<&str>,
-        rhs_c: i128,
+        cmp: NormCmp<'_>,
         psi: &OctDomain,
         ancestors: &[AncestorStep],
     ) -> Option<(BTreeMap<String, i64>, OctDomain)> {
-        let neg_ops: &[CmpOp] = if op == CmpOp::Eq {
+        let neg_ops: &[CmpOp] = if cmp.op == CmpOp::Eq {
             &[CmpOp::Lt, CmpOp::Gt]
         } else {
-            match op.complement() {
+            match cmp.op.complement() {
                 CmpOp::Eq => &[CmpOp::Eq],
                 CmpOp::Ne => &[CmpOp::Ne],
                 CmpOp::Lt => &[CmpOp::Lt],
@@ -1467,17 +2600,23 @@ impl ProcVerifyWalker<'_, '_> {
 
         for &neg_op in neg_ops {
             let mut err = psi.clone();
-            if let Some(v) = lhs_var {
+            if let Some(v) = cmp.lhs_var {
                 if v.contains('(') {
                     err.add_var_ge(v, 0);
+                    if self.mode.machine_width {
+                        err.add_var_le(v, MAX_I64);
+                    }
                 }
             }
-            if let Some(v) = rhs_var {
+            if let Some(v) = cmp.rhs_var {
                 if v.contains('(') {
                     err.add_var_ge(v, 0);
+                    if self.mode.machine_width {
+                        err.add_var_le(v, MAX_I64);
+                    }
                 }
             }
-            err.add_cmp_normalized(neg_op, lhs_var, lhs_c, rhs_var, rhs_c);
+            err.add_cmp_normalized(neg_op, cmp.lhs_var, cmp.lhs_c, cmp.rhs_var, cmp.rhs_c);
 
             if let Some(cex) = self.propagate_err_backward(err, ancestors) {
                 return Some(cex);
@@ -1554,17 +2693,40 @@ impl ProcVerifyWalker<'_, '_> {
         Some((witness, site_conditioned))
     }
 
-    fn apply_goal_forward(&mut self, goal: &LpvmGoal, psi: &mut OctDomain) {
+    fn apply_goal_forward(&mut self, goal: &LpvmGoal, psi: &mut OctDomain, arith_safe: bool) {
         if psi.is_bot() {
             return;
         }
-        // Seed measure/bool axioms for any newly defined registers.
+        let arith_out_name =
+            classify_arith_goal(goal, self.mctx.name_to_idx).map(|(_, _, _, out)| out.name.clone());
+        let is_scalar_copy = match goal {
+            LpvmGoal::PrimOp { op, .. } => {
+                matches!(
+                    op.as_str(),
+                    "copy_int" | "copy_bool" | "mov" | "_id_Int" | "_id_Bool"
+                )
+            }
+            LpvmGoal::Call { callee, .. } => {
+                !self.mctx.name_to_idx.contains_key(callee.as_str())
+                    && matches!(
+                        callee.as_str(),
+                        "copy_int" | "copy_bool" | "mov" | "_id_Int" | "_id_Bool"
+                    )
+            }
+            _ => false,
+        };
+        // Seed measure/bool/i64 axioms for newly defined registers, deferring `ArithOp`
+        // `Int` output clamping until after post-transfer (`specs/011-fixed-width-overflow.md` §2.2).
         for def in goal.defined_regs() {
             if psi.has_var(&def.name) {
                 psi.forget_var(&def.name);
             }
             self.lin_defs.remove(&def.name);
-            seed_reg_axioms(psi, def);
+            if (arith_out_name.is_some() || is_scalar_copy) && def.ty == PlainType::int() {
+                psi.ensure_var(&def.name);
+            } else {
+                seed_reg_axioms(psi, def, self.mode.machine_width);
+            }
         }
 
         match goal {
@@ -1612,6 +2774,13 @@ impl ProcVerifyWalker<'_, '_> {
             | LpvmGoal::PackPair { .. }
             | LpvmGoal::UnpackPair { .. } => {}
         }
+
+        if let Some(out_name) = arith_out_name {
+            if self.mode.machine_width && (arith_safe || self.mode.clamp_arith_on_fail) {
+                psi.add_var_ge(&out_name, MIN_I64);
+                psi.add_var_le(&out_name, MAX_I64);
+            }
+        }
     }
 
     fn apply_prim_post(
@@ -1621,6 +2790,7 @@ impl ProcVerifyWalker<'_, '_> {
         outputs: &[TypedReg],
         psi: &mut OctDomain,
     ) {
+        let mw = self.mode.machine_width;
         match op {
             "const_bytes" if inputs.len() == 1 && outputs.len() == 1 => {
                 let len_out = format!("len({})", outputs[0].name);
@@ -1630,6 +2800,9 @@ impl ProcVerifyWalker<'_, '_> {
                     psi.add_var_eq(&len_out, k);
                 } else {
                     psi.add_var_ge(&len_out, 0);
+                    if mw {
+                        psi.add_var_le(&len_out, MAX_I64);
+                    }
                 }
                 return;
             }
@@ -1657,17 +2830,27 @@ impl ProcVerifyWalker<'_, '_> {
                         let len_s0 = format!("len({})", s_in);
                         psi.add_var_ge(&len_b0, 0);
                         psi.add_var_ge(&len_s0, 0);
+                        if mw {
+                            psi.add_var_le(&len_b0, MAX_I64);
+                            psi.add_var_le(&len_s0, MAX_I64);
+                        }
                         psi.assign_add_vars(&len_b1, &len_b0, &len_s0);
                     }
                     (LpvmVal::Reg(b_in), LpvmVal::Bytes(lit)) => {
                         let len_b0 = format!("len({})", b_in);
                         let k = i128::try_from(lit.len()).unwrap_or(i128::from(i64::MAX));
                         psi.add_var_ge(&len_b0, 0);
+                        if mw {
+                            psi.add_var_le(&len_b0, MAX_I64);
+                        }
                         psi.add_diff_eq(&len_b1, &len_b0, k);
                     }
                     _ => {
                         psi.add_var_ge(&len_b1, 0);
                     }
+                }
+                if mw {
+                    psi.add_var_le(&len_b1, MAX_I64);
                 }
                 return;
             }
@@ -1675,11 +2858,17 @@ impl ProcVerifyWalker<'_, '_> {
                 let len_out = format!("len({})", outputs[0].name);
                 psi.forget_var(&len_out);
                 psi.add_var_ge(&len_out, 0);
+                if mw {
+                    psi.add_var_le(&len_out, MAX_I64);
+                }
 
                 let (s_var, s_c) = match &inputs[0] {
                     LpvmVal::Reg(s_reg) => {
                         let len_s = format!("len({})", s_reg);
                         psi.add_var_ge(&len_s, 0);
+                        if mw {
+                            psi.add_var_le(&len_s, MAX_I64);
+                        }
                         (Some(len_s), 0i128)
                     }
                     LpvmVal::Bytes(lit) => (
@@ -1759,6 +2948,109 @@ impl ProcVerifyWalker<'_, '_> {
                 }
                 return;
             }
+            "neg_int" if inputs.len() == 1 && outputs.len() == 1 => {
+                let z = &outputs[0].name;
+                match &inputs[0] {
+                    LpvmVal::IntLit(c) => psi.add_var_eq(z, -i128::from(*c)),
+                    LpvmVal::BoolLit(b) => psi.add_var_eq(z, -i128::from(*b)),
+                    LpvmVal::Reg(rx) => psi.add_sum_eq(z, rx, 0),
+                    LpvmVal::Bytes(_) => {}
+                }
+                return;
+            }
+            "mul_int" if inputs.len() == 2 && outputs.len() == 1 => {
+                let z = &outputs[0].name;
+                let sx = self.singleton_val(&inputs[0], psi);
+                let sy = self.singleton_val(&inputs[1], psi);
+                if sx == Some(0) || sy == Some(0) {
+                    psi.add_var_eq(z, 0);
+                } else if sy == Some(1) {
+                    match &inputs[0] {
+                        LpvmVal::Reg(x) => psi.add_diff_eq(z, x, 0),
+                        LpvmVal::IntLit(c) => psi.add_var_eq(z, i128::from(*c)),
+                        LpvmVal::BoolLit(b) => psi.add_var_eq(z, i128::from(*b)),
+                        LpvmVal::Bytes(_) => {}
+                    }
+                } else if sx == Some(1) {
+                    match &inputs[1] {
+                        LpvmVal::Reg(y) => psi.add_diff_eq(z, y, 0),
+                        LpvmVal::IntLit(c) => psi.add_var_eq(z, i128::from(*c)),
+                        LpvmVal::BoolLit(b) => psi.add_var_eq(z, i128::from(*b)),
+                        LpvmVal::Bytes(_) => {}
+                    }
+                } else if sy == Some(-1) {
+                    match &inputs[0] {
+                        LpvmVal::Reg(x) => psi.add_sum_eq(z, x, 0),
+                        LpvmVal::IntLit(c) => psi.add_var_eq(z, -i128::from(*c)),
+                        LpvmVal::BoolLit(b) => psi.add_var_eq(z, -i128::from(*b)),
+                        LpvmVal::Bytes(_) => {}
+                    }
+                } else if sx == Some(-1) {
+                    match &inputs[1] {
+                        LpvmVal::Reg(y) => psi.add_sum_eq(z, y, 0),
+                        LpvmVal::IntLit(c) => psi.add_var_eq(z, -i128::from(*c)),
+                        LpvmVal::BoolLit(b) => psi.add_var_eq(z, -i128::from(*b)),
+                        LpvmVal::Bytes(_) => {}
+                    }
+                } else {
+                    let (lx, ux) = val_bounds(&inputs[0], psi);
+                    let (ly, uy) = val_bounds(&inputs[1], psi);
+                    if let (Some(lx), Some(ux), Some(ly), Some(uy)) = (lx, ux, ly, uy) {
+                        if let (Some(p1), Some(p2), Some(p3), Some(p4)) = (
+                            lx.checked_mul(ly),
+                            lx.checked_mul(uy),
+                            ux.checked_mul(ly),
+                            ux.checked_mul(uy),
+                        ) {
+                            let p_min = p1.min(p2).min(p3).min(p4);
+                            let p_max = p1.max(p2).max(p3).max(p4);
+                            if p_min >= -OCT_SAFE_BOUND {
+                                psi.add_var_ge(z, p_min);
+                            }
+                            if p_max <= OCT_SAFE_BOUND {
+                                psi.add_var_le(z, p_max);
+                            }
+                        }
+                    } else if let Some((other_bounds, c)) = sy
+                        .map(|c| ((lx, ux), c))
+                        .or_else(|| sx.map(|c| ((ly, uy), c)))
+                    {
+                        let (lo, hi) = other_bounds;
+                        if c > 0 {
+                            if let Some(p) = lo.and_then(|l| l.checked_mul(c)) {
+                                if (-OCT_SAFE_BOUND..=OCT_SAFE_BOUND).contains(&p) {
+                                    psi.add_var_ge(z, p);
+                                }
+                            }
+                            if let Some(p) = hi.and_then(|u| u.checked_mul(c)) {
+                                if (-OCT_SAFE_BOUND..=OCT_SAFE_BOUND).contains(&p) {
+                                    psi.add_var_le(z, p);
+                                }
+                            }
+                        } else if c < 0 {
+                            if let Some(p) = lo.and_then(|l| l.checked_mul(c)) {
+                                if (-OCT_SAFE_BOUND..=OCT_SAFE_BOUND).contains(&p) {
+                                    psi.add_var_le(z, p);
+                                }
+                            }
+                            if let Some(p) = hi.and_then(|u| u.checked_mul(c)) {
+                                if (-OCT_SAFE_BOUND..=OCT_SAFE_BOUND).contains(&p) {
+                                    psi.add_var_ge(z, p);
+                                }
+                            }
+                        }
+                    } else if (lx.is_some_and(|l| l >= 0) && ly.is_some_and(|l| l >= 0))
+                        || (ux.is_some_and(|u| u <= 0) && uy.is_some_and(|u| u <= 0))
+                    {
+                        psi.add_var_ge(z, 0);
+                    } else if (lx.is_some_and(|l| l >= 0) && uy.is_some_and(|u| u <= 0))
+                        || (ux.is_some_and(|u| u <= 0) && ly.is_some_and(|l| l >= 0))
+                    {
+                        psi.add_var_le(z, 0);
+                    }
+                }
+                return;
+            }
             "div_int" if inputs.len() == 2 && outputs.len() == 1 => {
                 let q = &outputs[0].name;
                 let (lx, ux) = val_bounds(&inputs[0], psi);
@@ -1796,13 +3088,56 @@ impl ProcVerifyWalker<'_, '_> {
                 }
                 return;
             }
+            "mod_int" if inputs.len() == 2 && outputs.len() == 1 => {
+                let r = &outputs[0].name;
+                let (lx, ux) = val_bounds(&inputs[0], psi);
+                let (ld, ud) = val_bounds(&inputs[1], psi);
+
+                if (lx == Some(0) && ux == Some(0))
+                    || (ld == Some(1) && ud == Some(1))
+                    || (ld == Some(-1) && ud == Some(-1))
+                {
+                    psi.add_var_eq(r, 0);
+                } else if lx.is_some_and(|l| l >= 0) && ld.is_some_and(|l| l >= 1) {
+                    psi.add_var_ge(r, 0);
+                    match &inputs[0] {
+                        LpvmVal::Reg(x) => psi.add_diff_le(r, x, 0),
+                        LpvmVal::IntLit(c) => psi.add_var_le(r, i128::from(*c)),
+                        LpvmVal::BoolLit(b) => psi.add_var_le(r, i128::from(*b)),
+                        LpvmVal::Bytes(_) => {}
+                    }
+                    match &inputs[1] {
+                        LpvmVal::Reg(d_reg) => {
+                            psi.add_diff_le(r, d_reg, -1);
+                            if let Some(u_d) = ud {
+                                psi.add_var_le(r, u_d - 1);
+                            }
+                        }
+                        LpvmVal::IntLit(c) => psi.add_var_le(r, i128::from(*c) - 1),
+                        LpvmVal::BoolLit(b) => psi.add_var_le(r, i128::from(*b) - 1),
+                        LpvmVal::Bytes(_) => {}
+                    }
+                } else if let (Some(l_d), Some(u_d)) = (ld, ud) {
+                    let m = l_d.abs().max(u_d.abs());
+                    if m >= 1 {
+                        let bound = m - 1;
+                        if bound <= OCT_SAFE_BOUND {
+                            let lo = if lx.is_some_and(|l| l >= 0) { 0 } else { -bound };
+                            let hi = if ux.is_some_and(|u| u <= 0) { 0 } else { bound };
+                            psi.add_var_ge(r, lo);
+                            psi.add_var_le(r, hi);
+                        }
+                    }
+                }
+                return;
+            }
             _ => {}
         }
 
         if let Some(spec) = self.mctx.registry.get(op) {
             for ens in &spec.ensures {
                 let inst = subst_rel_atom(ens, &spec.inputs, &spec.outputs, inputs, outputs);
-                seed_atom_measure_axioms(psi, &inst);
+                seed_atom_measure_axioms(psi, &inst, mw);
                 psi.add_rel_atom(&inst);
             }
         }
@@ -1821,7 +3156,7 @@ impl ProcVerifyWalker<'_, '_> {
 
         for ens in &callee_proc.contracts.ensures {
             let inst = subst_rel_atom(ens, &formal_in, &formal_out, inputs, outputs);
-            seed_atom_measure_axioms(psi, &inst);
+            seed_atom_measure_axioms(psi, &inst, self.mode.machine_width);
             psi.add_rel_atom(&inst);
         }
 
@@ -1835,6 +3170,7 @@ impl ProcVerifyWalker<'_, '_> {
         op: &str,
         inputs: &[LpvmVal],
         outputs: &[TypedReg],
+        pre_state: &OctDomain,
         err: &mut OctDomain,
     ) {
         if op == "add_int" && inputs.len() == 2 && outputs.len() == 1 {
@@ -1863,6 +3199,52 @@ impl ProcVerifyWalker<'_, '_> {
                     (Some(l), None) => err.add_diff_le(y, x, -l),
                     (None, Some(u)) => err.add_diff_le(x, y, u),
                     (None, None) => {}
+                }
+            }
+        } else if op == "neg_int" && inputs.len() == 1 && outputs.len() == 1 {
+            let z = &outputs[0].name;
+            if let LpvmVal::Reg(rx) = &inputs[0] {
+                match err.var_bounds(z) {
+                    (Some(l), Some(u)) if l == u => err.add_var_eq(rx, -l),
+                    (Some(l), Some(u)) => {
+                        err.add_var_le(rx, -l);
+                        err.add_var_ge(rx, -u);
+                    }
+                    (Some(l), None) => err.add_var_le(rx, -l),
+                    (None, Some(u)) => err.add_var_ge(rx, -u),
+                    (None, None) => {}
+                }
+            }
+        } else if op == "mul_int" && inputs.len() == 2 && outputs.len() == 1 {
+            let z = &outputs[0].name;
+            let (lz, uz) = err.var_bounds(z);
+            if lz.is_some() || uz.is_some() {
+                let const_mul = match (&inputs[0], &inputs[1]) {
+                    (LpvmVal::Reg(rx), rhs) => val_singleton(rhs, err)
+                        .or_else(|| val_singleton(rhs, pre_state))
+                        .map(|c| (rx.as_str(), c)),
+                    (lhs, LpvmVal::Reg(rx)) => val_singleton(lhs, err)
+                        .or_else(|| val_singleton(lhs, pre_state))
+                        .map(|c| (rx.as_str(), c)),
+                    _ => None,
+                };
+                if let Some((rx, c)) = const_mul {
+                    if c > 0 {
+                        if let Some(l) = lz {
+                            err.add_var_ge(rx, ceil_div_pos(l, c));
+                        }
+                        if let Some(u) = uz {
+                            err.add_var_le(rx, floor_div_pos(u, c));
+                        }
+                    } else if c < 0 {
+                        let a = -c;
+                        if let Some(l) = lz {
+                            err.add_var_le(rx, floor_div_pos(-l, a));
+                        }
+                        if let Some(u) = uz {
+                            err.add_var_ge(rx, ceil_div_pos(-u, a));
+                        }
+                    }
                 }
             }
         } else if op == "slice_bytes" && inputs.len() == 3 && outputs.len() == 1 {
@@ -1916,7 +3298,7 @@ impl ProcVerifyWalker<'_, '_> {
                 inputs,
                 outputs,
             } => {
-                Self::apply_prim_backward_refinement(op, inputs, outputs, err);
+                Self::apply_prim_backward_refinement(op, inputs, outputs, pre_state, err);
                 let mut rel = pre_state.clone();
                 self.apply_prim_post(op, inputs, outputs, &mut rel);
                 *err = err.meet(&rel);
@@ -1930,7 +3312,7 @@ impl ProcVerifyWalker<'_, '_> {
                 if let Some(&callee_idx) = self.mctx.name_to_idx.get(callee.as_str()) {
                     self.apply_proc_call_post(callee_idx, inputs, outputs, &mut rel);
                 } else {
-                    Self::apply_prim_backward_refinement(callee, inputs, outputs, err);
+                    Self::apply_prim_backward_refinement(callee, inputs, outputs, pre_state, err);
                     self.apply_prim_post(callee, inputs, outputs, &mut rel);
                 }
                 *err = err.meet(&rel);
@@ -1966,6 +3348,12 @@ impl ProcVerifyWalker<'_, '_> {
             "sub_int" if inputs.len() == 2 => {
                 self.lin_defs
                     .insert(out_reg.clone(), LinDef::Sub(inputs[0].clone(), inputs[1].clone()));
+            }
+            "neg_int" if inputs.len() == 1 => {
+                self.lin_defs.insert(
+                    out_reg.clone(),
+                    LinDef::Sub(LpvmVal::IntLit(0), inputs[0].clone()),
+                );
             }
             "copy_int" | "mov" | "_id_Int" if inputs.len() == 1 => {
                 self.lin_defs
@@ -2121,11 +3509,7 @@ impl ProcVerifyWalker<'_, '_> {
 
         // `(Slice-Pre-1)`: `0 <= off_0`
         if let Some((witness, _)) = self.find_counterexample(
-            CmpOp::Le,
-            None,
-            0,
-            off_var.as_deref(),
-            off_c,
+            NormCmp::new(CmpOp::Le, None, 0, off_var.as_deref(), off_c),
             psi,
             ancestors,
         ) {
@@ -2136,11 +3520,7 @@ impl ProcVerifyWalker<'_, '_> {
 
         // `(Slice-Pre-2)`: `0 <= n_0`
         if let Some((witness, _)) = self.find_counterexample(
-            CmpOp::Le,
-            None,
-            0,
-            n_var.as_deref(),
-            n_c,
+            NormCmp::new(CmpOp::Le, None, 0, n_var.as_deref(), n_c),
             psi,
             ancestors,
         ) {
@@ -2166,11 +3546,7 @@ impl ProcVerifyWalker<'_, '_> {
         // Case 1: Constant / singleton `off_0 = c` -> check `n_0 + c <= len(s_0)`.
         if let Some(c) = self.singleton_val(&inputs[1], psi) {
             if let Some((witness, _)) = self.find_counterexample(
-                CmpOp::Le,
-                n_var.as_deref(),
-                n_c + c,
-                s_var.as_deref(),
-                s_c,
+                NormCmp::new(CmpOp::Le, n_var.as_deref(), n_c + c, s_var.as_deref(), s_c),
                 psi,
                 ancestors,
             ) {
@@ -2187,11 +3563,13 @@ impl ProcVerifyWalker<'_, '_> {
         // Case 2: Constant / singleton `n_0 = k` -> check `off_0 + k <= len(s_0)`.
         if let Some(k) = self.singleton_val(&inputs[2], psi) {
             if let Some((witness, _)) = self.find_counterexample(
-                CmpOp::Le,
-                off_var.as_deref(),
-                off_c + k,
-                s_var.as_deref(),
-                s_c,
+                NormCmp::new(
+                    CmpOp::Le,
+                    off_var.as_deref(),
+                    off_c + k,
+                    s_var.as_deref(),
+                    s_c,
+                ),
                 psi,
                 ancestors,
             ) {
@@ -2217,11 +3595,7 @@ impl ProcVerifyWalker<'_, '_> {
                 let bc = self.resolve_copy_val(b.clone());
                 if (ac == off_canon && bc == n_canon) || (ac == n_canon && bc == off_canon) {
                     match self.find_counterexample(
-                        CmpOp::Le,
-                        Some(end_r.as_str()),
-                        0,
-                        s_var.as_deref(),
-                        s_c,
+                        NormCmp::new(CmpOp::Le, Some(end_r.as_str()), 0, s_var.as_deref(), s_c),
                         psi,
                         ancestors,
                     ) {
@@ -2236,19 +3610,29 @@ impl ProcVerifyWalker<'_, '_> {
             }
         }
 
-        // Case 3b: Complementary subtraction cancellation (`n_0 == m - off_0` or `off_0 == m - n_0`).
-        for (sub_val, other_val) in [(&n_canon, &off_canon), (&off_canon, &n_canon)] {
-            if let LpvmVal::Reg(r) = sub_val {
-                if let Some(LinDef::Sub(m_val, arg)) = self.lin_defs.get(r) {
-                    if self.resolve_copy_val(arg.clone()) == *other_val {
-                        let m_canon = self.resolve_copy_val(m_val.clone());
-                        let (mv, mc) = val_to_norm(&m_canon);
+        // Case 3b: Complementary subtraction cancellation (`n_0 <= m - off_0` or `off_0 <= m - n_0`,
+        // subsuming exact `n_0 == m - off_0` as well as overflow-free `pay_len <= total - off`
+        // guards per `specs/011-fixed-width-overflow.md` `NEG-01`).
+        for (rem_r, def) in &self.lin_defs {
+            if let LinDef::Sub(m_val, arg) = def {
+                let arg_canon = self.resolve_copy_val(arg.clone());
+                let m_canon = self.resolve_copy_val(m_val.clone());
+                let (mv, mc) = val_to_norm(&m_canon);
+                for (sub_arg, other_arg) in [(&off_canon, &n_canon), (&n_canon, &off_canon)] {
+                    if arg_canon != *sub_arg {
+                        continue;
+                    }
+                    let (ov, oc) = val_to_norm(other_arg);
+                    let other_le_rem = self
+                        .find_counterexample(
+                            NormCmp::new(CmpOp::Le, ov.as_deref(), oc, Some(rem_r.as_str()), 0),
+                            psi,
+                            ancestors,
+                        )
+                        .is_none();
+                    if other_le_rem {
                         match self.find_counterexample(
-                            CmpOp::Le,
-                            mv.as_deref(),
-                            mc,
-                            s_var.as_deref(),
-                            s_c,
+                            NormCmp::new(CmpOp::Le, mv.as_deref(), mc, s_var.as_deref(), s_c),
                             psi,
                             ancestors,
                         ) {
@@ -2369,8 +3753,8 @@ impl ProcVerifyWalker<'_, '_> {
         if psi_fired.is_unsat_bounded(DEFAULT_MAX_SPLITS) {
             return;
         }
-        seed_var_expr_measure_axioms(&mut psi_fired, &zeno.variant_in);
-        seed_var_expr_measure_axioms(&mut psi_fired, &zeno.variant_out);
+        seed_var_expr_measure_axioms(&mut psi_fired, &zeno.variant_in, self.mode.machine_width);
+        seed_var_expr_measure_axioms(&mut psi_fired, &zeno.variant_out, self.mode.machine_width);
 
         let curr = eval_var_expr_symbolic(&zeno.variant_in, &[], &[]);
         let next = eval_var_expr_symbolic(&zeno.variant_out, &[], &[]);
@@ -2380,11 +3764,13 @@ impl ProcVerifyWalker<'_, '_> {
         psi_cont1.add_var_eq(&zeno.cont_reg, 1);
         if !psi_cont1.is_unsat_bounded(DEFAULT_MAX_SPLITS) {
             if let Some((wit, site)) = self.find_counterexample(
-                CmpOp::Ge,
-                next.pos_var.as_deref(),
-                next.offset,
-                next.neg_var.as_deref(),
-                0,
+                NormCmp::new(
+                    CmpOp::Ge,
+                    next.pos_var.as_deref(),
+                    next.offset,
+                    next.neg_var.as_deref(),
+                    0,
+                ),
                 &psi_cont1,
                 ancestors,
             ) {
@@ -2443,11 +3829,13 @@ impl ProcVerifyWalker<'_, '_> {
         let cmp = if strict { CmpOp::Lt } else { CmpOp::Le };
         if curr.neg_var.is_none() && next.neg_var.is_none() {
             return self.find_counterexample(
-                cmp,
-                next.pos_var.as_deref(),
-                next.offset,
-                curr.pos_var.as_deref(),
-                curr.offset,
+                NormCmp::new(
+                    cmp,
+                    next.pos_var.as_deref(),
+                    next.offset,
+                    curr.pos_var.as_deref(),
+                    curr.offset,
+                ),
                 psi,
                 ancestors,
             );
@@ -2455,11 +3843,13 @@ impl ProcVerifyWalker<'_, '_> {
         if curr.pos_var.is_none() && next.pos_var.is_none() {
             // `c_next - Y_next <(=) c_curr - Y_curr`  <=>  `Y_curr - c_curr <(=) Y_next - c_next`.
             return self.find_counterexample(
-                cmp,
-                curr.neg_var.as_deref(),
-                -curr.offset,
-                next.neg_var.as_deref(),
-                -next.offset,
+                NormCmp::new(
+                    cmp,
+                    curr.neg_var.as_deref(),
+                    -curr.offset,
+                    next.neg_var.as_deref(),
+                    -next.offset,
+                ),
                 psi,
                 ancestors,
             );
@@ -3042,6 +4432,58 @@ fn eval_val_in_state(val: &LpvmVal, state: &OctDomain) -> Option<i64> {
     }
 }
 
+fn eval_arith_operands_in_site(inputs: &[LpvmVal], site: &OctDomain) -> Vec<i128> {
+    let mut reg_targets = Vec::new();
+    for inp in inputs {
+        if let LpvmVal::Reg(r) = inp {
+            if !reg_targets.contains(r) {
+                reg_targets.push(r.clone());
+            }
+        }
+    }
+    let reg_map = if reg_targets.is_empty() {
+        BTreeMap::new()
+    } else {
+        site.extract_witness(&reg_targets).unwrap_or_default()
+    };
+    inputs
+        .iter()
+        .map(|val| match val {
+            LpvmVal::IntLit(c) => i128::from(*c),
+            LpvmVal::BoolLit(b) => i128::from(*b),
+            LpvmVal::Bytes(_) => 0,
+            LpvmVal::Reg(r) => reg_map
+                .get(r)
+                .copied()
+                .map(i128::from)
+                .or_else(|| eval_val_in_state(val, site).map(i128::from))
+                .unwrap_or(0),
+        })
+        .collect()
+}
+
+fn val_singleton(val: &LpvmVal, oct: &OctDomain) -> Option<i128> {
+    match val {
+        LpvmVal::IntLit(c) => Some(i128::from(*c)),
+        LpvmVal::BoolLit(b) => Some(i128::from(*b)),
+        LpvmVal::Bytes(_) => None,
+        LpvmVal::Reg(r) => match oct.var_bounds(r) {
+            (Some(l), Some(u)) if l == u => Some(l),
+            _ => None,
+        },
+    }
+}
+
+fn ceil_div_pos(a: i128, c: i128) -> i128 {
+    debug_assert!(c > 0);
+    -((-a).div_euclid(c))
+}
+
+fn floor_div_pos(a: i128, c: i128) -> i128 {
+    debug_assert!(c > 0);
+    a.div_euclid(c)
+}
+
 fn format_site_operand_hint(
     lhs: &LpvmVal,
     rhs: &LpvmVal,
@@ -3155,8 +4597,8 @@ fn collect_body_measure_uses(body: &LpvmBody, set: &mut BTreeSet<String>) {
                         }
                     }
                     "const_int" | "const_bool" | "const_bytes" | "copy_int" | "copy_bool"
-                    | "mov" | "add_int" | "sub_int" | "mul_int" | "div_int" | "alloc_buf"
-                    | "close_handle" | "touch_handle" => {}
+                    | "mov" | "add_int" | "sub_int" | "mul_int" | "neg_int" | "div_int"
+                    | "mod_int" | "alloc_buf" | "close_handle" | "touch_handle" => {}
                     _ if !inputs.is_empty() => {
                         // Calls to procedures may inspect `len` or `depth` on resource arguments.
                         for inp in inputs {
@@ -3181,7 +4623,7 @@ fn collect_body_measure_uses(body: &LpvmBody, set: &mut BTreeSet<String>) {
     }
 }
 
-fn seed_reg_axioms(oct: &mut OctDomain, reg: &TypedReg) {
+fn seed_reg_axioms(oct: &mut OctDomain, reg: &TypedReg, machine_width: bool) {
     match &reg.ty {
         PlainType::Scalar(ScalarType::Bool) => {
             oct.add_var_ge(&reg.name, 0);
@@ -3189,34 +4631,58 @@ fn seed_reg_axioms(oct: &mut OctDomain, reg: &TypedReg) {
         }
         PlainType::Scalar(ScalarType::Int) => {
             oct.ensure_var(&reg.name);
+            if machine_width {
+                oct.add_var_ge(&reg.name, MIN_I64);
+                oct.add_var_le(&reg.name, MAX_I64);
+            }
         }
         PlainType::Resource(rname) => {
             if rname == "Buf" || rname == "List" || rname.starts_with("List(") {
-                oct.add_var_ge(&format!("len({})", reg.name), 0);
+                let m = format!("len({})", reg.name);
+                oct.add_var_ge(&m, 0);
+                if machine_width {
+                    oct.add_var_le(&m, MAX_I64);
+                }
             } else if rname == "ZipNth" || rname.starts_with("Zip") {
-                oct.add_var_ge(&format!("depth({})", reg.name), 0);
+                let m = format!("depth({})", reg.name);
+                oct.add_var_ge(&m, 0);
+                if machine_width {
+                    oct.add_var_le(&m, MAX_I64);
+                }
             }
         }
         PlainType::Shared(inner) => {
             if matches!(inner.as_ref(), PlainType::Resource(rname) if rname == "Bytes") {
-                oct.add_var_ge(&format!("len({})", reg.name), 0);
+                let m = format!("len({})", reg.name);
+                oct.add_var_ge(&m, 0);
+                if machine_width {
+                    oct.add_var_le(&m, MAX_I64);
+                }
             }
         }
         _ => {}
     }
 }
 
-fn seed_atom_measure_axioms(oct: &mut OctDomain, atom: &RelAtom) {
+fn seed_atom_measure_axioms(oct: &mut OctDomain, atom: &RelAtom, machine_width: bool) {
     for lt in [&atom.lhs, &atom.rhs] {
         if let (Some(v), _) = OctDomain::normalize_lin_term(lt) {
             if v.contains('(') {
                 oct.add_var_ge(&v, 0);
+                if machine_width {
+                    oct.add_var_le(&v, MAX_I64);
+                }
             }
         }
     }
 }
 
-fn seed_input_measures_from_atom(oct: &mut OctDomain, atom: &RelAtom, inputs: &[TypedReg]) {
+fn seed_input_measures_from_atom(
+    oct: &mut OctDomain,
+    atom: &RelAtom,
+    inputs: &[TypedReg],
+    machine_width: bool,
+) {
     let input_names: BTreeSet<&str> = inputs.iter().map(|r| r.name.as_str()).collect();
     for lt in [&atom.lhs, &atom.rhs] {
         match lt {
@@ -3224,19 +4690,26 @@ fn seed_input_measures_from_atom(oct: &mut OctDomain, atom: &RelAtom, inputs: &[
             | LinTerm::MeasureOffset { measure, reg, .. }
                 if input_names.contains(reg.as_str()) =>
             {
-                oct.add_var_ge(&format!("{}({})", measure, reg), 0);
+                let m = format!("{}({})", measure, reg);
+                oct.add_var_ge(&m, 0);
+                if machine_width {
+                    oct.add_var_le(&m, MAX_I64);
+                }
             }
             _ => {}
         }
     }
 }
 
-fn seed_var_expr_measure_axioms(oct: &mut OctDomain, expr: &VarExpr) {
+fn seed_var_expr_measure_axioms(oct: &mut OctDomain, expr: &VarExpr, machine_width: bool) {
     match expr {
         VarExpr::Term(lt) => {
             if let (Some(v), _) = OctDomain::normalize_lin_term(lt) {
                 if v.contains('(') {
                     oct.add_var_ge(&v, 0);
+                    if machine_width {
+                        oct.add_var_le(&v, MAX_I64);
+                    }
                 }
             }
         }
@@ -3245,6 +4718,9 @@ fn seed_var_expr_measure_axioms(oct: &mut OctDomain, expr: &VarExpr) {
                 if let (Some(v), _) = OctDomain::normalize_pos_term(p) {
                     if v.contains('(') {
                         oct.add_var_ge(&v, 0);
+                        if machine_width {
+                            oct.add_var_le(&v, MAX_I64);
+                        }
                     }
                 }
             }

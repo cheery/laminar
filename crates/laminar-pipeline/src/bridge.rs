@@ -3105,14 +3105,6 @@ pub fn build_pipeline_prim_registry_with_purities(
         ensures: vec![],
         effect_class: PrimEffectClass::EffectRoot,
     });
-    reg.register(PrimSpec {
-        name: "mul_int".into(),
-        inputs: vec!["x_0".into(), "y_0".into()],
-        outputs: vec!["z_0".into()],
-        requires: vec![],
-        ensures: vec![],
-        effect_class: PrimEffectClass::Pure,
-    });
 
     // List constructors & zipper observer/destructors (`T05`).
     reg.register(PrimSpec {

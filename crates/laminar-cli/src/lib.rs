@@ -1,25 +1,36 @@
-//! Command-line driver for the `laminar` compiler, verifier, `LPVM_L` emitter,
-//! and deterministic Flow / Reactor execution engine
-//! (`specs/004-surface-and-pipeline.md` §5).
+//! Command-line driver for the `laminar` compiler, verifier, `LPVM_L` / ISO C99
+//! emitters, and deterministic Flow / Reactor execution engine
+//! (`specs/004-surface-and-pipeline.md` §5, `specs/011-fixed-width-overflow.md` §1.2,
+//! and `specs/012-c99-codegen.md` §5).
 
 #![forbid(unsafe_code)]
 #![deny(missing_debug_implementations)]
 
 use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 
+use laminar_codegen::{
+    emit_c_module, CInitVal, CSpacingPolicy, CodegenExtern, CodegenOptions, EntryMode,
+    LifecycleCallSpec, ReactorActionSpec, ReactorHarnessSpec, ReactorPortSpec,
+    ReactorStateSlotSpec, E_CODEGEN_UNSUPPORTED,
+};
 use laminar_core::{format_byte_literal, Diagnostic, Span};
 use laminar_lpvm::{ContractBlame, EvalError, HostRegistry, RtVal};
 use laminar_pipeline::{
-    compile_and_verify, port_absent, render_diagnostics, run_proc_with_host,
-    validate_host_bindings, CompileOptions, CompiledArtifact, DiagnosticFormat, ReactorSim,
-    ReactorSimError, DEFAULT_STEP_BUDGET,
+    bridge::lifecycle_proc_name, compile_and_verify, port_absent, render_diagnostics,
+    run_proc_with_host, validate_host_bindings, CompileOptions, CompiledArtifact, DiagnosticFormat,
+    ReactorSim, ReactorSimError, DEFAULT_STEP_BUDGET,
 };
-use laminar_reactor::Tag;
+use laminar_reactor::{
+    ActionNodeId, ActionOrigin, FlattenedHierarchy, PortNodeId, SpacingPolicy, Tag, TriggerRef,
+    VerifiedReactorModule,
+};
 use laminar_syntax::{
     compile_package, decode_byte_literal_str, format_lpvm_module, load_and_elaborate_package,
-    verified_summary_counts, FsSourceLoader, LoadedSource, SourceLoadError, SourceLoader,
+    verified_summary_counts, FsSourceLoader, LoadedSource, ParsedSurfaceProgram, SourceLoadError,
+    SourceLoader,
 };
 
 /// Default maximum superdense tag steps for `laminar run --reactor <Name>` when
@@ -87,6 +98,19 @@ pub fn sort_and_dedup_diagnostics(diags: &mut Vec<Diagnostic>) {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+enum EmitCMode {
+    Library,
+    ProcEntry {
+        entry: String,
+        raw_args: Vec<String>,
+    },
+    ReactorSteps {
+        reactor: String,
+        steps: usize,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum ParsedCommand {
     Check {
         file: String,
@@ -96,12 +120,21 @@ enum ParsedCommand {
     Verify {
         file: String,
         package_root: Option<String>,
+        strict_i64: bool,
         diag_fmt: DiagnosticFormat,
     },
     EmitLpvm {
         file: String,
         package_root: Option<String>,
         unoptimized: bool,
+        strict_i64: bool,
+        diag_fmt: DiagnosticFormat,
+    },
+    EmitC {
+        file: String,
+        package_root: Option<String>,
+        mode: EmitCMode,
+        strict_i64: bool,
         diag_fmt: DiagnosticFormat,
     },
     RunProc {
@@ -109,6 +142,7 @@ enum ParsedCommand {
         package_root: Option<String>,
         entry: String,
         raw_args: Vec<String>,
+        strict_i64: bool,
         diag_fmt: DiagnosticFormat,
     },
     RunReactor {
@@ -116,6 +150,7 @@ enum ParsedCommand {
         package_root: Option<String>,
         reactor: String,
         steps: usize,
+        strict_i64: bool,
         diag_fmt: DiagnosticFormat,
     },
 }
@@ -132,6 +167,9 @@ impl ParsedCommand {
             | Self::EmitLpvm {
                 file, package_root, ..
             }
+            | Self::EmitC {
+                file, package_root, ..
+            }
             | Self::RunProc {
                 file, package_root, ..
             }
@@ -143,7 +181,7 @@ impl ParsedCommand {
 }
 
 const USAGE_SUMMARY: &str =
-    "usage: laminar <check|verify|emit-lpvm|run> <file.lam> [--package-root <dir>] [--diagnostics=text|json] [options]";
+    "usage: laminar <check|verify|emit-lpvm|emit-c|run> <file.lam> [--package-root <dir>] [--strict-i64] [--diagnostics=text|json] [options]";
 
 /// Executes `laminar` against the host filesystem for `args` (excluding `argv[0]`),
 /// enforcing `package_root` confinement (`specs/005-module-imports.md` §2.1).
@@ -332,8 +370,13 @@ fn execute_parsed_command(
             }
         }
 
-        ParsedCommand::Verify { diag_fmt, .. } => {
-            match compile_package(entry_id, loader, &CompileOptions::new(), None) {
+        ParsedCommand::Verify {
+            strict_i64,
+            diag_fmt,
+            ..
+        } => {
+            let opts = compile_options_for_strict_i64(strict_i64);
+            match compile_package(entry_id, loader, &opts, None) {
                 Ok((parsed, artifact)) => {
                     let (p_cnt, r_cnt) = verified_summary_counts(&parsed, &artifact);
                     CliOutcome::ok(format!(
@@ -346,13 +389,14 @@ fn execute_parsed_command(
 
         ParsedCommand::EmitLpvm {
             unoptimized,
+            strict_i64,
             diag_fmt,
             ..
         } => {
             let opts = if unoptimized {
                 CompileOptions::without_horn_verify()
             } else {
-                CompileOptions::new()
+                compile_options_for_strict_i64(strict_i64)
             };
             match compile_package(entry_id, loader, &opts, None) {
                 Ok((_, artifact)) => {
@@ -367,9 +411,17 @@ fn execute_parsed_command(
             }
         }
 
+        ParsedCommand::EmitC {
+            mode,
+            strict_i64,
+            diag_fmt,
+            ..
+        } => execute_emit_c(entry_id, loader, mode, strict_i64, diag_fmt),
+
         ParsedCommand::RunProc {
             entry,
             raw_args,
+            strict_i64,
             diag_fmt,
             ..
         } => {
@@ -383,6 +435,8 @@ fn execute_parsed_command(
                     }
                 }
             }
+
+            let compile_opts = compile_options_for_strict_i64(strict_i64);
 
             // Preserve `--entry <proc>` against dead-parameter stripping so CLI
             // arguments match the declared signature of `<proc>`.
@@ -398,7 +452,7 @@ fn execute_parsed_command(
                 if !parsed.unit.public_roots.contains(&resolved_entry) {
                     parsed.unit.public_roots.push(resolved_entry.clone());
                 }
-                let art = match compile_and_verify(&parsed.unit, &CompileOptions::new()) {
+                let art = match compile_and_verify(&parsed.unit, &compile_opts) {
                     Ok(a) => a,
                     Err(diags) => return CliOutcome::diagnostics(diags, diag_fmt),
                 };
@@ -442,11 +496,13 @@ fn execute_parsed_command(
         ParsedCommand::RunReactor {
             reactor,
             steps,
+            strict_i64,
             diag_fmt,
             ..
         } => {
+            let compile_opts = compile_options_for_strict_i64(strict_i64);
             let (parsed, artifact) =
-                match compile_package(entry_id, loader, &CompileOptions::new(), Some(&reactor)) {
+                match compile_package(entry_id, loader, &compile_opts, Some(&reactor)) {
                     Ok(pair) => pair,
                     Err(diags) => return CliOutcome::diagnostics(diags, diag_fmt),
                 };
@@ -556,6 +612,554 @@ fn execute_parsed_command(
     }
 }
 
+fn compile_options_for_strict_i64(strict_i64: bool) -> CompileOptions {
+    if strict_i64 {
+        CompileOptions::with_strict_i64()
+    } else {
+        CompileOptions::new()
+    }
+}
+
+fn build_codegen_externs(artifact: &CompiledArtifact) -> Vec<CodegenExtern> {
+    artifact
+        .extern_sigs
+        .iter()
+        .map(|sig| CodegenExtern {
+            name: sig.name.clone(),
+            inputs: sig.inputs.clone(),
+            outputs: sig.outputs.clone(),
+            span: artifact
+                .extern_spans
+                .get(&sig.name)
+                .cloned()
+                .unwrap_or_else(|| Span::synthetic(sig.name.clone())),
+        })
+        .collect()
+}
+
+fn rtval_to_cinit(val: &RtVal) -> Result<CInitVal, String> {
+    match val {
+        RtVal::Int(n) => Ok(CInitVal::Int(*n)),
+        RtVal::Bool(b) => Ok(CInitVal::Bool(*b)),
+        RtVal::Shared(inner) => match inner.as_ref() {
+            RtVal::Bytes(words) => {
+                let mut octets = Vec::with_capacity(words.len());
+                for &w in words.iter() {
+                    let byte = u8::try_from(w).map_err(|_| {
+                        format!("`!Bytes` literal word `{w}` is outside octet range `0..=255`")
+                    })?;
+                    octets.push(byte);
+                }
+                Ok(CInitVal::Bytes(octets))
+            }
+            other => rtval_to_cinit(other),
+        },
+        RtVal::Bytes(words) => {
+            let mut octets = Vec::with_capacity(words.len());
+            for &w in words.iter() {
+                let byte = u8::try_from(w).map_err(|_| {
+                    format!("`!Bytes` literal word `{w}` is outside octet range `0..=255`")
+                })?;
+                octets.push(byte);
+            }
+            Ok(CInitVal::Bytes(octets))
+        }
+        RtVal::Buf { data, .. } => Ok(CInitVal::Buf(data.clone())),
+        RtVal::Pair(a, b) => Ok(CInitVal::Pair(
+            Box::new(rtval_to_cinit(a)?),
+            Box::new(rtval_to_cinit(b)?),
+        )),
+        RtVal::Inl(None) => Ok(CInitVal::Inl(None)),
+        RtVal::Inl(Some(v)) => Ok(CInitVal::Inl(Some(Box::new(rtval_to_cinit(v)?)))),
+        RtVal::Inr(None) => Ok(CInitVal::Inr(None)),
+        RtVal::Inr(Some(v)) => Ok(CInitVal::Inr(Some(Box::new(rtval_to_cinit(v)?)))),
+        RtVal::List(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(rtval_to_cinit(item)?);
+            }
+            Ok(CInitVal::List(out))
+        }
+        RtVal::Handle { .. } | RtVal::Receipt { .. } | RtVal::Zipper(_) => Err(format!(
+            "runtime value `{}` cannot be materialized as a standalone C99 initializer",
+            format_rtval(val)
+        )),
+    }
+}
+
+fn action_spec_from_hierarchy(
+    hierarchy: &FlattenedHierarchy,
+    aid: ActionNodeId,
+) -> ReactorActionSpec {
+    let act = &hierarchy.actions[aid.0];
+    let policy = match act.decl.policy {
+        SpacingPolicy::Defer => CSpacingPolicy::Defer,
+        SpacingPolicy::Drop => CSpacingPolicy::Drop,
+        SpacingPolicy::Replace => CSpacingPolicy::Replace,
+    };
+    ReactorActionSpec {
+        qualified_name: act.qualified_name.clone(),
+        payload_ty: act.decl.payload_ty.clone(),
+        min_delay: act.decl.min_delay,
+        min_spacing: act.decl.min_spacing,
+        policy,
+    }
+}
+
+struct PendingLifecycleSpec {
+    proc_name: String,
+    state_slot: Option<usize>,
+    takes_state_in: bool,
+    produces_state_out: bool,
+    source_port_types: Vec<laminar_core::PlainType>,
+    multi_writer_effect_types: Vec<laminar_core::PlainType>,
+    effect_out_types: Vec<(laminar_core::PlainType, Option<usize>)>,
+    scheduled_action_ids: Vec<ActionNodeId>,
+}
+
+fn build_reactor_harness_spec(
+    parsed: &ParsedSurfaceProgram,
+    verified: &VerifiedReactorModule,
+    step_proc_name: String,
+    default_span: &Span,
+) -> Result<ReactorHarnessSpec, Vec<Diagnostic>> {
+    let hierarchy = &verified.hierarchy;
+
+    let mut canonical_port = Vec::with_capacity(hierarchy.ports.len());
+    for pid_idx in 0..hierarchy.ports.len() {
+        let mut cur = PortNodeId(pid_idx);
+        let mut hops = 0;
+        while let Some(&src) = verified.ownership.wire_driver.get(&cur) {
+            cur = src;
+            hops += 1;
+            if hops > hierarchy.ports.len() {
+                break;
+            }
+        }
+        canonical_port.push(cur);
+    }
+
+    let mut stateful_instances = Vec::new();
+    let mut slot_by_instance = BTreeMap::new();
+    for inst in &hierarchy.instances {
+        if let Some(st) = &inst.state {
+            if !st.ty.is_unit_erased() {
+                let slot = stateful_instances.len();
+                stateful_instances.push(inst.id);
+                slot_by_instance.insert(inst.id, slot);
+            }
+        }
+    }
+
+    let root_inst = &hierarchy.instances[hierarchy.root_id.0];
+    let root_input_ids: Vec<PortNodeId> = root_inst.inputs.values().copied().collect();
+    let root_output_ids: Vec<PortNodeId> = root_inst.outputs.values().copied().collect();
+
+    let mut regular_order = Vec::new();
+    let mut constructed_at_startup = BTreeSet::new();
+    let mut pending_startups = Vec::new();
+    let mut pending_shutdowns = Vec::new();
+
+    for &rid in &verified.schedule.topological_order {
+        let r = &hierarchy.reactions[rid.0];
+        let inst = &hierarchy.instances[r.owner.0];
+        let pure_startup =
+            r.decl.triggers.len() == 1 && r.decl.triggers[0].trigger == TriggerRef::Startup;
+        let pure_shutdown =
+            r.decl.triggers.len() == 1 && r.decl.triggers[0].trigger == TriggerRef::Shutdown;
+        let carrier_changing = r
+            .decl
+            .state_flow
+            .as_ref()
+            .is_some_and(|f| f.before != f.after);
+
+        if (pure_startup || pure_shutdown) && carrier_changing {
+            let flow = r.decl.state_flow.as_ref().expect("carrier_changing");
+            let takes_state_in = !flow.before.is_unit_erased();
+            let produces_state_out = !flow.after.is_unit_erased();
+            if pure_startup && !takes_state_in && produces_state_out {
+                constructed_at_startup.insert(r.owner);
+            }
+
+            let mut source_port_types = Vec::with_capacity(r.decl.sources.len());
+            for sb in &r.decl.sources {
+                let pid = hierarchy
+                    .resolve_port_ref(r.owner, &sb.port)
+                    .expect("verified source");
+                source_port_types.push(hierarchy.ports[pid.0].ty.clone());
+            }
+
+            let mut multi_writer_effect_types = Vec::new();
+            let mut effect_out_types = Vec::with_capacity(r.decl.effects.len());
+            for eb in &r.decl.effects {
+                let pid = hierarchy
+                    .resolve_port_ref(r.owner, &eb.port)
+                    .expect("verified effect");
+                let canon = canonical_port[pid.0];
+                let p = &hierarchy.ports[canon.0];
+                let writers = verified
+                    .ownership
+                    .reaction_writers
+                    .get(&canon)
+                    .map_or(0, Vec::len);
+                if p.ty.is_unrestricted() && writers >= 2 {
+                    multi_writer_effect_types.push(p.ty.clone());
+                }
+                let root_out_idx = root_output_ids
+                    .iter()
+                    .position(|&out_pid| canonical_port[out_pid.0] == canon);
+                effect_out_types.push((p.ty.clone(), root_out_idx));
+            }
+
+            let mut scheduled_action_ids = Vec::with_capacity(r.decl.actions.len());
+            for ab in &r.decl.actions {
+                if let Some(&aid) = inst.actions.get(&ab.action) {
+                    scheduled_action_ids.push(aid);
+                }
+            }
+
+            let pending = PendingLifecycleSpec {
+                proc_name: lifecycle_proc_name(pure_startup, rid),
+                state_slot: slot_by_instance.get(&r.owner).copied(),
+                takes_state_in,
+                produces_state_out,
+                source_port_types,
+                multi_writer_effect_types,
+                effect_out_types,
+                scheduled_action_ids,
+            };
+            if pure_startup {
+                pending_startups.push(pending);
+            } else {
+                pending_shutdowns.push(pending);
+            }
+        } else {
+            regular_order.push(rid);
+        }
+    }
+
+    let mut trig_acts = BTreeSet::new();
+    let mut sched_acts = BTreeSet::new();
+    let mut uses_startup_trig = false;
+    let mut uses_shutdown_trig = false;
+
+    for &rid in &regular_order {
+        let r = &hierarchy.reactions[rid.0];
+        let inst = &hierarchy.instances[r.owner.0];
+        for tb in &r.decl.triggers {
+            match &tb.trigger {
+                TriggerRef::Action(aname) => {
+                    if let Some(&aid) = inst.actions.get(aname) {
+                        trig_acts.insert(aid);
+                    }
+                }
+                TriggerRef::Startup => uses_startup_trig = true,
+                TriggerRef::Shutdown => uses_shutdown_trig = true,
+                TriggerRef::Port(_) => {}
+            }
+        }
+        for ab in &r.decl.actions {
+            if let Some(&aid) = inst.actions.get(&ab.action) {
+                if hierarchy.actions[aid.0].decl.origin == ActionOrigin::Logical {
+                    sched_acts.insert(aid);
+                }
+            }
+        }
+    }
+
+    let trig_act_ids: Vec<ActionNodeId> = trig_acts.into_iter().collect();
+    let sched_act_ids: Vec<ActionNodeId> = sched_acts.into_iter().collect();
+
+    let finalize_lifecycle = |items: Vec<PendingLifecycleSpec>| -> Result<Vec<LifecycleCallSpec>, Vec<Diagnostic>> {
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let mut scheduled_action_indices = Vec::with_capacity(item.scheduled_action_ids.len());
+            for aid in item.scheduled_action_ids {
+                let Some(idx) = sched_act_ids.iter().position(|&s| s == aid) else {
+                    let act_name = &hierarchy.actions[aid.0].qualified_name;
+                    return Err(vec![Diagnostic::new(
+                        E_CODEGEN_UNSUPPORTED,
+                        default_span.clone(),
+                        format!(
+                            "Lifecycle reaction `{}` schedules action `{act_name}` which has no regular-step `ActQ` queue in `{step_proc_name}`.",
+                            item.proc_name
+                        ),
+                    )
+                    .with_repairs([
+                        "Use `EntryMode::Library` (omit `--reactor`) to drive custom lifecycle action queues from C",
+                        "or trigger the scheduled action inside a regular carrier-preserving reaction",
+                    ])]);
+                };
+                scheduled_action_indices.push(idx);
+            }
+            out.push(LifecycleCallSpec {
+                proc_name: item.proc_name,
+                state_slot: item.state_slot,
+                takes_state_in: item.takes_state_in,
+                produces_state_out: item.produces_state_out,
+                source_port_types: item.source_port_types,
+                multi_writer_effect_types: item.multi_writer_effect_types,
+                effect_out_types: item.effect_out_types,
+                scheduled_action_indices,
+            });
+        }
+        Ok(out)
+    };
+
+    let constructive_startups = finalize_lifecycle(pending_startups)?;
+    let destructive_shutdowns = finalize_lifecycle(pending_shutdowns)?;
+
+    let mut state_slots = Vec::with_capacity(stateful_instances.len());
+    for iid in stateful_instances {
+        let inst = &hierarchy.instances[iid.0];
+        let st = inst.state.as_ref().expect("stateful instance");
+        let is_constructed = constructed_at_startup.contains(&iid);
+        let initial = if is_constructed {
+            None
+        } else if let Some(rt_val) = parsed.state_init_by_reactor.get(&inst.decl_name) {
+            match rtval_to_cinit(rt_val) {
+                Ok(c_val) => Some(c_val),
+                Err(msg) => {
+                    return Err(vec![Diagnostic::new(
+                        E_CODEGEN_UNSUPPORTED,
+                        default_span.clone(),
+                        format!(
+                            "Initial value for reactor state `{}` cannot be lowered to C99: {msg}.",
+                            inst.qualify_member(&st.name)
+                        ),
+                    )
+                    .with_repair(
+                        "Initialize the state with a ground scalar or `!Bytes` literal, or construct linear state in a `startup` reaction",
+                    )]);
+                }
+            }
+        } else {
+            None
+        };
+        state_slots.push(ReactorStateSlotSpec {
+            qualified_name: inst.qualify_member(&st.name),
+            ty: st.ty.clone(),
+            initial,
+            constructed_at_startup: is_constructed,
+        });
+    }
+
+    let triggered_actions = trig_act_ids
+        .into_iter()
+        .map(|aid| action_spec_from_hierarchy(hierarchy, aid))
+        .collect();
+    let scheduled_actions = sched_act_ids
+        .into_iter()
+        .map(|aid| action_spec_from_hierarchy(hierarchy, aid))
+        .collect();
+    let root_inputs = root_input_ids
+        .into_iter()
+        .map(|pid| {
+            let p = &hierarchy.ports[pid.0];
+            ReactorPortSpec {
+                name: p.name.clone(),
+                ty: p.ty.clone(),
+            }
+        })
+        .collect();
+    let root_outputs = root_output_ids
+        .into_iter()
+        .map(|pid| {
+            let p = &hierarchy.ports[pid.0];
+            ReactorPortSpec {
+                name: p.name.clone(),
+                ty: p.ty.clone(),
+            }
+        })
+        .collect();
+
+    Ok(ReactorHarnessSpec {
+        step_proc_name,
+        state_slots,
+        constructive_startups,
+        destructive_shutdowns,
+        uses_startup_trig,
+        uses_shutdown_trig,
+        triggered_actions,
+        scheduled_actions,
+        root_inputs,
+        root_outputs,
+    })
+}
+
+fn execute_emit_c(
+    entry_id: &str,
+    loader: &dyn SourceLoader,
+    mode: EmitCMode,
+    strict_i64: bool,
+    diag_fmt: DiagnosticFormat,
+) -> CliOutcome {
+    let compile_opts = compile_options_for_strict_i64(strict_i64);
+
+    match mode {
+        EmitCMode::Library => {
+            let (_, artifact) = match compile_package(entry_id, loader, &compile_opts, None) {
+                Ok(pair) => pair,
+                Err(diags) => return CliOutcome::diagnostics(diags, diag_fmt),
+            };
+            let externs = build_codegen_externs(&artifact);
+            let codegen_opts = CodegenOptions {
+                overflow_safe: artifact.overflow_safe,
+                entry_mode: EntryMode::Library,
+            };
+            match emit_c_module(&artifact.lpvm, &externs, &codegen_opts) {
+                Ok(c_src) => CliOutcome::ok(c_src),
+                Err(diags) => CliOutcome::diagnostics(diags, diag_fmt),
+            }
+        }
+
+        EmitCMode::ProcEntry { entry, raw_args } => {
+            let mut next_res_id = 1u64;
+            let mut c_args = Vec::with_capacity(raw_args.len());
+            for a_str in &raw_args {
+                let rt_val = match parse_rtval_lit(a_str, &mut next_res_id) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return CliOutcome::cli_error(format!("invalid `--arg {a_str}`: {e}"));
+                    }
+                };
+                match rtval_to_cinit(&rt_val) {
+                    Ok(cv) => c_args.push(cv),
+                    Err(e) => {
+                        return CliOutcome::cli_error(format!("invalid `--arg {a_str}`: {e}"));
+                    }
+                }
+            }
+
+            let mut parsed = match load_and_elaborate_package(entry_id, loader, None) {
+                Ok(p) => p,
+                Err(diags) => return CliOutcome::diagnostics(diags, diag_fmt),
+            };
+            let resolved_entry = parsed
+                .resolve_entry_proc(&entry)
+                .unwrap_or(entry.as_str())
+                .to_string();
+            // When `public_roots` is empty (single-file module), `compute_effective_roots`
+            // already retains every declared procedure (preserving sibling procedures for
+            // `E-CODEGEN-ENTRY-NOT-FOUND` and returned-lens wrapper suggestions). In
+            // multi-file packages (`!public_roots.is_empty()`), explicitly preserve a
+            // resolved imported `--entry` procedure so its declared ABI is not stripped.
+            if !parsed.unit.public_roots.is_empty()
+                && parsed.resolve_entry_proc(&entry).is_some()
+                && !parsed.unit.public_roots.contains(&resolved_entry)
+            {
+                parsed.unit.public_roots.push(resolved_entry.clone());
+            }
+            let artifact = match compile_and_verify(&parsed.unit, &compile_opts) {
+                Ok(a) => a,
+                Err(diags) => return CliOutcome::diagnostics(diags, diag_fmt),
+            };
+            if !parsed.initiation_diagnostics.is_empty() {
+                return CliOutcome::diagnostics(parsed.initiation_diagnostics, diag_fmt);
+            }
+
+            let externs = build_codegen_externs(&artifact);
+            let codegen_opts = CodegenOptions {
+                overflow_safe: artifact.overflow_safe,
+                entry_mode: EntryMode::ProcEntry {
+                    entry: resolved_entry,
+                    args: c_args,
+                },
+            };
+            match emit_c_module(&artifact.lpvm, &externs, &codegen_opts) {
+                Ok(c_src) => CliOutcome::ok(c_src),
+                Err(diags) => CliOutcome::diagnostics(diags, diag_fmt),
+            }
+        }
+
+        EmitCMode::ReactorSteps { reactor, steps } => {
+            // Probe declared reactors first so requesting a missing reactor on a
+            // valid (possibly reactor-free) module yields `E-CODEGEN-ENTRY-NOT-FOUND`
+            // (`specs/012-c99-codegen.md` NEG-01) instead of `E-REACTOR-UNKNOWN-DEF`.
+            let base_parsed = match load_and_elaborate_package(entry_id, loader, None) {
+                Ok(p) => p,
+                Err(diags) => return CliOutcome::diagnostics(diags, diag_fmt),
+            };
+            if base_parsed.resolve_entry_reactor(&reactor).is_none() {
+                let artifact = match compile_and_verify(&base_parsed.unit, &compile_opts) {
+                    Ok(a) => a,
+                    Err(diags) => return CliOutcome::diagnostics(diags, diag_fmt),
+                };
+                if !base_parsed.initiation_diagnostics.is_empty() {
+                    return CliOutcome::diagnostics(base_parsed.initiation_diagnostics, diag_fmt);
+                }
+                let externs = build_codegen_externs(&artifact);
+                let missing_harness = ReactorHarnessSpec {
+                    step_proc_name: format!("step_tag_{reactor}"),
+                    state_slots: Vec::new(),
+                    constructive_startups: Vec::new(),
+                    destructive_shutdowns: Vec::new(),
+                    uses_startup_trig: false,
+                    uses_shutdown_trig: false,
+                    triggered_actions: Vec::new(),
+                    scheduled_actions: Vec::new(),
+                    root_inputs: Vec::new(),
+                    root_outputs: Vec::new(),
+                };
+                let codegen_opts = CodegenOptions {
+                    overflow_safe: artifact.overflow_safe,
+                    entry_mode: EntryMode::ReactorSteps {
+                        reactor,
+                        steps,
+                        harness: Box::new(missing_harness),
+                    },
+                };
+                return match emit_c_module(&artifact.lpvm, &externs, &codegen_opts) {
+                    Ok(c_src) => CliOutcome::ok(c_src),
+                    Err(diags) => CliOutcome::diagnostics(diags, diag_fmt),
+                };
+            }
+
+            let (parsed, artifact) =
+                match compile_package(entry_id, loader, &compile_opts, Some(&reactor)) {
+                    Ok(pair) => pair,
+                    Err(diags) => return CliOutcome::diagnostics(diags, diag_fmt),
+                };
+
+            let default_span = artifact
+                .lpvm
+                .procs
+                .first()
+                .map(|p| Span::point(p.span.file.clone(), 1, 1))
+                .unwrap_or_else(|| Span::point(entry_id.to_string(), 1, 1));
+
+            let (Some(verified), Some(step_proc_name)) = (
+                artifact.verified_reactors.as_ref(),
+                artifact.step_proc_name.clone(),
+            ) else {
+                return CliOutcome::cli_error(format!(
+                    "module `{entry_id}` does not contain reactor `{reactor}`"
+                ));
+            };
+
+            let harness =
+                match build_reactor_harness_spec(&parsed, verified, step_proc_name, &default_span) {
+                    Ok(h) => h,
+                    Err(diags) => return CliOutcome::diagnostics(diags, diag_fmt),
+                };
+
+            let externs = build_codegen_externs(&artifact);
+            let codegen_opts = CodegenOptions {
+                overflow_safe: artifact.overflow_safe,
+                entry_mode: EntryMode::ReactorSteps {
+                    reactor,
+                    steps,
+                    harness: Box::new(harness),
+                },
+            };
+            match emit_c_module(&artifact.lpvm, &externs, &codegen_opts) {
+                Ok(c_src) => CliOutcome::ok(c_src),
+                Err(diags) => CliOutcome::diagnostics(diags, diag_fmt),
+            }
+        }
+    }
+}
+
 fn parse_cli_args(args: &[String]) -> Result<ParsedCommand, String> {
     let Some(subcmd) = args.first().map(String::as_str) else {
         return Err(format!("missing subcommand ({USAGE_SUMMARY})"));
@@ -565,11 +1169,20 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCommand, String> {
         "check" | "verify" => {
             let mut file: Option<String> = None;
             let mut package_root: Option<String> = None;
+            let mut strict_i64 = false;
             let mut diag_fmt = DiagnosticFormat::Text;
             let mut idx = 1usize;
             while idx < args.len() {
                 let arg = &args[idx];
-                if let Some(fmt_str) = arg.strip_prefix("--diagnostics=") {
+                if arg == "--strict-i64" {
+                    if subcmd == "check" {
+                        return Err(
+                            "`--strict-i64` cannot be used with `laminar check` (Stage-5 `Oct_≠` verification is disabled); use `laminar verify --strict-i64` instead"
+                                .to_string(),
+                        );
+                    }
+                    strict_i64 = true;
+                } else if let Some(fmt_str) = arg.strip_prefix("--diagnostics=") {
                     diag_fmt = parse_diag_format(fmt_str)?;
                 } else if arg == "--diagnostics" {
                     idx += 1;
@@ -610,6 +1223,7 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCommand, String> {
                 Ok(ParsedCommand::Verify {
                     file,
                     package_root,
+                    strict_i64,
                     diag_fmt,
                 })
             }
@@ -619,12 +1233,15 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCommand, String> {
             let mut file: Option<String> = None;
             let mut package_root: Option<String> = None;
             let mut unoptimized = false;
+            let mut strict_i64 = false;
             let mut diag_fmt = DiagnosticFormat::Text;
             let mut idx = 1usize;
             while idx < args.len() {
                 let arg = &args[idx];
                 if arg == "--unoptimized" {
                     unoptimized = true;
+                } else if arg == "--strict-i64" {
+                    strict_i64 = true;
                 } else if let Some(fmt_str) = arg.strip_prefix("--diagnostics=") {
                     diag_fmt = parse_diag_format(fmt_str)?;
                 } else if arg == "--diagnostics" {
@@ -655,28 +1272,38 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCommand, String> {
                 }
                 idx += 1;
             }
+            if unoptimized && strict_i64 {
+                return Err(
+                    "cannot combine `--strict-i64` with `--unoptimized` on `laminar emit-lpvm` (Stage-5 `Oct_≠` verification is disabled)"
+                        .to_string(),
+                );
+            }
             let file = file.ok_or_else(|| "missing `<file.lam>` for `laminar emit-lpvm`".to_string())?;
             Ok(ParsedCommand::EmitLpvm {
                 file,
                 package_root,
                 unoptimized,
+                strict_i64,
                 diag_fmt,
             })
         }
 
-        "run" => {
+        "emit-c" | "run" => {
             let mut file: Option<String> = None;
             let mut package_root: Option<String> = None;
             let mut entry: Option<String> = None;
             let mut raw_args: Vec<String> = Vec::new();
             let mut reactor: Option<String> = None;
             let mut steps: Option<usize> = None;
+            let mut strict_i64 = false;
             let mut diag_fmt = DiagnosticFormat::Text;
             let mut idx = 1usize;
 
             while idx < args.len() {
                 let arg = &args[idx];
-                if let Some(fmt_str) = arg.strip_prefix("--diagnostics=") {
+                if arg == "--strict-i64" {
+                    strict_i64 = true;
+                } else if let Some(fmt_str) = arg.strip_prefix("--diagnostics=") {
                     diag_fmt = parse_diag_format(fmt_str)?;
                 } else if arg == "--diagnostics" {
                     idx += 1;
@@ -728,7 +1355,7 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCommand, String> {
                         .ok_or_else(|| "missing step count after `--steps`".to_string())?;
                     steps = Some(parse_steps_usize(val)?);
                 } else if arg.starts_with('-') {
-                    return Err(format!("unknown option `{arg}` for `laminar run`"));
+                    return Err(format!("unknown option `{arg}` for `laminar {subcmd}`"));
                 } else if file.is_none() {
                     file = Some(arg.clone());
                 } else {
@@ -739,17 +1366,37 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCommand, String> {
                 idx += 1;
             }
 
-            let file = file.ok_or_else(|| "missing `<file.lam>` for `laminar run`".to_string())?;
-            match (entry, reactor) {
-                (Some(_), Some(_)) => Err(
-                    "cannot specify both `--entry <proc>` and `--reactor <Name>` on `laminar run`"
-                        .to_string(),
-                ),
-                (None, None) => Err(
+            let file = file.ok_or_else(|| format!("missing `<file.lam>` for `laminar {subcmd}`"))?;
+            match (subcmd, entry, reactor) {
+                (_, Some(_), Some(_)) => Err(format!(
+                    "cannot specify both `--entry <proc>` and `--reactor <Name>` on `laminar {subcmd}`"
+                )),
+                ("run", None, None) => Err(
                     "`laminar run` requires either `--entry <proc>` or `--reactor <Name>`"
                         .to_string(),
                 ),
-                (Some(e_name), None) => {
+                ("emit-c", None, None) => {
+                    if !raw_args.is_empty() {
+                        return Err(
+                            "`--arg` is only valid with `--entry <proc>`, not library mode"
+                                .to_string(),
+                        );
+                    }
+                    if steps.is_some() {
+                        return Err(
+                            "`--steps` is only valid with `--reactor <Name>`, not library mode"
+                                .to_string(),
+                        );
+                    }
+                    Ok(ParsedCommand::EmitC {
+                        file,
+                        package_root,
+                        mode: EmitCMode::Library,
+                        strict_i64,
+                        diag_fmt,
+                    })
+                }
+                ("run", Some(e_name), None) => {
                     if steps.is_some() {
                         return Err(
                             "`--steps` is only valid with `--reactor <Name>`, not `--entry <proc>`"
@@ -761,10 +1408,29 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCommand, String> {
                         package_root,
                         entry: e_name,
                         raw_args,
+                        strict_i64,
                         diag_fmt,
                     })
                 }
-                (None, Some(r_name)) => {
+                ("emit-c", Some(e_name), None) => {
+                    if steps.is_some() {
+                        return Err(
+                            "`--steps` is only valid with `--reactor <Name>`, not `--entry <proc>`"
+                                .to_string(),
+                        );
+                    }
+                    Ok(ParsedCommand::EmitC {
+                        file,
+                        package_root,
+                        mode: EmitCMode::ProcEntry {
+                            entry: e_name,
+                            raw_args,
+                        },
+                        strict_i64,
+                        diag_fmt,
+                    })
+                }
+                ("run", None, Some(r_name)) => {
                     if !raw_args.is_empty() {
                         return Err(
                             "`--arg` is only valid with `--entry <proc>`, not `--reactor <Name>`"
@@ -776,9 +1442,29 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCommand, String> {
                         package_root,
                         reactor: r_name,
                         steps: steps.unwrap_or(DEFAULT_REACTOR_RUN_STEPS),
+                        strict_i64,
                         diag_fmt,
                     })
                 }
+                ("emit-c", None, Some(r_name)) => {
+                    if !raw_args.is_empty() {
+                        return Err(
+                            "`--arg` is only valid with `--entry <proc>`, not `--reactor <Name>`"
+                                .to_string(),
+                        );
+                    }
+                    Ok(ParsedCommand::EmitC {
+                        file,
+                        package_root,
+                        mode: EmitCMode::ReactorSteps {
+                            reactor: r_name,
+                            steps: steps.unwrap_or(DEFAULT_REACTOR_RUN_STEPS),
+                        },
+                        strict_i64,
+                        diag_fmt,
+                    })
+                }
+                _ => unreachable!("matched only `emit-c` and `run`"),
             }
         }
 
@@ -1728,5 +2414,302 @@ reactor RetryWorker {
         assert!(run_zeno
             .stdout
             .starts_with("{\"code\":\"E-VERIFY-ZENO-MICROSTEP\""));
+    }
+
+    #[test]
+    fn spec_011_012_strict_i64_emit_c_and_codegen_diagnostics() {
+        let virtual_fs = BTreeMap::from([
+            (
+                "frame_codec.lam",
+                "\
+extern proc alloc_buf(seed: Int) -> Buf;
+extern proc append_bytes(b: Buf / Buf, s: !Bytes) -> 1;
+extern proc set_buf(b: Buf / Buf, idx: Int, val: Int) -> 1;
+extern proc freeze_buf(b: Buf) -> !Bytes;
+extern proc slice_bytes(s: !Bytes, off: Int, n: Int) -> !Bytes;
+extern proc eq_bytes(a: !Bytes, b: !Bytes) -> Bool;
+extern proc get_byte(s: !Bytes, idx: Int) -> Int;
+
+requires 0 <= x && x <= 254
+ensures  0 <= result && result <= 255
+proc build_and_verify_frame(x: Int) -> Int {
+  let b = alloc_buf(0);
+  append_bytes(~b, b\"LAM\\x01\");
+  set_buf(~b, 0, x + 1);
+  let pkt = freeze_buf(b);
+  let hdr = slice_bytes(pkt, 1, 4);
+  if eq_bytes(hdr, b\"LAM\\x01\") {
+    get_byte(pkt, 0)
+  } else {
+    0
+  }
+}
+",
+            ),
+            (
+                "tlv_overflow.lam",
+                "\
+extern proc len_bytes(s: !Bytes) -> Int;
+extern proc slice_bytes(s: !Bytes, off: Int, n: Int) -> !Bytes;
+
+requires 0 <= off && 1 <= pay_len
+proc tlv_slice_unchecked_sum(frame: !Bytes, off: Int, pay_len: Int) -> !Bytes {
+  let end = off + pay_len;
+  if end <= len_bytes(frame) {
+    slice_bytes(frame, off, pay_len)
+  } else {
+    b\"\"
+  }
+}
+",
+            ),
+            (
+                "div_min_neg_one.lam",
+                "\
+proc div_nonzero_only(x: Int, d: Int) -> Int {
+  if d != 0 {
+    x / d
+  } else {
+    0
+  }
+}
+",
+            ),
+            (
+                "empty_param.lam",
+                "\
+proc ex_falso(impossible: 0) -> Int {
+  0
+}
+",
+            ),
+            (
+                "handle_entry.lam",
+                "\
+extern proc close_handle(h: Handle) -> ClosedReceipt;
+
+proc rotate(h: Handle) -> ClosedReceipt {
+  close_handle(h)
+}
+",
+            ),
+            (
+                "nth_lens.lam",
+                "\
+extern proc uncons_buf(xs: List(Buf)) -> Buf * List(Buf)
+  requires 1 <= len(xs)
+  ensures  len(xs) >= 1;
+extern proc cons_buf(h: Buf, t: List(Buf)) -> List(Buf);
+extern proc append_int(b: Buf / Buf, x: Int) -> 1;
+
+requires  0 <= i && i < len(xs)
+decreases i
+proc nth_buf(xs: List(Buf) / List(Buf), i: Int) -> Buf / Buf {
+  let (h, t) = ~(lens (p: Buf * List(Buf)) <- uncons_buf(xs) {
+    let (h_new, t_new) = p;
+    ~xs := cons_buf(h_new, t_new)
+  });
+  if i == 0 {
+    ~h
+  } else {
+    ~nth_buf(~t, i - 1)
+  }
+}
+
+requires 0 <= i && i < len(xs)
+proc write_ninety_nine(xs: List(Buf) / List(Buf), i: Int) -> 1 {
+  append_int(~nth_buf(~xs, i), 99)
+}
+",
+            ),
+        ]);
+
+        let exec_v = |args: &[&str]| {
+            run_cli(args, |p| {
+                virtual_fs
+                    .get(p)
+                    .map(|s| (*s).to_string())
+                    .ok_or_else(|| format!("missing virtual file `{p}`"))
+            })
+        };
+
+        // 1. `--strict-i64` invalid CLI combinations -> exit code `2` on `stderr` (`specs/011` §1.2).
+        for bad in [
+            &["check", "frame_codec.lam", "--strict-i64"][..],
+            &["emit-lpvm", "frame_codec.lam", "--unoptimized", "--strict-i64"][..],
+            &["emit-c"][..],
+            &["emit-c", "frame_codec.lam", "--entry", "f", "--reactor", "R"][..],
+            &["emit-c", "frame_codec.lam", "--arg", "1"][..],
+            &["emit-c", "frame_codec.lam", "--steps", "5"][..],
+            &["emit-c", "frame_codec.lam", "--entry", "f", "--steps", "5"][..],
+            &["emit-c", "frame_codec.lam", "--reactor", "R", "--arg", "1"][..],
+            &["emit-c", "frame_codec.lam", "--entry", "build_and_verify_frame", "--arg", "b\"\\xGG\""][..],
+        ] {
+            let out = exec_v(bad);
+            assert_eq!(out.exit_code, 2, "expected exit 2 for {bad:?}, got {out:?}");
+            assert!(out.stdout.is_empty());
+            assert!(out.stderr.starts_with("CLI ERROR: "));
+        }
+
+        // 2. Bounded `frame_codec.lam` passes `verify`, `emit-lpvm`, `run`, and `emit-c` under `--strict-i64`,
+        //    and `emit-c --strict-i64` elides `lam_add_i64_checked` calls cleanly!
+        let ver_ok = exec_v(&["verify", "frame_codec.lam", "--strict-i64"]);
+        assert_eq!(ver_ok.exit_code, 0, "{ver_ok:?}");
+        assert_eq!(
+            ver_ok.stdout,
+            "OK: verified frame_codec.lam (1 proc(s), 0 reactor(s))\n"
+        );
+
+        let lpvm_ok = exec_v(&["emit-lpvm", "frame_codec.lam", "--strict-i64"]);
+        assert_eq!(lpvm_ok.exit_code, 0, "{lpvm_ok:?}");
+        assert!(lpvm_ok.stdout.contains("build_and_verify_frame("));
+
+        let run_ok = exec_v(&[
+            "run",
+            "frame_codec.lam",
+            "--entry",
+            "build_and_verify_frame",
+            "--arg",
+            "41",
+            "--strict-i64",
+        ]);
+        assert_eq!(run_ok.exit_code, 0, "{run_ok:?}");
+        assert!(run_ok.stdout.contains("outputs = [42]"));
+
+        let c_lib = exec_v(&["emit-c", "frame_codec.lam", "--strict-i64"]);
+        assert_eq!(c_lib.exit_code, 0, "{c_lib:?}");
+        assert!(c_lib.stderr.is_empty());
+        assert!(c_lib.stdout.contains("lam_p_build_and_verify_frame("));
+        assert!(!c_lib.stdout.contains("int main(void)"));
+        // Verify fast-path arithmetic inside `lam_p_build_and_verify_frame` (no checked call in body):
+        let proc_def_idx = c_lib
+            .stdout
+            .find("int64_t lam_p_build_and_verify_frame(")
+            .expect("proc definition");
+        assert!(!c_lib.stdout[proc_def_idx..].contains("lam_add_i64_checked("));
+
+        // 3. Unbounded `tlv_overflow.lam` and `div_min_neg_one.lam`:
+        //    Pass default `AllowMathematical` (`0`, checked C99 helper emitted),
+        //    fail `--strict-i64` across `verify`, `emit-lpvm`, `run`, `emit-c` with `E-VERIFY-INT-OVERFLOW` (`1`)!
+        let tlv_default = exec_v(&["emit-c", "tlv_overflow.lam"]);
+        assert_eq!(tlv_default.exit_code, 0, "{tlv_default:?}");
+        let tlv_def_idx = tlv_default
+            .stdout
+            .find("lam_bytes_t lam_p_tlv_slice_unchecked_sum(")
+            .expect("tlv proc definition");
+        assert!(tlv_default.stdout[tlv_def_idx..].contains("lam_add_i64_checked("));
+
+        for cmd in [
+            &["verify", "tlv_overflow.lam", "--strict-i64"][..],
+            &["emit-lpvm", "tlv_overflow.lam", "--strict-i64"][..],
+            &["emit-c", "tlv_overflow.lam", "--strict-i64"][..],
+            &[
+                "run",
+                "tlv_overflow.lam",
+                "--entry",
+                "tlv_slice_unchecked_sum",
+                "--arg",
+                "b\"ABCD\"",
+                "--arg",
+                "0",
+                "--arg",
+                "1",
+                "--strict-i64",
+            ][..],
+        ] {
+            let out = exec_v(cmd);
+            assert_eq!(out.exit_code, 1, "expected exit 1 for {cmd:?}, got {out:?}");
+            assert!(out.stderr.is_empty());
+            assert!(out.stdout.contains("FAIL [E-VERIFY-INT-OVERFLOW]"));
+            assert!(out.stdout.contains("9223372036854775807"));
+        }
+
+        let div_json = exec_v(&[
+            "verify",
+            "div_min_neg_one.lam",
+            "--strict-i64",
+            "--diagnostics=json",
+        ]);
+        assert_eq!(div_json.exit_code, 1, "{div_json:?}");
+        assert!(div_json.stderr.is_empty());
+        assert_eq!(div_json.stdout.lines().count(), 1);
+        assert!(div_json.stdout.starts_with("{\"code\":\"E-VERIFY-INT-OVERFLOW\""));
+        assert!(div_json.stdout.contains("-9223372036854775808"));
+
+        // 4. `E-CODEGEN-ENTRY-NOT-FOUND`: missing `--entry` and missing `--reactor` (text & JSONL).
+        let miss_entry_txt = exec_v(&[
+            "emit-c",
+            "frame_codec.lam",
+            "--entry",
+            "missing_entry",
+            "--diagnostics=text",
+        ]);
+        assert_eq!(miss_entry_txt.exit_code, 1, "{miss_entry_txt:?}");
+        assert!(miss_entry_txt.stderr.is_empty());
+        assert!(miss_entry_txt
+            .stdout
+            .starts_with("FAIL [E-CODEGEN-ENTRY-NOT-FOUND] frame_codec.lam:1:1"));
+        assert!(miss_entry_txt.stdout.contains("build_and_verify_frame"));
+
+        let miss_entry_json = exec_v(&[
+            "emit-c",
+            "frame_codec.lam",
+            "--entry",
+            "missing_entry",
+            "--diagnostics=json",
+        ]);
+        assert_eq!(miss_entry_json.exit_code, 1);
+        assert_eq!(miss_entry_json.stdout.lines().count(), 1);
+        assert!(miss_entry_json
+            .stdout
+            .starts_with("{\"code\":\"E-CODEGEN-ENTRY-NOT-FOUND\""));
+
+        let miss_reactor = exec_v(&[
+            "emit-c",
+            "frame_codec.lam",
+            "--reactor",
+            "MissingReactor",
+            "--diagnostics=json",
+        ]);
+        assert_eq!(miss_reactor.exit_code, 1, "{miss_reactor:?}");
+        assert!(miss_reactor.stderr.is_empty());
+        assert!(miss_reactor
+            .stdout
+            .starts_with("{\"code\":\"E-CODEGEN-ENTRY-NOT-FOUND\""));
+
+        // 5. `E-CODEGEN-UNSUPPORTED`: empty type `0`, returned lens `--entry nth_buf`,
+        //    non-constructible `Handle` parameter, and wrong `--arg` type.
+        let empty_ty = exec_v(&["emit-c", "empty_param.lam"]);
+        assert_eq!(empty_ty.exit_code, 1, "{empty_ty:?}");
+        assert!(empty_ty.stdout.contains("FAIL [E-CODEGEN-UNSUPPORTED]"));
+
+        let lens_entry = exec_v(&[
+            "emit-c",
+            "nth_lens.lam",
+            "--entry",
+            "nth_buf",
+            "--arg",
+            "list[buf[10]]",
+            "--arg",
+            "0",
+        ]);
+        assert_eq!(lens_entry.exit_code, 1, "{lens_entry:?}");
+        assert!(lens_entry.stdout.contains("FAIL [E-CODEGEN-UNSUPPORTED]"));
+        assert!(lens_entry.stdout.contains("write_ninety_nine"));
+
+        let handle_entry = exec_v(&["emit-c", "handle_entry.lam", "--entry", "rotate", "--arg", "0"]);
+        assert_eq!(handle_entry.exit_code, 1, "{handle_entry:?}");
+        assert!(handle_entry.stdout.contains("FAIL [E-CODEGEN-UNSUPPORTED]"));
+
+        let wrong_arg = exec_v(&[
+            "emit-c",
+            "frame_codec.lam",
+            "--entry",
+            "build_and_verify_frame",
+            "--arg",
+            "true",
+        ]);
+        assert_eq!(wrong_arg.exit_code, 1, "{wrong_arg:?}");
+        assert!(wrong_arg.stdout.contains("FAIL [E-CODEGEN-UNSUPPORTED]"));
     }
 }

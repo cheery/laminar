@@ -17,10 +17,11 @@ pub use dce::{
 };
 pub use octagon::{Diseq, OctDomain, DEFAULT_MAX_SPLITS};
 pub use verifier::{
-    compute_call_sccs, erase_assertions, verify_module, verify_module_with_registry,
-    verify_zeno_specs, CallScc, PrimEffectClass, PrimRegistry, PrimSpec, ZenoSpec,
-    ERR_DIV_BY_ZERO, ERR_NONTERMINATING_RECURSION, ERR_POSTCOND_UNMET, ERR_PRECOND_UNMET,
-    ERR_UNPROVEN_ASSERT, ERR_ZENO_MICROSTEP,
+    compute_call_sccs, erase_assertions, verify_module, verify_module_with_config,
+    verify_module_with_registry, verify_zeno_specs, CallScc, GoalCoord, OverflowPolicy,
+    OverflowSafeSet, PrimEffectClass, PrimRegistry, PrimSpec, VerifyConfig, VerifyReport,
+    ZenoSpec, ERR_DIV_BY_ZERO, ERR_INT_OVERFLOW, ERR_NONTERMINATING_RECURSION,
+    ERR_POSTCOND_UNMET, ERR_PRECOND_UNMET, ERR_UNPROVEN_ASSERT, ERR_ZENO_MICROSTEP,
 };
 
 /// Runs the complete 3-stage `LPVM_L` verification and optimization pipeline
@@ -36,19 +37,49 @@ pub fn verify_and_optimize(
     verify_and_optimize_with_registry(module, public_roots, &PrimRegistry::with_builtins())
 }
 
-/// Runs the 3-stage verification and optimization pipeline with a custom [`PrimRegistry`].
+/// Runs the 3-stage verification and optimization pipeline with a custom [`PrimRegistry`]
+/// under default [`OverflowPolicy::AllowMathematical`].
 pub fn verify_and_optimize_with_registry(
     module: &LpvmModule,
     public_roots: &[&str],
     registry: &PrimRegistry,
 ) -> Result<LpvmModule, Vec<Diagnostic>> {
-    verify_module_with_registry(module, registry)?;
+    verify_and_optimize_with_config(module, public_roots, registry, &VerifyConfig::new())
+        .map(|(optimized, _)| optimized)
+}
+
+/// Runs the 3-stage verification and optimization pipeline with built-in primitives
+/// and explicit [`VerifyConfig`], returning both the post-DCE [`LpvmModule`] and the
+/// projected post-DCE [`VerifyReport`] (`specs/011-fixed-width-overflow.md` §1.2 & §3).
+pub fn verify_and_optimize_report(
+    module: &LpvmModule,
+    public_roots: &[&str],
+    config: &VerifyConfig,
+) -> Result<(LpvmModule, VerifyReport), Vec<Diagnostic>> {
+    verify_and_optimize_with_config(module, public_roots, &PrimRegistry::with_builtins(), config)
+}
+
+/// Runs the 3-stage verification and optimization pipeline with a custom [`PrimRegistry`]
+/// and explicit [`VerifyConfig`], projecting [`VerifyReport::overflow_safe`] onto exact
+/// post-DCE `(proc_name, switch_branch_path, goal_index)` coordinates
+/// (`specs/011-fixed-width-overflow.md` §3.2).
+pub fn verify_and_optimize_with_config(
+    module: &LpvmModule,
+    public_roots: &[&str],
+    registry: &PrimRegistry,
+    config: &VerifyConfig,
+) -> Result<(LpvmModule, VerifyReport), Vec<Diagnostic>> {
+    let pre_dce_safe = verifier::verify_module_collect_pre_dce(module, registry, config)?;
     let mut erased = module.clone();
     erase_assertions(&mut erased);
-    Ok(optimize_neededness_with_registry(
-        &erased,
-        public_roots,
-        registry,
+    let optimized = optimize_neededness_with_registry(&erased, public_roots, registry);
+    let overflow_safe = verifier::project_overflow_safe_set(&optimized, &pre_dce_safe);
+    Ok((
+        optimized,
+        VerifyReport {
+            overflow_policy: config.overflow_policy,
+            overflow_safe,
+        },
     ))
 }
 
@@ -62,9 +93,11 @@ mod tests {
     };
 
     use super::{
-        optimize_neededness, verify_and_optimize, verify_and_optimize_with_registry,
-        verify_module, verify_zeno_specs, PrimEffectClass, PrimRegistry, PrimSpec, ZenoSpec,
-        ERR_DIV_BY_ZERO, ERR_NONTERMINATING_RECURSION, ERR_POSTCOND_UNMET, ERR_PRECOND_UNMET,
+        optimize_neededness, verify_and_optimize, verify_and_optimize_report,
+        verify_and_optimize_with_config, verify_and_optimize_with_registry, verify_module,
+        verify_module_with_config, verify_zeno_specs, GoalCoord, OverflowPolicy, OverflowSafeSet,
+        PrimEffectClass, PrimRegistry, PrimSpec, VerifyConfig, ZenoSpec, ERR_DIV_BY_ZERO,
+        ERR_INT_OVERFLOW, ERR_NONTERMINATING_RECURSION, ERR_POSTCOND_UNMET, ERR_PRECOND_UNMET,
         ERR_UNPROVEN_ASSERT, ERR_ZENO_MICROSTEP,
     };
 
@@ -3601,5 +3634,1055 @@ mod tests {
             procs: vec![id_int, id_bytes, caller],
         })
         .expect("BUG-008: pass-through formal_in == formal_out procs must preserve exact equalities");
+    }
+
+    fn collect_surviving_arith_coords(module: &LpvmModule) -> OverflowSafeSet {
+        let user_procs: BTreeSet<&str> = module.procs.iter().map(|p| p.name.as_str()).collect();
+        let mut coords = OverflowSafeSet::new();
+        fn walk(
+            proc_name: &str,
+            body: &LpvmBody,
+            user_procs: &BTreeSet<&str>,
+            path: &mut Vec<bool>,
+            out: &mut OverflowSafeSet,
+        ) {
+            for (idx, g) in body.goals.iter().enumerate() {
+                let (op, ins, outs) = match g {
+                    LpvmGoal::PrimOp {
+                        op,
+                        inputs,
+                        outputs,
+                    } => (op.as_str(), inputs.as_slice(), outputs.as_slice()),
+                    LpvmGoal::Call {
+                        callee,
+                        inputs,
+                        outputs,
+                    } if !user_procs.contains(callee.as_str()) => {
+                        (callee.as_str(), inputs.as_slice(), outputs.as_slice())
+                    }
+                    _ => continue,
+                };
+                let is_arith = match op {
+                    "neg_int" => ins.len() == 1 && outs.len() == 1 && outs[0].ty == PlainType::int(),
+                    "add_int" | "sub_int" | "mul_int" | "div_int" | "mod_int" => {
+                        ins.len() == 2 && outs.len() == 1 && outs[0].ty == PlainType::int()
+                    }
+                    _ => false,
+                };
+                if is_arith {
+                    out.insert((proc_name.to_string(), path.clone(), idx));
+                }
+            }
+            if let LpvmEnd::SwitchCmp {
+                on_true, on_false, ..
+            } = &body.end
+            {
+                path.push(true);
+                walk(proc_name, on_true, user_procs, path, out);
+                path.pop();
+                path.push(false);
+                walk(proc_name, on_false, user_procs, path, out);
+                path.pop();
+            }
+        }
+        let mut path = Vec::new();
+        for p in &module.procs {
+            path.clear();
+            walk(&p.name, &p.body, &user_procs, &mut path, &mut coords);
+        }
+        coords
+    }
+
+    #[test]
+    fn spec011_pos_01_clamped_step_dce_shifting_and_goal_coord_stability() {
+        let buf = PlainType::resource("Buf");
+        let proc_ir = LpvmProc::new(
+            "clamped_step",
+            vec![
+                TypedReg::new("b_0", buf.clone()),
+                TypedReg::new("x_0", PlainType::int()),
+                TypedReg::new("delta_0", PlainType::int()),
+            ],
+            vec![
+                TypedReg::new("out_0", PlainType::int()),
+                TypedReg::new("b_1", buf.clone()),
+            ],
+            LpvmBody::switch_cmp(
+                vec![
+                    LpvmGoal::PrimOp {
+                        op: "len_buf".into(),
+                        inputs: vec![LpvmVal::Reg("b_0".into())],
+                        outputs: vec![
+                            TypedReg::new("n_0", PlainType::int()),
+                            TypedReg::new("b_1", buf),
+                        ],
+                    },
+                    LpvmGoal::AssertCmp {
+                        op: CmpOp::Lt,
+                        lhs: LpvmVal::IntLit(0),
+                        rhs: LpvmVal::Reg("n_0".into()),
+                    },
+                ],
+                CmpOp::Le,
+                LpvmVal::Reg("x_0".into()),
+                LpvmVal::IntLit(i64::MAX - 100),
+                LpvmBody::done(vec![LpvmGoal::PrimOp {
+                    op: "add_int".into(),
+                    inputs: vec![
+                        LpvmVal::Reg("x_0".into()),
+                        LpvmVal::Reg("delta_0".into()),
+                    ],
+                    outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                }]),
+                LpvmBody::done(vec![LpvmGoal::PrimOp {
+                    op: "sub_int".into(),
+                    inputs: vec![
+                        LpvmVal::Reg("x_0".into()),
+                        LpvmVal::Reg("delta_0".into()),
+                    ],
+                    outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                }]),
+            ),
+        )
+        .with_contracts(ProcContracts {
+            requires: vec![
+                atom(CmpOp::Le, cst(1), meas("len", "b_0")),
+                atom(CmpOp::Le, cst(0), var("delta_0")),
+                atom(CmpOp::Le, var("delta_0"), cst(100)),
+            ],
+            ensures: vec![],
+            decreases: None,
+        })
+        .with_span(Span::point("clamped_step.lam", 4, 1));
+
+        let module = LpvmModule {
+            procs: vec![proc_ir],
+        };
+        let expected_safe: OverflowSafeSet = [
+            ("clamped_step".to_string(), vec![false], 0usize),
+            ("clamped_step".to_string(), vec![true], 0usize),
+        ]
+        .into_iter()
+        .collect();
+
+        for cfg in [VerifyConfig::new(), VerifyConfig::strict_i64()] {
+            let (opt, report) =
+                verify_and_optimize_report(&module, &["clamped_step"], &cfg)
+                    .expect("POS-01 clamped_step must verify under both policies");
+            assert_linear_single_use_invariants(&opt);
+            assert_eq!(report.overflow_policy, cfg.overflow_policy);
+            assert!(
+                opt.procs[0].body.goals.is_empty(),
+                "len_buf and assert_cmp must both be erased by Stage 2+3 DCE"
+            );
+            assert_eq!(report.overflow_safe, expected_safe);
+            assert_eq!(collect_surviving_arith_coords(&opt), report.overflow_safe);
+        }
+    }
+
+    #[test]
+    fn spec011_pos_02_safe_abs_and_safe_div_mod_diseq_tighten_and_prim_call_dispatch() {
+        let safe_abs = LpvmProc::new(
+            "safe_abs",
+            vec![TypedReg::new("x_0", PlainType::int())],
+            vec![TypedReg::new("out_0", PlainType::int())],
+            LpvmBody::switch_cmp(
+                vec![],
+                CmpOp::Lt,
+                LpvmVal::Reg("x_0".into()),
+                LpvmVal::IntLit(0),
+                LpvmBody::switch_cmp(
+                    vec![],
+                    CmpOp::Eq,
+                    LpvmVal::Reg("x_0".into()),
+                    LpvmVal::IntLit(i64::MIN),
+                    LpvmBody::done(vec![LpvmGoal::PrimOp {
+                        op: "const_int".into(),
+                        inputs: vec![LpvmVal::IntLit(i64::MAX)],
+                        outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                    }]),
+                    LpvmBody::done(vec![LpvmGoal::Call {
+                        callee: "neg_int".into(),
+                        inputs: vec![LpvmVal::Reg("x_0".into())],
+                        outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                    }]),
+                ),
+                LpvmBody::done(vec![LpvmGoal::PrimOp {
+                    op: "copy_int".into(),
+                    inputs: vec![LpvmVal::Reg("x_0".into())],
+                    outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                }]),
+            ),
+        )
+        .with_contracts(ProcContracts {
+            requires: vec![],
+            ensures: vec![atom(CmpOp::Le, cst(0), var("out_0"))],
+            decreases: None,
+        })
+        .with_span(Span::point("safe_neg_div_mod.lam", 5, 1));
+
+        let safe_div_mod = LpvmProc::new(
+            "safe_div_mod",
+            vec![
+                TypedReg::new("x_0", PlainType::int()),
+                TypedReg::new("d_0", PlainType::int()),
+            ],
+            vec![
+                TypedReg::new("q_0", PlainType::int()),
+                TypedReg::new("r_0", PlainType::int()),
+            ],
+            LpvmBody::switch_cmp(
+                vec![],
+                CmpOp::Eq,
+                LpvmVal::Reg("d_0".into()),
+                LpvmVal::IntLit(0),
+                LpvmBody::done(vec![
+                    LpvmGoal::PrimOp {
+                        op: "const_int".into(),
+                        inputs: vec![LpvmVal::IntLit(0)],
+                        outputs: vec![TypedReg::new("q_0", PlainType::int())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "const_int".into(),
+                        inputs: vec![LpvmVal::IntLit(0)],
+                        outputs: vec![TypedReg::new("r_0", PlainType::int())],
+                    },
+                ]),
+                LpvmBody::switch_cmp(
+                    vec![],
+                    CmpOp::Eq,
+                    LpvmVal::Reg("d_0".into()),
+                    LpvmVal::IntLit(-1),
+                    LpvmBody::switch_cmp(
+                        vec![],
+                        CmpOp::Eq,
+                        LpvmVal::Reg("x_0".into()),
+                        LpvmVal::IntLit(i64::MIN),
+                        LpvmBody::done(vec![
+                            LpvmGoal::PrimOp {
+                                op: "const_int".into(),
+                                inputs: vec![LpvmVal::IntLit(i64::MAX)],
+                                outputs: vec![TypedReg::new("q_0", PlainType::int())],
+                            },
+                            LpvmGoal::PrimOp {
+                                op: "const_int".into(),
+                                inputs: vec![LpvmVal::IntLit(0)],
+                                outputs: vec![TypedReg::new("r_0", PlainType::int())],
+                            },
+                        ]),
+                        LpvmBody::done(vec![
+                            LpvmGoal::Call {
+                                callee: "div_int".into(),
+                                inputs: vec![
+                                    LpvmVal::Reg("x_0".into()),
+                                    LpvmVal::Reg("d_0".into()),
+                                ],
+                                outputs: vec![TypedReg::new("q_0", PlainType::int())],
+                            },
+                            LpvmGoal::Call {
+                                callee: "mod_int".into(),
+                                inputs: vec![
+                                    LpvmVal::Reg("x_0".into()),
+                                    LpvmVal::Reg("d_0".into()),
+                                ],
+                                outputs: vec![TypedReg::new("r_0", PlainType::int())],
+                            },
+                        ]),
+                    ),
+                    LpvmBody::done(vec![
+                        LpvmGoal::PrimOp {
+                            op: "div_int".into(),
+                            inputs: vec![
+                                LpvmVal::Reg("x_0".into()),
+                                LpvmVal::Reg("d_0".into()),
+                            ],
+                            outputs: vec![TypedReg::new("q_0", PlainType::int())],
+                        },
+                        LpvmGoal::PrimOp {
+                            op: "mod_int".into(),
+                            inputs: vec![
+                                LpvmVal::Reg("x_0".into()),
+                                LpvmVal::Reg("d_0".into()),
+                            ],
+                            outputs: vec![TypedReg::new("r_0", PlainType::int())],
+                        },
+                    ]),
+                ),
+            ),
+        )
+        .with_span(Span::point("safe_neg_div_mod.lam", 17, 1));
+
+        let module = LpvmModule {
+            procs: vec![safe_abs, safe_div_mod],
+        };
+        let (opt, report) = verify_and_optimize_report(
+            &module,
+            &["safe_abs", "safe_div_mod"],
+            &VerifyConfig::strict_i64(),
+        )
+        .expect("POS-02 safe_abs and safe_div_mod must pass StrictI64 via ≠-Tighten");
+
+        let expected: OverflowSafeSet = [
+            ("safe_abs".to_string(), vec![true, false], 0usize),
+            ("safe_div_mod".to_string(), vec![false, true, false], 0usize),
+            ("safe_div_mod".to_string(), vec![false, true, false], 1usize),
+            ("safe_div_mod".to_string(), vec![false, false], 0usize),
+            ("safe_div_mod".to_string(), vec![false, false], 1usize),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(report.overflow_safe, expected);
+        assert_eq!(collect_surviving_arith_coords(&opt), report.overflow_safe);
+    }
+
+    #[test]
+    fn spec011_pos_03_and_pos_04_mul_int_cascade_and_selective_elision() {
+        let bytes_ty = PlainType::shared(PlainType::resource("Bytes"));
+
+        // POS-03: payload_bit_len (Case M2) + tile_area (Case M3)
+        let payload_bit_len = LpvmProc::new(
+            "payload_bit_len",
+            vec![TypedReg::new("pkt_0", bytes_ty)],
+            vec![TypedReg::new("out_0", PlainType::int())],
+            LpvmBody::done(vec![
+                LpvmGoal::Call {
+                    callee: "len_bytes".into(),
+                    inputs: vec![LpvmVal::Reg("pkt_0".into())],
+                    outputs: vec![TypedReg::new("plen_0", PlainType::int())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "sub_int".into(),
+                    inputs: vec![LpvmVal::Reg("plen_0".into()), LpvmVal::IntLit(4)],
+                    outputs: vec![TypedReg::new("body_bytes_0", PlainType::int())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "mul_int".into(),
+                    inputs: vec![LpvmVal::Reg("body_bytes_0".into()), LpvmVal::IntLit(8)],
+                    outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                },
+            ]),
+        )
+        .with_contracts(ProcContracts {
+            requires: vec![
+                atom(CmpOp::Le, cst(4), meas("len", "pkt_0")),
+                atom(CmpOp::Le, meas("len", "pkt_0"), cst(65535)),
+            ],
+            ensures: vec![
+                atom(CmpOp::Le, cst(0), var("out_0")),
+                atom(CmpOp::Le, var("out_0"), cst(524248)),
+            ],
+            decreases: None,
+        });
+
+        let tile_area = LpvmProc::new(
+            "tile_area",
+            vec![
+                TypedReg::new("w_0", PlainType::int()),
+                TypedReg::new("h_0", PlainType::int()),
+            ],
+            vec![TypedReg::new("out_0", PlainType::int())],
+            LpvmBody::done(vec![LpvmGoal::PrimOp {
+                op: "mul_int".into(),
+                inputs: vec![LpvmVal::Reg("w_0".into()), LpvmVal::Reg("h_0".into())],
+                outputs: vec![TypedReg::new("out_0", PlainType::int())],
+            }]),
+        )
+        .with_contracts(ProcContracts {
+            requires: vec![
+                atom(CmpOp::Le, cst(0), var("w_0")),
+                atom(CmpOp::Le, var("w_0"), cst(4096)),
+                atom(CmpOp::Le, cst(0), var("h_0")),
+                atom(CmpOp::Le, var("h_0"), cst(4096)),
+            ],
+            ensures: vec![
+                atom(CmpOp::Le, cst(0), var("out_0")),
+                atom(CmpOp::Le, var("out_0"), cst(16777216)),
+            ],
+            decreases: None,
+        });
+
+        let pos03_mod = LpvmModule {
+            procs: vec![payload_bit_len, tile_area],
+        };
+        let (opt3, rep3) = verify_and_optimize_report(
+            &pos03_mod,
+            &["payload_bit_len", "tile_area"],
+            &VerifyConfig::strict_i64(),
+        )
+        .expect("POS-03 must verify under StrictI64");
+        let expected_pos03: OverflowSafeSet = [
+            ("payload_bit_len".to_string(), vec![], 1usize),
+            ("payload_bit_len".to_string(), vec![], 2usize),
+            ("tile_area".to_string(), vec![], 0usize),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(rep3.overflow_safe, expected_pos03);
+        assert_eq!(collect_surviving_arith_coords(&opt3), rep3.overflow_safe);
+
+        // POS-04: accumulate_clamped with outlined helper accumulate_clamped_branch_0
+        let branch_helper = LpvmProc::new(
+            "accumulate_clamped_branch_0",
+            vec![TypedReg::new("sample_0", PlainType::int())],
+            vec![TypedReg::new("clamped_0", PlainType::int())],
+            LpvmBody::switch_cmp(
+                vec![],
+                CmpOp::Lt,
+                LpvmVal::Reg("sample_0".into()),
+                LpvmVal::IntLit(0),
+                LpvmBody::done(vec![LpvmGoal::PrimOp {
+                    op: "const_int".into(),
+                    inputs: vec![LpvmVal::IntLit(0)],
+                    outputs: vec![TypedReg::new("clamped_0", PlainType::int())],
+                }]),
+                LpvmBody::switch_cmp(
+                    vec![],
+                    CmpOp::Gt,
+                    LpvmVal::Reg("sample_0".into()),
+                    LpvmVal::IntLit(1000),
+                    LpvmBody::done(vec![LpvmGoal::PrimOp {
+                        op: "const_int".into(),
+                        inputs: vec![LpvmVal::IntLit(1000)],
+                        outputs: vec![TypedReg::new("clamped_0", PlainType::int())],
+                    }]),
+                    LpvmBody::done(vec![LpvmGoal::PrimOp {
+                        op: "copy_int".into(),
+                        inputs: vec![LpvmVal::Reg("sample_0".into())],
+                        outputs: vec![TypedReg::new("clamped_0", PlainType::int())],
+                    }]),
+                ),
+            ),
+        );
+
+        let accumulate_clamped = LpvmProc::new(
+            "accumulate_clamped",
+            vec![
+                TypedReg::new("acc_0", PlainType::int()),
+                TypedReg::new("sample_0", PlainType::int()),
+            ],
+            vec![TypedReg::new("out_0", PlainType::int())],
+            LpvmBody::done(vec![
+                LpvmGoal::Call {
+                    callee: "accumulate_clamped_branch_0".into(),
+                    inputs: vec![LpvmVal::Reg("sample_0".into())],
+                    outputs: vec![TypedReg::new("clamped_0", PlainType::int())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "mul_int".into(),
+                    inputs: vec![LpvmVal::Reg("clamped_0".into()), LpvmVal::IntLit(10)],
+                    outputs: vec![TypedReg::new("scaled_0", PlainType::int())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "add_int".into(),
+                    inputs: vec![
+                        LpvmVal::Reg("acc_0".into()),
+                        LpvmVal::Reg("scaled_0".into()),
+                    ],
+                    outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                },
+            ]),
+        );
+
+        let pos04_mod = LpvmModule {
+            procs: vec![branch_helper, accumulate_clamped],
+        };
+        let (_opt4, rep4) = verify_and_optimize_report(
+            &pos04_mod,
+            &["accumulate_clamped"],
+            &VerifyConfig::new(),
+        )
+        .expect("POS-04 must succeed under default AllowMathematical");
+        assert_eq!(rep4.overflow_policy, OverflowPolicy::AllowMathematical);
+        assert!(
+            rep4.overflow_safe
+                .contains(&("accumulate_clamped".to_string(), vec![], 1)),
+            "mul_int(clamped_0, 10) must be proven safe in AllowMathematical"
+        );
+        assert!(
+            !rep4
+                .overflow_safe
+                .contains(&("accumulate_clamped".to_string(), vec![], 2)),
+            "add_int(acc_0, scaled_0) must be omitted from overflow_safe"
+        );
+
+        let strict_err = verify_and_optimize_report(
+            &pos04_mod,
+            &["accumulate_clamped"],
+            &VerifyConfig::strict_i64(),
+        )
+        .expect_err("POS-04 must fail StrictI64 on unbounded acc_0 + scaled_0");
+        assert_eq!(strict_err.len(), 1);
+        assert_eq!(strict_err[0].code, ERR_INT_OVERFLOW);
+    }
+
+    #[test]
+    fn spec011_neg_01_through_04_boundary_witnesses_precedence_and_jsonl() {
+        let bytes_ty = PlainType::shared(PlainType::resource("Bytes"));
+
+        // NEG-01: tlv_slice_unchecked_sum
+        let neg01 = LpvmProc::new(
+            "tlv_slice_unchecked_sum",
+            vec![
+                TypedReg::new("frame_0", bytes_ty.clone()),
+                TypedReg::new("off_0", PlainType::int()),
+                TypedReg::new("pay_len_0", PlainType::int()),
+            ],
+            vec![TypedReg::new("out_0", bytes_ty.clone())],
+            LpvmBody::switch_cmp(
+                vec![
+                    LpvmGoal::PrimOp {
+                        op: "add_int".into(),
+                        inputs: vec![
+                            LpvmVal::Reg("off_0".into()),
+                            LpvmVal::Reg("pay_len_0".into()),
+                        ],
+                        outputs: vec![TypedReg::new("end_0", PlainType::int())],
+                    },
+                    LpvmGoal::Call {
+                        callee: "len_bytes".into(),
+                        inputs: vec![LpvmVal::Reg("frame_0".into())],
+                        outputs: vec![TypedReg::new("flen_0", PlainType::int())],
+                    },
+                ],
+                CmpOp::Le,
+                LpvmVal::Reg("end_0".into()),
+                LpvmVal::Reg("flen_0".into()),
+                LpvmBody::done(vec![LpvmGoal::Call {
+                    callee: "slice_bytes".into(),
+                    inputs: vec![
+                        LpvmVal::Reg("frame_0".into()),
+                        LpvmVal::Reg("off_0".into()),
+                        LpvmVal::Reg("pay_len_0".into()),
+                    ],
+                    outputs: vec![TypedReg::new("out_0", bytes_ty.clone())],
+                }]),
+                LpvmBody::done(vec![LpvmGoal::PrimOp {
+                    op: "const_bytes".into(),
+                    inputs: vec![LpvmVal::Bytes(vec![])],
+                    outputs: vec![TypedReg::new("out_0", bytes_ty)],
+                }]),
+            ),
+        )
+        .with_contracts(ProcContracts {
+            requires: vec![
+                atom(CmpOp::Le, cst(0), var("off_0")),
+                atom(CmpOp::Le, cst(1), var("pay_len_0")),
+            ],
+            ensures: vec![],
+            decreases: None,
+        })
+        .with_span(Span::point("tlv_overflow.lam", 5, 1));
+
+        let neg01_mod = LpvmModule { procs: vec![neg01] };
+        let math_rep = verify_module_with_config(
+            &neg01_mod,
+            &PrimRegistry::with_builtins(),
+            &VerifyConfig::new(),
+        )
+        .expect("NEG-01 must still verify under default AllowMathematical");
+        assert!(
+            !math_rep
+                .overflow_safe
+                .contains(&("tlv_slice_unchecked_sum".to_string(), vec![], 0))
+        );
+
+        let d1 = verify_module_with_config(
+            &neg01_mod,
+            &PrimRegistry::with_builtins(),
+            &VerifyConfig::strict_i64(),
+        )
+        .expect_err("NEG-01 must fail StrictI64");
+        assert_eq!(d1.len(), 1);
+        assert_eq!(d1[0].code, ERR_INT_OVERFLOW);
+        assert_eq!(
+            d1[0].violation,
+            "Primitive `add_int(off_0, pay_len_0 ; end_0 : Int)` overflows signed 64-bit `Int` (`[-9223372036854775808, 9223372036854775807]`): entry witness `off_0 = 1, pay_len_0 = 9223372036854775807, len(frame_0) = 0` yields `1 + 9223372036854775807 = 9223372036854775808` (`> 9223372036854775807`)."
+        );
+        assert_eq!(d1[0].repair.len(), 3);
+
+        // NEG-02: naive_abs (`neg_int` and `sub_int(0, x_0)`)
+        let neg02_neg = LpvmProc::new(
+            "naive_abs",
+            vec![TypedReg::new("x_0", PlainType::int())],
+            vec![TypedReg::new("out_0", PlainType::int())],
+            LpvmBody::switch_cmp(
+                vec![],
+                CmpOp::Lt,
+                LpvmVal::Reg("x_0".into()),
+                LpvmVal::IntLit(0),
+                LpvmBody::done(vec![LpvmGoal::Call {
+                    callee: "neg_int".into(),
+                    inputs: vec![LpvmVal::Reg("x_0".into())],
+                    outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                }]),
+                LpvmBody::done(vec![LpvmGoal::PrimOp {
+                    op: "copy_int".into(),
+                    inputs: vec![LpvmVal::Reg("x_0".into())],
+                    outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                }]),
+            ),
+        )
+        .with_span(Span::new("naive_abs.lam", 3, 1, 9, 2));
+
+        let d2 = verify_module_with_config(
+            &LpvmModule {
+                procs: vec![neg02_neg],
+            },
+            &PrimRegistry::with_builtins(),
+            &VerifyConfig::strict_i64(),
+        )
+        .expect_err("NEG-02 neg_int must fail StrictI64 at i64::MIN");
+        assert_eq!(d2.len(), 1);
+        assert_eq!(d2[0].code, ERR_INT_OVERFLOW);
+        assert_eq!(
+            d2[0].violation,
+            "Primitive `neg_int(x_0 ; out_0 : Int)` overflows signed 64-bit `Int` (`[-9223372036854775808, 9223372036854775807]`): entry witness `x_0 = -9223372036854775808` yields `-(-9223372036854775808) = 9223372036854775808` (`> 9223372036854775807`)."
+        );
+        let d2_json = d2[0].to_json_line();
+        assert!(d2_json.contains("\"code\":\"E-VERIFY-INT-OVERFLOW\""));
+        assert!(d2_json.contains("x_0 = -9223372036854775808"));
+
+        // Unary `-x` lowered to `sub_int(0, x_0 ; out_0)` catches exact same i64::MIN witness.
+        let neg02_sub = LpvmProc::new(
+            "naive_abs_sub",
+            vec![TypedReg::new("x_0", PlainType::int())],
+            vec![TypedReg::new("out_0", PlainType::int())],
+            LpvmBody::done(vec![LpvmGoal::PrimOp {
+                op: "sub_int".into(),
+                inputs: vec![LpvmVal::IntLit(0), LpvmVal::Reg("x_0".into())],
+                outputs: vec![TypedReg::new("out_0", PlainType::int())],
+            }]),
+        );
+        let d2_sub = verify_module_with_config(
+            &LpvmModule {
+                procs: vec![neg02_sub],
+            },
+            &PrimRegistry::with_builtins(),
+            &VerifyConfig::strict_i64(),
+        )
+        .expect_err("0 - x_0 must fail StrictI64 at x_0 = i64::MIN");
+        assert_eq!(d2_sub[0].code, ERR_INT_OVERFLOW);
+        assert!(d2_sub[0]
+            .violation
+            .contains("0 - -9223372036854775808 = 9223372036854775808"));
+
+        // NEG-03A: unguarded_quot -> E-VERIFY-DIV-BY-ZERO takes precedence (only 1 diagnostic!)
+        let neg03a = LpvmProc::new(
+            "unguarded_quot",
+            vec![
+                TypedReg::new("x_0", PlainType::int()),
+                TypedReg::new("d_0", PlainType::int()),
+            ],
+            vec![TypedReg::new("out_0", PlainType::int())],
+            LpvmBody::done(vec![LpvmGoal::Call {
+                callee: "div_int".into(),
+                inputs: vec![LpvmVal::Reg("x_0".into()), LpvmVal::Reg("d_0".into())],
+                outputs: vec![TypedReg::new("out_0", PlainType::int())],
+            }]),
+        )
+        .with_span(Span::point("div_unproven_zero.lam", 1, 1));
+        let d3a = verify_module_with_config(
+            &LpvmModule {
+                procs: vec![neg03a],
+            },
+            &PrimRegistry::with_builtins(),
+            &VerifyConfig::strict_i64(),
+        )
+        .expect_err("NEG-03A must fail with E-VERIFY-DIV-BY-ZERO first");
+        assert_eq!(d3a.len(), 1);
+        assert_eq!(d3a[0].code, ERR_DIV_BY_ZERO);
+        assert!(d3a[0].violation.contains("x_0 = 0, d_0 = 0"));
+
+        // NEG-03B: div_nonzero_only & mod_nonzero_only -> E-VERIFY-INT-OVERFLOW at (MIN_I64, -1)
+        for (op_name, sym) in [("div_int", "/"), ("mod_int", "%")] {
+            let proc_ir = LpvmProc::new(
+                "div_nonzero_only",
+                vec![
+                    TypedReg::new("x_0", PlainType::int()),
+                    TypedReg::new("d_0", PlainType::int()),
+                ],
+                vec![TypedReg::new("out_0", PlainType::int())],
+                LpvmBody::switch_cmp(
+                    vec![],
+                    CmpOp::Ne,
+                    LpvmVal::Reg("d_0".into()),
+                    LpvmVal::IntLit(0),
+                    LpvmBody::done(vec![LpvmGoal::Call {
+                        callee: op_name.into(),
+                        inputs: vec![LpvmVal::Reg("x_0".into()), LpvmVal::Reg("d_0".into())],
+                        outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                    }]),
+                    LpvmBody::done(vec![LpvmGoal::PrimOp {
+                        op: "const_int".into(),
+                        inputs: vec![LpvmVal::IntLit(0)],
+                        outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                    }]),
+                ),
+            )
+            .with_span(Span::new("div_min_neg_one.lam", 1, 1, 7, 2));
+
+            let m = LpvmModule {
+                procs: vec![proc_ir],
+            };
+            let ok_math = verify_module_with_config(
+                &m,
+                &PrimRegistry::with_builtins(),
+                &VerifyConfig::new(),
+            )
+            .expect("d != 0 guarded div/mod must pass AllowMathematical");
+            assert!(
+                !ok_math
+                    .overflow_safe
+                    .contains(&("div_nonzero_only".to_string(), vec![true], 0))
+            );
+
+            let d3b = verify_module_with_config(
+                &m,
+                &PrimRegistry::with_builtins(),
+                &VerifyConfig::strict_i64(),
+            )
+            .expect_err("NEG-03B must fail StrictI64 on i64::MIN / -1 or % -1");
+            assert_eq!(d3b.len(), 1);
+            assert_eq!(d3b[0].code, ERR_INT_OVERFLOW);
+            let expected_viol = format!(
+                "Primitive `{op_name}(x_0, d_0 ; out_0 : Int)` overflows signed 64-bit `Int` on `i64::MIN {sym} -1`: entry witness `x_0 = -9223372036854775808, d_0 = -1` produces `x_0 = -9223372036854775808, d_0 = -1` (quotient `9223372036854775808 > 9223372036854775807`)."
+            );
+            assert_eq!(d3b[0].violation, expected_viol);
+        }
+
+        // NEG-04: page_byte_offset (`page_idx * 65536`)
+        let neg04 = LpvmProc::new(
+            "page_byte_offset",
+            vec![TypedReg::new("page_idx_0", PlainType::int())],
+            vec![TypedReg::new("out_0", PlainType::int())],
+            LpvmBody::done(vec![LpvmGoal::PrimOp {
+                op: "mul_int".into(),
+                inputs: vec![LpvmVal::Reg("page_idx_0".into()), LpvmVal::IntLit(65536)],
+                outputs: vec![TypedReg::new("out_0", PlainType::int())],
+            }]),
+        )
+        .with_contracts(ProcContracts {
+            requires: vec![atom(CmpOp::Le, cst(0), var("page_idx_0"))],
+            ensures: vec![],
+            decreases: None,
+        })
+        .with_span(Span::point("page_offset_bad.lam", 2, 1));
+
+        let d4 = verify_module_with_config(
+            &LpvmModule { procs: vec![neg04] },
+            &PrimRegistry::with_builtins(),
+            &VerifyConfig::strict_i64(),
+        )
+        .expect_err("NEG-04 must fail StrictI64 at page_idx_0 = 140737488355328");
+        assert_eq!(d4.len(), 1);
+        assert_eq!(d4[0].code, ERR_INT_OVERFLOW);
+        assert_eq!(
+            d4[0].violation,
+            "Primitive `mul_int(page_idx_0, 65536 ; out_0 : Int)` overflows signed 64-bit `Int` (`[-9223372036854775808, 9223372036854775807]`): entry witness `page_idx_0 = 140737488355328` yields `140737488355328 * 65536 = 9223372036854775808` (`> 9223372036854775807`)."
+        );
+    }
+
+    #[test]
+    fn spec011_soundness_no_premature_clamp_shadowing_unreachable_and_nonlinear() {
+        // 1. Critical Soundness Rule (§2.2): failed `x + 1` MUST NOT clamp `y` and prove `x < MAX_I64`.
+        let no_clamp = LpvmProc::new(
+            "no_premature_clamp",
+            vec![TypedReg::new("x_0", PlainType::int())],
+            vec![TypedReg::new("y_0", PlainType::int())],
+            LpvmBody::done(vec![
+                LpvmGoal::PrimOp {
+                    op: "add_int".into(),
+                    inputs: vec![LpvmVal::Reg("x_0".into()), LpvmVal::IntLit(1)],
+                    outputs: vec![TypedReg::new("y_0", PlainType::int())],
+                },
+                LpvmGoal::AssertCmp {
+                    op: CmpOp::Lt,
+                    lhs: LpvmVal::Reg("x_0".into()),
+                    rhs: LpvmVal::IntLit(i64::MAX),
+                },
+            ]),
+        );
+        let errs = verify_module_with_config(
+            &LpvmModule {
+                procs: vec![no_clamp],
+            },
+            &PrimRegistry::with_builtins(),
+            &VerifyConfig::strict_i64(),
+        )
+        .expect_err("failed add_int must not falsely discharge downstream assert");
+        assert_eq!(errs.len(), 2);
+        assert_eq!(errs[0].code, ERR_INT_OVERFLOW);
+        assert_eq!(errs[1].code, ERR_UNPROVEN_ASSERT);
+
+        // 2. User procedure shadowing `neg_int` is NOT treated as built-in ArithOp.
+        let user_neg = LpvmProc::new(
+            "neg_int",
+            vec![TypedReg::new("x_0", PlainType::int())],
+            vec![TypedReg::new("out_0", PlainType::int())],
+            LpvmBody::done(vec![LpvmGoal::PrimOp {
+                op: "const_int".into(),
+                inputs: vec![LpvmVal::IntLit(0)],
+                outputs: vec![TypedReg::new("out_0", PlainType::int())],
+            }]),
+        );
+        let caller_shadow = LpvmProc::new(
+            "calls_user_neg",
+            vec![TypedReg::new("a_0", PlainType::int())],
+            vec![TypedReg::new("res_0", PlainType::int())],
+            LpvmBody::done(vec![LpvmGoal::Call {
+                callee: "neg_int".into(),
+                inputs: vec![LpvmVal::Reg("a_0".into())],
+                outputs: vec![TypedReg::new("res_0", PlainType::int())],
+            }]),
+        );
+        let shadow_rep = verify_module_with_config(
+            &LpvmModule {
+                procs: vec![user_neg, caller_shadow],
+            },
+            &PrimRegistry::with_builtins(),
+            &VerifyConfig::strict_i64(),
+        )
+        .expect("shadowed user proc `neg_int` must not trigger built-in overflow error");
+        assert!(shadow_rep.overflow_safe.is_empty());
+
+        // 3. Unreachable subtree vacuous safety + dead ArithOp dropped by DCE + index shift.
+        let dead_and_unreachable = LpvmProc::new(
+            "dead_and_unreachable",
+            vec![TypedReg::new("x_0", PlainType::int())],
+            vec![TypedReg::new("out_0", PlainType::int())],
+            LpvmBody::switch_cmp(
+                vec![
+                    LpvmGoal::PrimOp {
+                        op: "add_int".into(),
+                        inputs: vec![LpvmVal::Reg("x_0".into()), LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("dead_0", PlainType::int())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "add_int".into(),
+                        inputs: vec![LpvmVal::Reg("x_0".into()), LpvmVal::IntLit(2)],
+                        outputs: vec![TypedReg::new("live_0", PlainType::int())],
+                    },
+                ],
+                CmpOp::Lt,
+                LpvmVal::Reg("x_0".into()),
+                LpvmVal::IntLit(0),
+                LpvmBody::done(vec![LpvmGoal::PrimOp {
+                    op: "add_int".into(),
+                    inputs: vec![LpvmVal::Reg("x_0".into()), LpvmVal::IntLit(i64::MIN)],
+                    outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                }]),
+                LpvmBody::done(vec![LpvmGoal::PrimOp {
+                    op: "copy_int".into(),
+                    inputs: vec![LpvmVal::Reg("live_0".into())],
+                    outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                }]),
+            ),
+        )
+        .with_contracts(ProcContracts {
+            requires: vec![
+                atom(CmpOp::Le, cst(0), var("x_0")),
+                atom(CmpOp::Le, var("x_0"), cst(100)),
+            ],
+            ensures: vec![],
+            decreases: None,
+        });
+        let (opt_du, rep_du) = verify_and_optimize_report(
+            &LpvmModule {
+                procs: vec![dead_and_unreachable],
+            },
+            &["dead_and_unreachable"],
+            &VerifyConfig::strict_i64(),
+        )
+        .expect("unreachable branch must be vacuously safe and dead add_int erased");
+        assert_eq!(opt_du.procs[0].body.goals.len(), 1);
+        let expected_du: OverflowSafeSet = [
+            ("dead_and_unreachable".to_string(), vec![], 0usize),
+            ("dead_and_unreachable".to_string(), vec![true], 0usize),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(rep_du.overflow_safe, expected_du);
+
+        // 4. Tight parity witness on `x + x` (4611686018427387904) and `x * x` (3037000500).
+        let double_x = LpvmProc::new(
+            "double_x",
+            vec![TypedReg::new("x_0", PlainType::int())],
+            vec![TypedReg::new("z_0", PlainType::int())],
+            LpvmBody::done(vec![LpvmGoal::PrimOp {
+                op: "add_int".into(),
+                inputs: vec![LpvmVal::Reg("x_0".into()), LpvmVal::Reg("x_0".into())],
+                outputs: vec![TypedReg::new("z_0", PlainType::int())],
+            }]),
+        );
+        let d_dbl = verify_module_with_config(
+            &LpvmModule {
+                procs: vec![double_x],
+            },
+            &PrimRegistry::with_builtins(),
+            &VerifyConfig::strict_i64(),
+        )
+        .expect_err("x + x overflows at 2^62");
+        assert!(d_dbl[0].violation.contains("x_0 = 4611686018427387904"));
+
+        let square_x = LpvmProc::new(
+            "square_x",
+            vec![TypedReg::new("x_0", PlainType::int())],
+            vec![TypedReg::new("z_0", PlainType::int())],
+            LpvmBody::done(vec![LpvmGoal::PrimOp {
+                op: "mul_int".into(),
+                inputs: vec![LpvmVal::Reg("x_0".into()), LpvmVal::Reg("x_0".into())],
+                outputs: vec![TypedReg::new("z_0", PlainType::int())],
+            }]),
+        );
+        let d_sq = verify_module_with_config(
+            &LpvmModule {
+                procs: vec![square_x],
+            },
+            &PrimRegistry::with_builtins(),
+            &VerifyConfig::strict_i64(),
+        )
+        .expect_err("x * x overflows at isqrt(MAX_I64)+1");
+        assert!(d_sq[0].violation.contains("x_0 = 3037000500"));
+
+        // 5. Non-linear hyperbolic cutoff fallback + mod_int forward bounds + mul_int backward refinement.
+        let hyperbolic = LpvmProc::new(
+            "hyperbolic_cutoff",
+            vec![
+                TypedReg::new("x_0", PlainType::int()),
+                TypedReg::new("y_0", PlainType::int()),
+            ],
+            vec![TypedReg::new("z_0", PlainType::int())],
+            LpvmBody::done(vec![
+                LpvmGoal::PrimOp {
+                    op: "add_int".into(),
+                    inputs: vec![LpvmVal::Reg("x_0".into()), LpvmVal::Reg("y_0".into())],
+                    outputs: vec![TypedReg::new("s_0", PlainType::int())],
+                },
+                LpvmGoal::AssertCmp {
+                    op: CmpOp::Le,
+                    lhs: LpvmVal::Reg("s_0".into()),
+                    rhs: LpvmVal::IntLit(5_000_000_000),
+                },
+                LpvmGoal::PrimOp {
+                    op: "mul_int".into(),
+                    inputs: vec![LpvmVal::Reg("x_0".into()), LpvmVal::Reg("y_0".into())],
+                    outputs: vec![TypedReg::new("z_0", PlainType::int())],
+                },
+            ]),
+        )
+        .with_contracts(ProcContracts {
+            requires: vec![
+                atom(CmpOp::Le, cst(0), var("x_0")),
+                atom(CmpOp::Le, var("x_0"), cst(4_000_000_000)),
+                atom(CmpOp::Le, cst(0), var("y_0")),
+                atom(CmpOp::Le, var("y_0"), cst(4_000_000_000)),
+                // Enforce x_0 + y_0 <= 5_000_000_000 via octagonal sum on entry via x_0 <= 5e9 - y_0:
+            ],
+            ensures: vec![],
+            decreases: None,
+        });
+        let hyp_err = verify_module_with_config(
+            &LpvmModule {
+                procs: vec![hyperbolic],
+            },
+            &PrimRegistry::with_builtins(),
+            &VerifyConfig::strict_i64(),
+        )
+        .expect_err("hyperbolic product must be rejected conservatively");
+        assert!(hyp_err.iter().any(|d| d.code == ERR_INT_OVERFLOW));
+
+        // mod_int forward bounds: `0 <= x && 1 <= d && d <= 16` => `0 <= r <= 15`
+        let mod_bounded = LpvmProc::new(
+            "mod_bounded",
+            vec![
+                TypedReg::new("x_0", PlainType::int()),
+                TypedReg::new("d_0", PlainType::int()),
+            ],
+            vec![TypedReg::new("r_0", PlainType::int())],
+            LpvmBody::done(vec![LpvmGoal::Call {
+                callee: "mod_int".into(),
+                inputs: vec![LpvmVal::Reg("x_0".into()), LpvmVal::Reg("d_0".into())],
+                outputs: vec![TypedReg::new("r_0", PlainType::int())],
+            }]),
+        )
+        .with_contracts(ProcContracts {
+            requires: vec![
+                atom(CmpOp::Le, cst(0), var("x_0")),
+                atom(CmpOp::Le, cst(1), var("d_0")),
+                atom(CmpOp::Le, var("d_0"), cst(16)),
+            ],
+            ensures: vec![
+                atom(CmpOp::Le, cst(0), var("r_0")),
+                atom(CmpOp::Le, var("r_0"), cst(15)),
+            ],
+            decreases: None,
+        });
+        let mod_rep = verify_module_with_config(
+            &LpvmModule {
+                procs: vec![mod_bounded],
+            },
+            &PrimRegistry::with_builtins(),
+            &VerifyConfig::strict_i64(),
+        )
+        .expect("mod_int forward bounds must discharge ensures 0 <= r <= 15");
+        assert!(mod_rep
+            .overflow_safe
+            .contains(&("mod_bounded".to_string(), vec![], 0)));
+
+        // mul_int backward refinement with register constant `c_0 = 10`
+        let mul_back = LpvmProc::new(
+            "mul_back_refine",
+            vec![TypedReg::new("x_0", PlainType::int())],
+            vec![TypedReg::new("z_0", PlainType::int())],
+            LpvmBody::done(vec![
+                LpvmGoal::PrimOp {
+                    op: "const_int".into(),
+                    inputs: vec![LpvmVal::IntLit(10)],
+                    outputs: vec![TypedReg::new("c_0", PlainType::int())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "mul_int".into(),
+                    inputs: vec![LpvmVal::Reg("x_0".into()), LpvmVal::Reg("c_0".into())],
+                    outputs: vec![TypedReg::new("z_0", PlainType::int())],
+                },
+                LpvmGoal::AssertCmp {
+                    op: CmpOp::Le,
+                    lhs: LpvmVal::Reg("z_0".into()),
+                    rhs: LpvmVal::IntLit(100),
+                },
+            ]),
+        )
+        .with_contracts(ProcContracts {
+            requires: vec![
+                atom(CmpOp::Le, cst(0), var("x_0")),
+                atom(CmpOp::Le, var("x_0"), cst(20)),
+            ],
+            ensures: vec![],
+            decreases: None,
+        });
+        let back_err = verify_module_with_config(
+            &LpvmModule {
+                procs: vec![mul_back],
+            },
+            &PrimRegistry::with_builtins(),
+            &VerifyConfig::strict_i64(),
+        )
+        .expect_err("assert x * 10 <= 100 must fail at x_0 = 11");
+        assert_eq!(back_err.len(), 1);
+        assert_eq!(back_err[0].code, ERR_UNPROVEN_ASSERT);
+        assert!(
+            back_err[0].violation.contains("x_0 = 11"),
+            "expected backward-refined witness x_0 = 11, got: {}",
+            back_err[0].violation
+        );
+
+        let _coord_check: GoalCoord = ("mod_bounded".to_string(), vec![], 0);
+        let _ = verify_and_optimize_with_config(
+            &LpvmModule { procs: vec![] },
+            &[],
+            &PrimRegistry::with_builtins(),
+            &VerifyConfig::new(),
+        )
+        .expect("empty module");
     }
 }

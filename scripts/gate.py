@@ -555,28 +555,41 @@ def _parse_owns(raw: str) -> list[str] | None:
     return parts
 
 
+VALID_EFFORTS: tuple[str, ...] = ("light", "standard", "deep", "spike")
+EFFORT_DISPLAY_ORDER: tuple[str, ...] = ("spike", "deep", "standard", "light")
+DEEP_SEAM_PREFIXES: tuple[str, ...] = (
+    "specs/",
+    "crates/laminar-verify/",
+    "crates/laminar-lpvm/src/verify.rs",
+    "crates/laminar-pipeline/src/bridge.rs",
+)
+
+
 def _paths_overlap(p1: str, p2: str) -> bool:
     a = p1.rstrip("/")
     b = p2.rstrip("/")
     return a == b or a.startswith(b + "/") or b.startswith(a + "/")
 
 
-def compute_ready_frontier(root: Path) -> list[tuple[str, str, list[str], list[str]]]:
+def compute_ready_frontier(root: Path) -> list[tuple[str, str, str, list[str], list[str]]]:
     board_md = root / "BOARD.md"
     if not board_md.is_file():
         return []
     _, cards, done_cards, _ = _parse_board_cards(root, board_md)
-    frontier: list[tuple[str, str, list[str], list[str]]] = []
+    frontier: list[tuple[str, str, str, list[str], list[str]]] = []
     for cid, title, _, sec, body in cards:
         if sec != "## Ready":
             continue
         fields = _parse_field_bullets(body)
-        if "depends_on" not in fields:
+        if "depends_on" not in fields or "effort" not in fields:
+            continue
+        effort = fields["effort"][1].strip().strip("`")
+        if effort not in VALID_EFFORTS:
             continue
         deps = _parse_depends_on(fields["depends_on"][1])
         owns = _parse_owns(fields["owns"][1]) if "owns" in fields else []
         if deps is not None and all(d in done_cards for d in deps):
-            frontier.append((cid, title, deps, owns or []))
+            frontier.append((cid, title, effort, deps, owns or []))
     return frontier
 
 
@@ -617,7 +630,7 @@ def gate_work_and_faults(root: Path) -> list[Violation]:
             elif sec == "## Ready":
                 ready_card_ids.append(cid)
             fields = _parse_field_bullets(body)
-            for req_field in ("depends_on", "owns", "because", "postcondition", "verify"):
+            for req_field in ("depends_on", "owns", "effort", "because", "postcondition", "verify"):
                 if req_field not in fields or not fields[req_field][1]:
                     errors.append((
                         rel(root, board_md, clineno),
@@ -646,6 +659,29 @@ def gate_work_and_faults(root: Path) -> list[Violation]:
                     ))
                 else:
                     owns_map[cid] = owns
+            card_effort: str | None = None
+            if "effort" in fields and fields["effort"][1]:
+                eff_line, eff_raw = fields["effort"]
+                cleaned_eff = eff_raw.strip().strip("`")
+                if cleaned_eff not in VALID_EFFORTS:
+                    errors.append((
+                        rel(root, board_md, eff_line),
+                        f"Card `{cid}` has invalid `effort` value `{eff_raw}`.",
+                        "Set `- **effort**:` to `light`, `standard`, `deep`, or `spike` (`DEC-008`).",
+                    ))
+                else:
+                    card_effort = cleaned_eff
+            if card_effort == "light" and cid in owns_map:
+                eff_line = fields["effort"][0]
+                for own_p in owns_map[cid]:
+                    for deep_p in DEEP_SEAM_PREFIXES:
+                        if _paths_overlap(own_p, deep_p):
+                            errors.append((
+                                rel(root, board_md, eff_line),
+                                f"Card `{cid}` has `effort: light` but its `owns` (`{own_p}`) overlaps formal/kernel seam `{deep_p}`.",
+                                "Either split mechanical test/surface work into a narrower `owns` path disjoint from kernel seams, or raise `- **effort**:` to `deep` (or `spike`) per `DEC-008`.",
+                            ))
+                            break
 
         for cid, deps in dep_graph.items():
             unknown = [d for d in deps if d not in seen_cards]
@@ -1166,9 +1202,9 @@ GATES: tuple[GateSpec, ...] = (
     ),
     GateSpec(
         gate_id="G04-work-and-faults",
-        summary="Enforce Kanban DAG (`depends_on` acyclicity, readiness, and disjoint parallel `owns` prefixes), `WIP <= 1`, and fault proofs.",
+        summary="Enforce Kanban DAG (`depends_on` acyclicity, readiness, disjoint parallel `owns`, and `effort` tiering), `WIP <= 1`, and fault proofs.",
         fn=gate_work_and_faults,
-        does_not_see="Verifies disjoint declared `owns` prefixes on the ready frontier, not rogue edits outside `owns` mid-run or weak `verify` commands.",
+        does_not_see="Verifies disjoint `owns` and static `effort` seam rules (`DEC-008`), not rogue edits outside `owns` or emergent bugs whose tail duration exceeds an a priori tier.",
     ),
     GateSpec(
         gate_id="G05-memory-and-kaizen",
@@ -1217,7 +1253,13 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run Laminar sub-second mechanical repository gates.")
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent, help="Repository root.")
     parser.add_argument("--list", action="store_true", help="List all gates and what each gate does NOT see.")
-    parser.add_argument("--ready", action="store_true", help="List causally unblocked cards in `BOARD.md` ready for parallel work.")
+    parser.add_argument("--ready", action="store_true", help="List causally unblocked cards in `BOARD.md` grouped by `effort` tier (`DEC-008`).")
+    parser.add_argument(
+        "--effort",
+        choices=VALID_EFFORTS,
+        default=None,
+        help="Optional filter for `--ready` restricting output to a single `effort` tier (`DEC-008`).",
+    )
     parser.add_argument("--self-test", action="store_true", help="Run positive and negative unit tests for the gate suite.")
     args = parser.parse_args(argv)
 
@@ -1230,14 +1272,25 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.ready:
         frontier = compute_ready_frontier(args.root.resolve())
+        if args.effort is not None:
+            frontier = [item for item in frontier if item[2] == args.effort]
         if not frontier:
-            print("No unblocked cards in `## Ready`.")
+            if args.effort is not None:
+                print(f"No unblocked `{args.effort}` cards in `## Ready`.")
+            else:
+                print("No unblocked cards in `## Ready`.")
             return 0
-        print(f"Parallel-ready frontier ({len(frontier)} unblocked card(s), pairwise-disjoint owns):")
-        for cid, title, deps, owns in frontier:
-            dep_str = ", ".join(deps) if deps else "none"
-            own_str = ", ".join(owns)
-            print(f"  {cid}: {title} [depends_on: {dep_str} | owns: {own_str}]")
+        tier_note = f"filtered to effort={args.effort}" if args.effort is not None else "grouped by effort tier"
+        print(f"Parallel-ready frontier ({len(frontier)} unblocked card(s), pairwise-disjoint owns, {tier_note}):")
+        for tier in EFFORT_DISPLAY_ORDER:
+            tier_cards = [item for item in frontier if item[2] == tier]
+            if not tier_cards:
+                continue
+            print(f"  [{tier}]")
+            for cid, title, effort, deps, owns in tier_cards:
+                dep_str = ", ".join(deps) if deps else "none"
+                own_str = ", ".join(owns)
+                print(f"    {cid}: {title} [effort: {effort} | depends_on: {dep_str} | owns: {own_str}]")
         return 0
 
     if args.self_test:

@@ -100,7 +100,7 @@ class GateSuiteTests(unittest.TestCase):
 
     def test_g04_enforces_dag_single_piece_flow_and_fixed_bug_regression_proof(self) -> None:
         live_frontier = compute_ready_frontier(self.root)
-        self.assertTrue(all(owns for _, _, _, owns in live_frontier))
+        self.assertTrue(all(owns for _, _, _, _, owns in live_frontier))
 
         board = self.root / "BOARD.md"
         # Seed a self-contained DAG fixture so frontier assertions stay wave-independent:
@@ -121,18 +121,21 @@ class GateSuiteTests(unittest.TestCase):
             "### C-090: Ready track A\n"
             "- **depends_on**: C-000\n"
             "- **owns**: crates/laminar-alpha/\n"
+            "- **effort**: standard\n"
             "- **because**: x\n"
             "- **postcondition**: y\n"
             "- **verify**: `./gate`\n\n"
             "### C-091: Ready track B\n"
             "- **depends_on**: C-000\n"
             "- **owns**: crates/laminar-beta/\n"
+            "- **effort**: light\n"
             "- **because**: x\n"
             "- **postcondition**: y\n"
             "- **verify**: `./gate`\n\n"
             "### C-092: Blocked downstream track\n"
             "- **depends_on**: C-090, C-091\n"
             "- **owns**: crates/laminar-alpha/\n"
+            "- **effort**: deep\n"
             "- **because**: x\n"
             "- **postcondition**: y\n"
             "- **verify**: `./gate`\n\n"
@@ -141,26 +144,27 @@ class GateSuiteTests(unittest.TestCase):
             + "\n",
             encoding="utf-8",
         )
-        frontier = [cid for cid, _, _, _ in compute_ready_frontier(self.root)]
-        self.assertEqual(frontier, ["C-090", "C-091"])
+        frontier = [(cid, eff) for cid, _, eff, _, _ in compute_ready_frontier(self.root)]
+        self.assertEqual(frontier, [("C-090", "standard"), ("C-091", "light")])
 
         board.write_text(
             board.read_text(encoding="utf-8").replace(
                 "## Active\n\n_Empty (WIP 0/1)._",
-                "## Active\n\n### C-099: Active task\n- **depends_on**: C-000\n- **owns**: crates/laminar-extra/\n- **because**: needed\n- **postcondition**: done\n- **verify**: `./gate`",
+                "## Active\n\n### C-099: Active task\n- **depends_on**: C-000\n- **owns**: crates/laminar-extra/\n- **effort**: spike\n- **because**: needed\n- **postcondition**: done\n- **verify**: `./gate`",
             ),
             encoding="utf-8",
         )
         self.assertEqual(self._gate_ids(), set())
 
-        # Pulling a blocked card to Active + introducing a cycle + overlapping parallel `owns` + WIP > 1 + premature fixed bug must all fail:
+        # Pulling a blocked card to Active + introducing a cycle + overlapping parallel `owns` + invalid `effort` + `light` owning kernel seam + WIP > 1 + premature fixed bug must all fail:
         board.write_text(
             board.read_text(encoding="utf-8")
             .replace("- **depends_on**: C-000\n- **owns**: crates/laminar-extra/", "- **depends_on**: C-098\n- **owns**: crates/laminar-extra/")
             .replace(
                 "## Ready\n",
-                "## Ready\n\n### C-097: Conflicting parallel card\n- **depends_on**: C-000\n- **owns**: crates/laminar-alpha/sub/\n- **because**: x\n- **postcondition**: y\n- **verify**: `./gate`\n\n"
-                "### C-098: Cyclic task\n- **depends_on**: C-099\n- **owns**: crates/laminar-cyc/\n- **because**: x\n- **postcondition**: y\n- **verify**: `./gate`\n",
+                "## Ready\n\n### C-096: Light card touching kernel seam\n- **depends_on**: C-000\n- **owns**: crates/laminar-verify/src/\n- **effort**: light\n- **because**: x\n- **postcondition**: y\n- **verify**: `./gate`\n\n"
+                "### C-097: Conflicting parallel card\n- **depends_on**: C-000\n- **owns**: crates/laminar-alpha/sub/\n- **effort**: medium\n- **because**: x\n- **postcondition**: y\n- **verify**: `./gate`\n\n"
+                "### C-098: Cyclic task\n- **depends_on**: C-099\n- **owns**: crates/laminar-cyc/\n- **effort**: deep\n- **because**: x\n- **postcondition**: y\n- **verify**: `./gate`\n",
             ),
             encoding="utf-8",
         )
@@ -183,7 +187,9 @@ class GateSuiteTests(unittest.TestCase):
         )
         diags, _ = run_all_gates(self.root)
         g04 = [d for d in diags if d.gate_id == "G04-work-and-faults"]
-        self.assertGreaterEqual(len(g04), 6)
+        self.assertGreaterEqual(len(g04), 8)
+        self.assertTrue(any("invalid `effort` value" in d.violation for d in g04))
+        self.assertTrue(any("overlaps formal/kernel seam" in d.violation for d in g04))
 
     def test_g05_rejects_wishful_kaizen_and_dangling_artifact_links(self) -> None:
         journal = self.root / "JOURNAL.md"

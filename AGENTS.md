@@ -5,7 +5,7 @@ AI-written, machine-proven, human-audited language uniting Flow Typing, LPVM, an
 ## Map
 
 - `CHARTER.md` & `docs/foundations.md` — Purpose, 3 pillars, bibliographic baseline, and IR seams.
-- `DECISIONS.md` — Active architectural and governance decisions (`DEC-001`–`DEC-007`).
+- `DECISIONS.md` — Active architectural and governance decisions (`DEC-001`–`DEC-008`).
 - `BOARD.md` — DAG Kanban (`depends_on` + disjoint `owns` footprints; `WIP <= 1` per worker).
 - `BUGS.md` — Fault address registry (`BUG-NNN` assigned *before* fixing; regression test required).
 - `JOURNAL.md` — Newest-first rolling handoff + 3-question artifact-backed Kaizen (`<= 10`).
@@ -15,7 +15,7 @@ AI-written, machine-proven, human-audited language uniting Flow Typing, LPVM, an
 
 ## Commands
 
-- `./gate` — Run sub-second repository gates (`./gate --ready` lists parallelizable cards; `--list` shows blind spots).
+- `./gate` — Run sub-second repository gates (`./gate --ready` lists tier-grouped parallelizable cards; `--list` shows blind spots).
 - `./gate --self-test` — Run positive and negative unit tests for the gate suite.
 - `cargo test --offline` — Build and run all Rust workspace tests (`< 1s`, zero external dependencies).
 - `cargo run --offline -p laminar-cli -- <check|verify|emit-lpvm|run> <file.lam>` — Run the `laminar` compiler CLI.

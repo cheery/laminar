@@ -12,7 +12,45 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Ready
 
-_Empty — all Horizon-1, Horizon-2, and Horizon-3 cards completed (`161/161` workspace tests passing)._
+### C-030: Specify fixed-width `i64` arithmetic overflow verification and static guard elision (`OQ-003-2`)
+- **depends_on**: C-029
+- **owns**: specs/011-fixed-width-overflow.md
+- **effort**: deep
+- **because**: Lowering `LPVM_L` `Int` scalars to machine `int64_t` in C99 makes signed overflow (`+`, `-`, `*`, unary `-`) and `INT64_MIN / -1` (`div_int`, `mod_int`) undefined behavior unless bounded statically or trapped deterministically (`OQ-003-2` in `specs/003-horn-verification.md` and `specs/009-bytes-slicing.md`).
+- **postcondition**: Author the 5-section specification at the owned `specs/` path defining (1) `OverflowPolicy` (`AllowMathematical` default preserving existing mathematical-`ℤ` contracts vs. `StrictI64` / `--strict-i64` emitting `E-VERIFY-INT-OVERFLOW` with minimal `Oct_≠` boundary witnesses), (2) backward/forward `i64` range obligations on `add_int`, `sub_int`, `mul_int`, `neg_int`, `div_int`, and `mod_int` (including `!(lhs == i64::MIN && rhs == -1)`), and (3) post-DCE `OverflowSafeSet` goal coordinates on `VerifyReport` / `CompiledArtifact` so C99 codegen elides runtime overflow guards on `Oct_≠`-proven operations, with worked `POS-01`–`POS-04` and `NEG-01`–`NEG-04` examples.
+- **verify**: `./gate && ./gate --self-test`
+
+### C-031: Specify zero-GC, in-place ISO C99 backend lowering from verified `LPVM_L`
+- **depends_on**: C-029
+- **owns**: specs/012-c99-codegen.md
+- **effort**: deep
+- **because**: Laminar currently executes verified Stage-5 `LPVM_L` only via the `crates/laminar-lpvm/` tree-walking interpreter; compiling verified `LPVM_L` to standalone, UB-free ISO C99 (`-std=c99 -Wall -Wextra -Werror`) demonstrates end-to-end zero-GC, zero-refcount native code generation over linear capabilities.
+- **postcondition**: Author the 5-section specification at the owned `specs/` path defining (1) C99 representations for scalars, unboxed tuples/sums, destructive in-place `lam_buf_t` (`T02` zero-backtracking linear mutation without refcounting), zero-copy `lam_bytes_t` slice views, `List(Buf)` / `Zip(A)` cells, and `Handle`/`Receipt` tokens, (2) multi-output procedure ABIs, factored `switch_cmp` guard-tree emission, self-tail-call loop lowering, and `OverflowSafeSet`-guided fast-path (`uint64_t` wrap-cast) vs. deterministic checked (`lam_*_i64_checked`) arithmetic, and (3) `extern proc` C99 prototypes, optional standalone `main()` entry/reactor harnesses, and `E-CODEGEN-*` diagnostics with worked `POS-01`–`POS-04` and `NEG-01`–`NEG-04` examples.
+- **verify**: `./gate && ./gate --self-test`
+
+### C-032: Implement Stage-4 `Oct_≠` `i64` overflow verification (`E-VERIFY-INT-OVERFLOW`) and `OverflowSafeSet` elision metadata
+- **depends_on**: C-030, C-031
+- **owns**: crates/laminar-verify/, crates/laminar-pipeline/
+- **effort**: deep
+- **because**: `laminar-codegen` and `laminar verify --strict-i64` require Stage 4 (`crates/laminar-verify/`) and `CompiledArtifact` (`crates/laminar-pipeline/`) to prove fixed-width `i64` bounds and record statically overflow-free arithmetic goals without regressing default mathematical-`ℤ` verification.
+- **postcondition**: Implement `OverflowPolicy` (`AllowMathematical` default, `StrictI64` opt-in via `CompileOptions::with_strict_i64()`), `E-VERIFY-INT-OVERFLOW` with minimal boundary counterexamples (`i64::MAX`, `i64::MIN`, `lhs = i64::MIN, rhs = -1`), and post-DCE `OverflowSafeSet` goal coordinates exposed on `VerifyReport` and `CompiledArtifact`, passing all `C-030` `POS`/`NEG` unit tests alongside all existing workspace tests with zero clippy warnings.
+- **verify**: `./gate && cargo test --offline -p laminar-verify -p laminar-pipeline && cargo clippy --offline -p laminar-verify -p laminar-pipeline --tests -- -D warnings`
+
+### C-033: Implement pure-`std` ISO C99 backend (`laminar-codegen`) with `cc -std=c99 -Werror` differential oracle tests
+- **depends_on**: C-030, C-031
+- **owns**: crates/laminar-codegen/
+- **effort**: standard
+- **because**: Emitting strictly conforming ISO C99 in an isolated sibling crate depending on `crates/laminar-core/` keeps Wave 13 race-free against `C-032` (`DEC-007`) while mechanically proving C99 compilation and execution equivalence against `crates/laminar-lpvm/`.
+- **postcondition**: Scaffold `#![forbid(unsafe_code)]` crate `laminar-codegen` implementing C99 module emission (in-place linear `Buf` mutation, `BytesView` sub-slicing, unboxed multi-output C99 structs, self-tail-call loops, `OverflowSafeSet` fast-path vs. checked `i64` helpers, standalone `main()` harnesses, and `E-CODEGEN-*` diagnostics) and verify every `C-031` `POS`/`NEG` fixture by compiling emitted C99 with `cc -std=c99 -Wall -Wextra -Werror` and asserting identical outputs and zero leaks against `crates/laminar-lpvm/`.
+- **verify**: `./gate && cargo test --offline -p laminar-codegen && cargo clippy --offline -p laminar-codegen --tests -- -D warnings`
+
+### C-034: Wire `laminar emit-c` and `--strict-i64` into `crates/laminar-cli/` with end-to-end C99 execution tests
+- **depends_on**: C-032, C-033
+- **owns**: crates/laminar-cli/
+- **effort**: light
+- **because**: Agents and human auditors need deterministic CLI subcommands (`laminar emit-c <file.lam> [--entry <proc> | --reactor <Name>] [--strict-i64]` and `laminar verify --strict-i64`) to inspect, verify, and compile standalone C99 artifacts from `.lam` packages.
+- **postcondition**: Add `emit-c` and `--strict-i64` flag handling (`--package-root`, `--diagnostics=text|json`, exit codes `0`/`1`/`2`) in `crates/laminar-cli/` and lock end-to-end `.lam -> emit-c -> cc -std=c99 -Werror -> binary` differential equivalence (covering linear `Buf` lenses, `!Bytes` `PacketRouter`, Zeno-bounded `RetryWorker`, and `E-VERIFY-INT-OVERFLOW` JSON/text diagnostics) in `crates/laminar-cli/tests/cli_e2e.rs`.
+- **verify**: `./gate && cargo test --offline && cargo clippy --offline --workspace --tests -- -D warnings`
 
 ## Done
 

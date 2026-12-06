@@ -6,13 +6,23 @@
 #![deny(missing_debug_implementations)]
 
 pub mod eval;
+pub mod host;
 pub mod prim;
 pub mod verify;
 
-pub use eval::{eval_proc, BranchRecord, EvalError, ExecState, ExecTrace, RtVal, ZipVal};
+pub use eval::{
+    eval_proc, eval_proc_in_state, eval_proc_with_host, val_matches_type, BranchRecord, EvalError,
+    ExecState, ExecTrace, RtVal, ZipVal,
+};
+pub use host::{
+    extract_capabilities, HostBuf, HostCallCtx, HostHandle, HostLinearityViolation, HostPurity,
+    HostRegistry, HostTrap, OwnedBuf, OwnedHandle, OwnedReceipt, ResTag, SharedBytes,
+    E_FFI_BUILTIN_SHADOW, E_FFI_INVALID_INGRESS, E_FFI_LINEAR_VIOLATION, E_FFI_SIG_MISMATCH,
+    E_FFI_TYPE_MISMATCH, E_FFI_UNBOUND_EXTERN,
+};
 pub use prim::{
-    frozen_bytes_type, is_builtin_prim, is_handle_resource, list_elem_type, list_type_of,
-    zipper_elem_type, ExternSig,
+    frozen_bytes_type, is_builtin_prim, is_handle_resource, is_reserved_ffi_name, list_elem_type,
+    list_type_of, zipper_elem_type, ExternSig,
 };
 pub use verify::{
     verify_module, verify_proc, E_LPVM_ARITY_MISMATCH, E_LPVM_LINEAR_DOUBLE_USE,

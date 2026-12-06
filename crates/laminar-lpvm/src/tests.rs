@@ -1275,3 +1275,641 @@ fn neg_intra_goal_double_use_and_assert_cmp_never_consumes_linear_reg() {
     assert_has_diag(&diags, E_LPVM_TYPE_MISMATCH);
     assert_has_diag(&diags, E_LPVM_LINEAR_DROP);
 }
+
+#[test]
+fn spec006_bytes_builtins_verify_and_eval_zero_copy() {
+    use crate::{frozen_bytes_type, E_LPVM_ARITY_MISMATCH};
+
+    let buf_ty = PlainType::resource("Buf");
+    let bytes_ty = frozen_bytes_type();
+
+    // POS-02 5-slot framer + PNG header byte read + eq_bytes + frozen wide-word `& 0xFF` masking:
+    let frame_and_check = LpvmProc::new(
+        "frame_and_check",
+        vec![TypedReg::new("tag_0", PlainType::int())],
+        vec![
+            TypedReg::new("out_0", bytes_ty.clone()),
+            TypedReg::new("png_b0", PlainType::int()),
+            TypedReg::new("masked_neg", PlainType::int()),
+            TypedReg::new("same_magic", PlainType::bool_ty()),
+        ],
+        LpvmBody::done(vec![
+            LpvmGoal::PrimOp {
+                op: "alloc_buf".into(),
+                inputs: vec![],
+                outputs: vec![TypedReg::new("b_0", buf_ty.clone())],
+            },
+            LpvmGoal::PrimOp {
+                op: "const_bytes".into(),
+                inputs: vec![LpvmVal::bytes(b"LAM\x01".to_vec())],
+                outputs: vec![TypedReg::new("magic_0", bytes_ty.clone())],
+            },
+            LpvmGoal::PrimOp {
+                op: "append_bytes".into(),
+                inputs: vec![LpvmVal::reg("b_0"), LpvmVal::reg("magic_0")],
+                outputs: vec![TypedReg::new("b_1", buf_ty.clone())],
+            },
+            LpvmGoal::PrimOp {
+                op: "append_int".into(),
+                inputs: vec![LpvmVal::reg("b_1"), LpvmVal::reg("tag_0")],
+                outputs: vec![TypedReg::new("b_2", buf_ty.clone())],
+            },
+            LpvmGoal::PrimOp {
+                op: "freeze_buf".into(),
+                inputs: vec![LpvmVal::reg("b_2")],
+                outputs: vec![TypedReg::new("out_0", bytes_ty.clone())],
+            },
+            LpvmGoal::PrimOp {
+                op: "const_bytes".into(),
+                inputs: vec![LpvmVal::bytes(b"\x89PNG\r\n\x1a\n".to_vec())],
+                outputs: vec![TypedReg::new("png_0", bytes_ty.clone())],
+            },
+            LpvmGoal::PrimOp {
+                op: "len_bytes".into(),
+                inputs: vec![LpvmVal::reg("png_0")],
+                outputs: vec![TypedReg::new("png_len", PlainType::int())],
+            },
+            LpvmGoal::AssertCmp {
+                op: CmpOp::Eq,
+                lhs: LpvmVal::reg("png_len"),
+                rhs: LpvmVal::IntLit(8),
+            },
+            LpvmGoal::PrimOp {
+                op: "get_byte".into(),
+                inputs: vec![LpvmVal::reg("png_0"), LpvmVal::IntLit(0)],
+                outputs: vec![TypedReg::new("png_b0", PlainType::int())],
+            },
+            // Wide signed word `-1` frozen into `!Bytes` masks to unsigned low octet `255` (`0xFF`):
+            LpvmGoal::PrimOp {
+                op: "alloc_buf".into(),
+                inputs: vec![LpvmVal::IntLit(-1)],
+                outputs: vec![TypedReg::new("wb_0", buf_ty)],
+            },
+            LpvmGoal::PrimOp {
+                op: "freeze_buf".into(),
+                inputs: vec![LpvmVal::reg("wb_0")],
+                outputs: vec![TypedReg::new("ws_0", bytes_ty.clone())],
+            },
+            LpvmGoal::PrimOp {
+                op: "get_byte".into(),
+                inputs: vec![LpvmVal::reg("ws_0"), LpvmVal::IntLit(0)],
+                outputs: vec![TypedReg::new("masked_neg", PlainType::int())],
+            },
+            LpvmGoal::PrimOp {
+                op: "eq_bytes".into(),
+                inputs: vec![
+                    LpvmVal::reg("magic_0"),
+                    LpvmVal::bytes(b"LAM\x01".to_vec()),
+                ],
+                outputs: vec![TypedReg::new("same_magic", PlainType::bool_ty())],
+            },
+        ]),
+    );
+
+    let module = LpvmModule {
+        procs: vec![frame_and_check],
+    };
+    verify_module(&module, &[]).expect("spec006 !Bytes primitives must verify cleanly");
+
+    let (outs, trace) = eval_proc(&module, "frame_and_check", vec![RtVal::Int(0x7f)], 64)
+        .expect("frame_and_check must evaluate cleanly");
+    assert_eq!(
+        outs,
+        vec![
+            RtVal::shared_bytes(vec![76, 65, 77, 1, 127]),
+            RtVal::Int(0x89),
+            RtVal::Int(255),
+            RtVal::Bool(true),
+        ]
+    );
+    // `const_bytes` allocates zero `live_bufs`; only the two `alloc_buf` + `freeze_buf` buffers appear.
+    assert!(trace.live_bufs.is_empty());
+    assert_eq!(trace.frozen_bufs, vec![1, 2]);
+
+    // Out-of-bounds `get_byte` fails dynamically at runtime if unverified, and wrong types/arities fail verify_module:
+    let bad_oob = LpvmModule {
+        procs: vec![LpvmProc::new(
+            "oob_read",
+            vec![],
+            vec![TypedReg::new("v_0", PlainType::int())],
+            LpvmBody::done(vec![LpvmGoal::PrimOp {
+                op: "get_byte".into(),
+                inputs: vec![LpvmVal::bytes(b"AB".to_vec()), LpvmVal::IntLit(2)],
+                outputs: vec![TypedReg::new("v_0", PlainType::int())],
+            }]),
+        )],
+    };
+    verify_module(&bad_oob, &[]).expect("structural types match");
+    assert_eq!(
+        eval_proc(&bad_oob, "oob_read", vec![], 16).unwrap_err(),
+        EvalError::IndexOutOfBounds {
+            proc_name: "oob_read".into(),
+            op: "get_byte".into(),
+            index: 2,
+            len: 2,
+        }
+    );
+
+    let bad_sig = LpvmModule {
+        procs: vec![LpvmProc::new(
+            "bad_len_bytes",
+            vec![],
+            vec![TypedReg::new("n_0", PlainType::int())],
+            LpvmBody::done(vec![
+                LpvmGoal::PrimOp {
+                    op: "len_bytes".into(),
+                    inputs: vec![LpvmVal::IntLit(5)],
+                    outputs: vec![TypedReg::new("n_0", PlainType::int())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "eq_bytes".into(),
+                    inputs: vec![LpvmVal::bytes(b"A".to_vec())],
+                    outputs: vec![TypedReg::new("b_0", PlainType::bool_ty())],
+                },
+            ]),
+        )],
+    };
+    let diags = verify_module(&bad_sig, &[]).expect_err("type/arity mismatch must fail");
+    assert_has_diag(&diags, E_LPVM_TYPE_MISMATCH);
+    assert_has_diag(&diags, E_LPVM_ARITY_MISMATCH);
+}
+
+#[test]
+fn spec007_pos_01_and_pos_03_typed_host_registry_buf_lens_and_handle_lifecycle() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use laminar_core::Span;
+
+    use crate::{
+        eval_proc_in_state, eval_proc_with_host, frozen_bytes_type, ExecState, HostBuf,
+        HostHandle, HostRegistry, OwnedHandle, SharedBytes,
+    };
+
+    let buf_ty = PlainType::resource("Buf");
+    let bytes_ty = frozen_bytes_type();
+    let handle_ty = PlainType::resource("Handle");
+    let receipt_ty = PlainType::resource("ClosedReceipt");
+
+    // 1. POS-01: `seal_and_transmit(b_0 : Buf, seq_0 : Int ; crc_0 : Int)`
+    let wire_tx: Rc<RefCell<Vec<Vec<i64>>>> = Rc::new(RefCell::new(Vec::new()));
+    let audit_log: Rc<RefCell<Vec<i64>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut host = HostRegistry::new();
+
+    host.register_buf_lens_to_int("crc32_buf", |_ctx, buf: &mut HostBuf<'_>| {
+        assert_eq!(buf.id(), 1);
+        let crc = buf
+            .as_slice()
+            .iter()
+            .fold(0i64, |acc, &w| acc.wrapping_mul(31).wrapping_add(w));
+        Ok(crc)
+    })
+    .expect("register crc32_buf");
+
+    let wire_tx_cl = Rc::clone(&wire_tx);
+    host.register_shared_bytes_to_unit("emit_frame", move |_ctx, pkt: SharedBytes| {
+        wire_tx_cl.borrow_mut().push(pkt.0);
+        Ok(())
+    })
+    .expect("register emit_frame");
+
+    let audit_cl = Rc::clone(&audit_log);
+    host.register_int_to_int("record_audit_seq", move |_ctx, seq: i64| {
+        let mut log = audit_cl.borrow_mut();
+        log.push(seq);
+        Ok(log.len() as i64)
+    })
+    .expect("register record_audit_seq");
+
+    let extern_sigs = vec![
+        ExternSig::new("crc32_buf", vec![buf_ty.clone()], vec![PlainType::int(), buf_ty.clone()]),
+        ExternSig::new("emit_frame", vec![bytes_ty.clone()], vec![]),
+        ExternSig::new("record_audit_seq", vec![PlainType::int()], vec![PlainType::int()]),
+    ];
+    host.validate_externs(&extern_sigs, |name| Span::point(format!("pos01:{name}"), 1, 1))
+        .expect("all POS-01 host bindings match erased ExternSigs");
+
+    let seal_mod = LpvmModule {
+        procs: vec![LpvmProc::new(
+            "seal_and_transmit",
+            vec![
+                TypedReg::new("b_0", buf_ty.clone()),
+                TypedReg::new("seq_0", PlainType::int()),
+            ],
+            vec![TypedReg::new("crc_0", PlainType::int())],
+            LpvmBody::done(vec![
+                LpvmGoal::Call {
+                    callee: "crc32_buf".into(),
+                    inputs: vec![LpvmVal::reg("b_0")],
+                    outputs: vec![
+                        TypedReg::new("crc_0", PlainType::int()),
+                        TypedReg::new("b_1", buf_ty.clone()),
+                    ],
+                },
+                LpvmGoal::PrimOp {
+                    op: "append_int".into(),
+                    inputs: vec![LpvmVal::reg("b_1"), LpvmVal::reg("seq_0")],
+                    outputs: vec![TypedReg::new("b_2", buf_ty.clone())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "append_int".into(),
+                    inputs: vec![LpvmVal::reg("b_2"), LpvmVal::reg("crc_0")],
+                    outputs: vec![TypedReg::new("b_3", buf_ty)],
+                },
+                LpvmGoal::PrimOp {
+                    op: "freeze_buf".into(),
+                    inputs: vec![LpvmVal::reg("b_3")],
+                    outputs: vec![TypedReg::new("pkt_0", bytes_ty)],
+                },
+                LpvmGoal::Call {
+                    callee: "emit_frame".into(),
+                    inputs: vec![LpvmVal::reg("pkt_0")],
+                    outputs: vec![],
+                },
+                LpvmGoal::Call {
+                    callee: "record_audit_seq".into(),
+                    inputs: vec![LpvmVal::reg("seq_0")],
+                    outputs: vec![TypedReg::new("_unused_0", PlainType::int())],
+                },
+            ]),
+        )],
+    };
+    verify_module(&seal_mod, &extern_sigs).expect("seal_mod must pass Stage 5 verify_module");
+
+    let (outs, trace) = eval_proc_with_host(
+        &seal_mod,
+        "seal_and_transmit",
+        vec![RtVal::buf(1, vec![10, 20]), RtVal::Int(7)],
+        64,
+        &mut host,
+    )
+    .expect("POS-01 seal_and_transmit must execute cleanly");
+    assert_eq!(outs, vec![RtVal::Int(330)]);
+    assert_eq!(*wire_tx.borrow(), vec![vec![10, 20, 7, 330]]);
+    assert_eq!(*audit_log.borrow(), vec![7]);
+    assert_eq!(trace.frozen_bufs, vec![1]);
+    assert!(trace.live_bufs.is_empty());
+
+    // 2. POS-03: Handle minting, `Handle / Handle` lens + job finalization, receipt close, and shutdown drain.
+    let mut handle_host = HostRegistry::new();
+    handle_host
+        .register_int_to_handle("open_audit_log", |ctx, chan_id| {
+            Ok(ctx.alloc_handle(format!("audit:{chan_id}")))
+        })
+        .expect("register open_audit_log");
+    handle_host
+        .register_handle_lens_and_handle_to_unit(
+            "archive_job_handle",
+            |ctx, log: &mut HostHandle<'_>, job: OwnedHandle| {
+                log.set_label(format!("{}+{}", log.label(), job.label()));
+                ctx.close_handle_unit(job);
+                Ok(())
+            },
+        )
+        .expect("register archive_job_handle");
+
+    let handle_mod = LpvmModule {
+        procs: vec![LpvmProc::new(
+            "audit_step",
+            vec![TypedReg::new("job_0", handle_ty.clone())],
+            vec![TypedReg::new("rec_0", receipt_ty)],
+            LpvmBody::done(vec![
+                LpvmGoal::Call {
+                    callee: "open_audit_log".into(),
+                    inputs: vec![LpvmVal::IntLit(1)],
+                    outputs: vec![TypedReg::new("log_0", handle_ty.clone())],
+                },
+                LpvmGoal::Call {
+                    callee: "archive_job_handle".into(),
+                    inputs: vec![LpvmVal::reg("log_0"), LpvmVal::reg("job_0")],
+                    outputs: vec![TypedReg::new("log_1", handle_ty)],
+                },
+                LpvmGoal::PrimOp {
+                    op: "close_handle".into(),
+                    inputs: vec![LpvmVal::reg("log_1")],
+                    outputs: vec![TypedReg::new("rec_0", PlainType::resource("ClosedReceipt"))],
+                },
+            ]),
+        )],
+    };
+
+    let mut state = ExecState::new(64);
+    let job_a = state.alloc_host_handle("job:A");
+    let queued_job_b = state.alloc_host_handle("job:B");
+    let queued_buf = state.alloc_host_buf(vec![99]);
+    let step_outs = eval_proc_in_state(
+        &handle_mod,
+        "audit_step",
+        vec![job_a],
+        &mut state,
+        Some(&mut handle_host),
+    )
+    .expect("audit_step must succeed");
+    // Finalize returned receipt + drained queue items (`OQ-002-1`):
+    state
+        .finalize_value_capabilities(&step_outs[0])
+        .expect("finalize receipt");
+    state
+        .finalize_value_capabilities(&queued_job_b)
+        .expect("drain queued handle");
+    state
+        .finalize_value_capabilities(&queued_buf)
+        .expect("drain queued buf");
+
+    let final_trace = state.into_trace();
+    assert!(final_trace.live_handles.is_empty());
+    assert!(final_trace.live_bufs.is_empty());
+    assert_eq!(final_trace.closed_handles, vec![1, 2, 4]);
+    assert_eq!(final_trace.freed_bufs, vec![3]);
+}
+
+#[test]
+fn spec007_neg_01_host_registry_link_and_shadow_diagnostics() {
+    use laminar_core::Span;
+
+    use crate::{
+        frozen_bytes_type, HostPurity, HostRegistry, E_FFI_BUILTIN_SHADOW, E_FFI_SIG_MISMATCH,
+        E_FFI_UNBOUND_EXTERN,
+    };
+
+    let buf_ty = PlainType::resource("Buf");
+    let mut host = HostRegistry::empty();
+
+    // Built-ins and Flow intrinsics cannot be shadowed (`E-FFI-BUILTIN-SHADOW`):
+    for reserved in ["len_buf", "const_bytes", "assert_lt", "uncons_buf"] {
+        let diag = host
+            .register_raw(
+                ExternSig::new(reserved, vec![], vec![]),
+                HostPurity::EffectRoot,
+                |_ctx, _args| Ok(vec![]),
+            )
+            .expect_err("shadowing builtin/intrinsic must fail");
+        assert_eq!(diag.code, E_FFI_BUILTIN_SHADOW);
+    }
+
+    // Bad `PureObserver` carrier indices must fail with `E-FFI-SIG-MISMATCH`:
+    let bad_obs = host
+        .register_raw(
+            ExternSig::new("bad_obs", vec![PlainType::int()], vec![PlainType::int()]),
+            HostPurity::PureObserver {
+                carrier_in: 0,
+                carrier_out: 0,
+            },
+            |_ctx, args| Ok(args),
+        )
+        .expect_err("non-linear PureObserver carrier must fail");
+    assert_eq!(bad_obs.code, E_FFI_SIG_MISMATCH);
+
+    // Register `crc32_buf` omitting residual `Buf` (`(Buf ; Int)` instead of `(Buf ; Int, Buf)`):
+    host.register_owned_buf_to_int("crc32_buf", |ctx, b| {
+        let len = b.len() as i64;
+        ctx.consume_buf(b);
+        Ok(len)
+    })
+    .expect("register consuming crc32_buf");
+
+    let required = vec![
+        ExternSig::new("tx_packet", vec![frozen_bytes_type()], vec![]),
+        ExternSig::new(
+            "crc32_buf",
+            vec![buf_ty.clone()],
+            vec![PlainType::int(), buf_ty],
+        ),
+    ];
+    let diags = host
+        .validate_externs(&required, |name| Span::point(format!("{name}.lam"), 1, 1))
+        .expect_err("unbound tx_packet and mismatched crc32_buf must fail");
+    assert_eq!(diags.len(), 2);
+    assert_eq!(diags[0].code, E_FFI_UNBOUND_EXTERN);
+    assert_eq!(diags[1].code, E_FFI_SIG_MISMATCH);
+}
+
+#[test]
+fn spec007_neg_02_layer2_host_linear_ledger_catches_all_violation_classes() {
+    use laminar_core::Span;
+
+    use crate::{
+        eval_proc_with_host, HostLinearityViolation, HostPurity, HostRegistry, HostTrap, OwnedBuf,
+        ResTag, E_FFI_LINEAR_VIOLATION, E_FFI_TYPE_MISMATCH,
+    };
+
+    let buf_ty = PlainType::resource("Buf");
+    let pair_buf_ty = PlainType::tensor(buf_ty.clone(), buf_ty.clone());
+
+    let mut host = HostRegistry::new();
+
+    // 1. Leaked linear input (`discard_badly`: drops `RtVal::Buf` without `ctx.consume_buf`)
+    host.register_raw(
+        ExternSig::new("discard_badly", vec![buf_ty.clone()], vec![]),
+        HostPurity::EffectRoot,
+        |_ctx, _args| Ok(vec![]),
+    )
+    .unwrap();
+
+    // 2. Aliased linear return (`dup_badly`: clones `Buf#1` into both pair slots)
+    host.register_raw(
+        ExternSig::new("dup_badly", vec![buf_ty.clone()], vec![pair_buf_ty.clone()]),
+        HostPurity::EffectRoot,
+        |_ctx, mut args| {
+            let b = args.pop().unwrap();
+            Ok(vec![RtVal::Pair(Box::new(b.clone()), Box::new(b))])
+        },
+    )
+    .unwrap();
+
+    // 3. Use-after-finalize resurrection (`resurrect_badly`: calls `consume_buf` AND returns `#1`)
+    host.register_raw(
+        ExternSig::new("resurrect_badly", vec![buf_ty.clone()], vec![buf_ty.clone()]),
+        HostPurity::EffectRoot,
+        |ctx, mut args| {
+            if let Some(RtVal::Buf { id, data }) = args.pop() {
+                let _ = ctx.consume_buf(OwnedBuf { id, data: data.clone() });
+                Ok(vec![RtVal::Buf { id, data }])
+            } else {
+                unreachable!()
+            }
+        },
+    )
+    .unwrap();
+
+    // 4. Forged capability ID (`forge_badly`: returns untracked `Buf#999`)
+    host.register_raw(
+        ExternSig::new("forge_badly", vec![], vec![buf_ty.clone()]),
+        HostPurity::EffectRoot,
+        |_ctx, _args| Ok(vec![RtVal::buf(999, vec![1, 2, 3])]),
+    )
+    .unwrap();
+
+    // 5. Ambient finalization (`ambient_badly`: attempts to finalize `Buf#42` not in `L_in`)
+    host.register_raw(
+        ExternSig::new("ambient_badly", vec![], vec![]),
+        HostPurity::EffectRoot,
+        |ctx, _args| {
+            let _ = ctx.consume_buf(OwnedBuf {
+                id: 42,
+                data: vec![],
+            });
+            Ok(vec![])
+        },
+    )
+    .unwrap();
+
+    // 6. Explicit HostTrap and wrong output type (`E-FFI-TYPE-MISMATCH`)
+    host.register_raw(
+        ExternSig::new("trap_now", vec![], vec![]),
+        HostPurity::EffectRoot,
+        |_ctx, _args| Err(HostTrap::new("socket reset")),
+    )
+    .unwrap();
+    host.register_raw(
+        ExternSig::new("wrong_ret_ty", vec![], vec![PlainType::int()]),
+        HostPurity::EffectRoot,
+        |_ctx, _args| Ok(vec![RtVal::Bool(true)]),
+    )
+    .unwrap();
+
+    let run_single = |callee: &str, ins: Vec<TypedReg>, outs: Vec<TypedReg>, args: Vec<RtVal>, h: &mut HostRegistry| {
+        let call_ins = ins.iter().map(|r| LpvmVal::reg(r.name.clone())).collect();
+        let m = LpvmModule {
+            procs: vec![LpvmProc::new(
+                "entry",
+                ins,
+                outs.clone(),
+                LpvmBody::done(vec![LpvmGoal::Call {
+                    callee: callee.into(),
+                    inputs: call_ins,
+                    outputs: outs,
+                }]),
+            )],
+        };
+        eval_proc_with_host(&m, "entry", args, 16, h)
+    };
+
+    // Assert 1: LeakedInput
+    let err_leak = run_single(
+        "discard_badly",
+        vec![TypedReg::new("b_0", buf_ty.clone())],
+        vec![],
+        vec![RtVal::buf(1, vec![10])],
+        &mut host,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err_leak,
+        EvalError::HostLinearityViolation {
+            proc_name: "entry".into(),
+            extern_name: "discard_badly".into(),
+            violation: HostLinearityViolation::LeakedInput {
+                res: ResTag::Buf,
+                id: 1,
+            },
+        }
+    );
+    let diag_leak = err_leak
+        .to_ffi_diagnostic(Span::point("leaky_host.lam", 4, 3))
+        .expect("must render E-FFI-LINEAR-VIOLATION diagnostic");
+    assert_eq!(diag_leak.code, E_FFI_LINEAR_VIOLATION);
+
+    // Assert 2: AliasedReturn
+    let err_alias = run_single(
+        "dup_badly",
+        vec![TypedReg::new("b_0", buf_ty.clone())],
+        vec![TypedReg::new("p_0", pair_buf_ty)],
+        vec![RtVal::buf(1, vec![10])],
+        &mut host,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err_alias,
+        EvalError::HostLinearityViolation {
+            proc_name: "entry".into(),
+            extern_name: "dup_badly".into(),
+            violation: HostLinearityViolation::AliasedReturn {
+                res: ResTag::Buf,
+                id: 1,
+                count: 2,
+            },
+        }
+    );
+
+    // Assert 3: ResurrectedFinalized
+    let err_res = run_single(
+        "resurrect_badly",
+        vec![TypedReg::new("b_0", buf_ty.clone())],
+        vec![TypedReg::new("b_1", buf_ty.clone())],
+        vec![RtVal::buf(1, vec![10])],
+        &mut host,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err_res,
+        EvalError::HostLinearityViolation {
+            proc_name: "entry".into(),
+            extern_name: "resurrect_badly".into(),
+            violation: HostLinearityViolation::ResurrectedFinalized {
+                res: ResTag::Buf,
+                id: 1,
+            },
+        }
+    );
+
+    // Assert 4: ForgedOrStashed
+    let err_forge = run_single(
+        "forge_badly",
+        vec![],
+        vec![TypedReg::new("b_0", buf_ty)],
+        vec![],
+        &mut host,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err_forge,
+        EvalError::HostLinearityViolation {
+            proc_name: "entry".into(),
+            extern_name: "forge_badly".into(),
+            violation: HostLinearityViolation::ForgedOrStashed {
+                res: ResTag::Buf,
+                id: 999,
+            },
+        }
+    );
+
+    // Assert 5: AmbientFinalization
+    let err_amb = run_single("ambient_badly", vec![], vec![], vec![], &mut host).unwrap_err();
+    assert_eq!(
+        err_amb,
+        EvalError::HostLinearityViolation {
+            proc_name: "entry".into(),
+            extern_name: "ambient_badly".into(),
+            violation: HostLinearityViolation::AmbientFinalization {
+                res: ResTag::Buf,
+                id: 42,
+            },
+        }
+    );
+
+    // Assert 6: HostTrap & HostTypeMismatch (`E-FFI-TYPE-MISMATCH`)
+    assert_eq!(
+        run_single("trap_now", vec![], vec![], vec![], &mut host).unwrap_err(),
+        EvalError::HostTrap {
+            proc_name: "entry".into(),
+            extern_name: "trap_now".into(),
+            message: "socket reset".into(),
+        }
+    );
+    let err_ty = run_single(
+        "wrong_ret_ty",
+        vec![],
+        vec![TypedReg::new("n_0", PlainType::int())],
+        vec![],
+        &mut host,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err_ty
+            .to_ffi_diagnostic(Span::point("bad_ty.lam", 1, 1))
+            .unwrap()
+            .code,
+        E_FFI_TYPE_MISMATCH
+    );
+}

@@ -1109,6 +1109,41 @@ fn check_builtin_prim(
             };
             check_fixed_sig(ctx, op, inputs, outputs, &sig, defs, env, site, path_str);
         }
+        "const_bytes" => {
+            let sig = ProcSig {
+                inputs: vec![bytes_ty.clone()],
+                outputs: vec![bytes_ty],
+            };
+            check_fixed_sig(ctx, op, inputs, outputs, &sig, defs, env, site, path_str);
+        }
+        "len_bytes" => {
+            let sig = ProcSig {
+                inputs: vec![bytes_ty],
+                outputs: vec![int_ty],
+            };
+            check_fixed_sig(ctx, op, inputs, outputs, &sig, defs, env, site, path_str);
+        }
+        "get_byte" => {
+            let sig = ProcSig {
+                inputs: vec![bytes_ty, int_ty.clone()],
+                outputs: vec![int_ty],
+            };
+            check_fixed_sig(ctx, op, inputs, outputs, &sig, defs, env, site, path_str);
+        }
+        "eq_bytes" => {
+            let sig = ProcSig {
+                inputs: vec![bytes_ty.clone(), bytes_ty],
+                outputs: vec![bool_ty],
+            };
+            check_fixed_sig(ctx, op, inputs, outputs, &sig, defs, env, site, path_str);
+        }
+        "append_bytes" => {
+            let sig = ProcSig {
+                inputs: vec![buf_ty.clone(), bytes_ty],
+                outputs: vec![buf_ty],
+            };
+            check_fixed_sig(ctx, op, inputs, outputs, &sig, defs, env, site, path_str);
+        }
         "add_int" | "sub_int" | "mul_int" | "div_int" => {
             let sig = ProcSig {
                 inputs: vec![int_ty.clone(), int_ty.clone()],

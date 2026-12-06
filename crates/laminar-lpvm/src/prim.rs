@@ -35,6 +35,7 @@ pub fn is_builtin_prim(name: &str) -> bool {
         name,
         "const_int"
             | "const_bool"
+            | "const_bytes"
             | "copy_int"
             | "copy_bool"
             | "add_int"
@@ -46,6 +47,10 @@ pub fn is_builtin_prim(name: &str) -> bool {
             | "get_buf"
             | "set_buf"
             | "append_int"
+            | "append_bytes"
+            | "len_bytes"
+            | "get_byte"
+            | "eq_bytes"
             | "freeze_buf"
             | "checksum_and_free"
             | "close_handle"
@@ -59,6 +64,24 @@ pub fn is_builtin_prim(name: &str) -> bool {
             | "unpack_znext"
             | "inspect_ztag"
     )
+}
+
+/// Returns `true` if `name` is a built-in `LPVM_L` primitive or compiler-intrinsic
+/// Flow surface operation whose `Oct_≠` axioms are fixed in `PrimRegistry` and
+/// therefore cannot be shadowed by `HostRegistry` (`specs/007-host-ffi.md` §2.1).
+pub fn is_reserved_ffi_name(name: &str) -> bool {
+    is_builtin_prim(name)
+        || matches!(
+            name,
+            "assert_eq"
+                | "assert_ne"
+                | "assert_lt"
+                | "assert_le"
+                | "assert_gt"
+                | "assert_ge"
+                | "cons_buf"
+                | "uncons_buf"
+        )
 }
 
 /// Extracts the element type `A` from a first-order list resource type `List(A)`.

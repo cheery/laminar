@@ -5,11 +5,15 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 
 use laminar_core::{
-    CmpOp, LpvmBody, LpvmEnd, LpvmGoal, LpvmModule, LpvmProc, LpvmVal, PlainType, ScalarType,
-    TypedReg,
+    CmpOp, Diagnostic, LpvmBody, LpvmEnd, LpvmGoal, LpvmModule, LpvmProc, LpvmVal, PlainType,
+    ScalarType, Span, TypedReg,
 };
 
-use crate::prim::{is_handle_resource, list_elem_type, zipper_elem_type};
+use crate::host::{
+    extract_capabilities, invoke_host_checked, HostLinearityViolation, HostRegistry, ResTag,
+    E_FFI_TYPE_MISMATCH,
+};
+use crate::prim::{is_builtin_prim, is_handle_resource, list_elem_type, zipper_elem_type};
 
 /// First-order algebraic list zipper runtime node (`ZipNth = ZHere(List(A)) | ZNext(A, ZipNth)`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -340,7 +344,99 @@ impl ExecState {
         Ok(())
     }
 
-    fn into_trace(self) -> ExecTrace {
+    pub(crate) fn mint_buf_id(&mut self) -> u64 {
+        let id = self.fresh_id();
+        self.live_bufs.insert(id);
+        id
+    }
+
+    pub(crate) fn mint_handle_id(&mut self) -> u64 {
+        let id = self.fresh_id();
+        self.live_handles.insert(id);
+        id
+    }
+
+    pub(crate) fn mint_receipt_id(&mut self) -> u64 {
+        let id = self.fresh_id();
+        self.live_receipts.insert(id);
+        id
+    }
+
+    pub(crate) fn free_buf_id_checked(&mut self, id: u64) -> Result<(), EvalError> {
+        self.free_buf_id(id, "HostCallCtx::consume_buf")
+    }
+
+    pub(crate) fn freeze_buf_id_checked(&mut self, id: u64) -> Result<(), EvalError> {
+        self.freeze_buf_id(id)
+    }
+
+    pub(crate) fn close_handle_id_checked(&mut self, id: u64) -> Result<(), EvalError> {
+        self.close_handle_id(id)
+    }
+
+    pub(crate) fn consume_receipt_id_checked(&mut self, id: u64) -> Result<(), EvalError> {
+        if !self.live_receipts.remove(&id) {
+            return Err(EvalError::InvalidResourceState {
+                detail: format!("receipt #{id} is not tracked as live"),
+            });
+        }
+        Ok(())
+    }
+
+    /// Mints a fresh tracked `Buf` `RtVal` for external host / `physical action` ingress.
+    pub fn alloc_host_buf(&mut self, data: impl Into<Vec<i64>>) -> RtVal {
+        let id = self.mint_buf_id();
+        RtVal::Buf {
+            id,
+            data: data.into(),
+        }
+    }
+
+    /// Mints a fresh tracked `Handle` `RtVal` for external host / `physical action` ingress.
+    pub fn alloc_host_handle(&mut self, label: impl Into<String>) -> RtVal {
+        let id = self.mint_handle_id();
+        RtVal::Handle {
+            id,
+            label: label.into(),
+        }
+    }
+
+    /// Finalizes every live linear capability nested inside `val` (`Buf` -> `freed_bufs`,
+    /// `Handle` -> `closed_handles`, `Receipt` -> consumed) for deterministic `shutdown`
+    /// queue drainage (`specs/007-host-ffi.md` §4.3, `OQ-002-1`).
+    pub fn finalize_value_capabilities(&mut self, val: &RtVal) -> Result<(), EvalError> {
+        for (res, id) in extract_capabilities(val) {
+            match res {
+                ResTag::Buf => self.free_buf_id(id, "shutdown_drain")?,
+                ResTag::Handle => self.close_handle_id(id)?,
+                ResTag::Receipt => self.consume_receipt_id_checked(id)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Resets per-tag step and branch counters while preserving cumulative resource ledgers.
+    pub fn reset_step_window(&mut self, step_budget: usize) {
+        self.steps = 0;
+        self.step_budget = step_budget;
+        self.branches.clear();
+    }
+
+    /// Snapshots the current execution trace without consuming `self`.
+    pub fn trace_snapshot(&self) -> ExecTrace {
+        ExecTrace {
+            steps: self.steps,
+            branches: self.branches.clone(),
+            live_bufs: self.live_bufs.iter().copied().collect(),
+            frozen_bufs: self.frozen_bufs.iter().copied().collect(),
+            freed_bufs: self.freed_bufs.iter().copied().collect(),
+            live_handles: self.live_handles.iter().copied().collect(),
+            closed_handles: self.closed_handles.iter().copied().collect(),
+        }
+    }
+
+    /// Consumes `self` into the final [`ExecTrace`].
+    pub fn into_trace(self) -> ExecTrace {
         ExecTrace {
             steps: self.steps,
             branches: self.branches,
@@ -431,6 +527,21 @@ pub enum EvalError {
     StepBudgetExceeded {
         budget: usize,
     },
+    HostTrap {
+        proc_name: String,
+        extern_name: String,
+        message: String,
+    },
+    HostTypeMismatch {
+        proc_name: String,
+        extern_name: String,
+        detail: String,
+    },
+    HostLinearityViolation {
+        proc_name: String,
+        extern_name: String,
+        violation: HostLinearityViolation,
+    },
 }
 
 impl fmt::Display for EvalError {
@@ -511,6 +622,60 @@ impl fmt::Display for EvalError {
             Self::StepBudgetExceeded { budget } => {
                 write!(f, "execution exceeded step budget of {budget} steps")
             }
+            Self::HostTrap {
+                proc_name,
+                extern_name,
+                message,
+            } => write!(
+                f,
+                "host callback `{extern_name}` trapped in `{proc_name}`: {message}"
+            ),
+            Self::HostTypeMismatch {
+                proc_name,
+                extern_name,
+                detail,
+            } => write!(
+                f,
+                "[{E_FFI_TYPE_MISMATCH}] host callback `{extern_name}` in `{proc_name}` failed type check: {detail}"
+            ),
+            Self::HostLinearityViolation {
+                proc_name,
+                extern_name,
+                violation,
+            } => write!(
+                f,
+                "[{}] host callback `{extern_name}` in `{proc_name}` {violation}",
+                crate::host::E_FFI_LINEAR_VIOLATION
+            ),
+        }
+    }
+}
+
+impl EvalError {
+    /// Renders host-boundary [`EvalError`] variants (`E-FFI-LINEAR-VIOLATION`,
+    /// `E-FFI-TYPE-MISMATCH`) into canonical structured [`Diagnostic`]s.
+    pub fn to_ffi_diagnostic(&self, span: Span) -> Option<Diagnostic> {
+        match self {
+            Self::HostLinearityViolation {
+                extern_name,
+                violation,
+                ..
+            } => Some(violation.to_diagnostic(extern_name, span)),
+            Self::HostTypeMismatch {
+                extern_name,
+                detail,
+                ..
+            } => Some(
+                Diagnostic::new(
+                    E_FFI_TYPE_MISMATCH,
+                    span,
+                    format!("Host callback `{extern_name}` returned ill-typed output: {detail}."),
+                )
+                .with_repair(format!(
+                    "Return values from `{extern_name}` matching its registered `ExternSig` ground types"
+                )),
+            ),
+            _ => None,
         }
     }
 }
@@ -640,13 +805,48 @@ impl Frame {
 }
 
 /// Evaluates `entry_name(args)` in `module` deterministically with zero backtracking,
-/// bounded by `step_budget` goal/guard steps.
+/// bounded by `step_budget` goal/guard steps (with no external host callbacks).
 pub fn eval_proc(
     module: &LpvmModule,
     entry_name: &str,
     args: Vec<RtVal>,
     step_budget: usize,
 ) -> Result<(Vec<RtVal>, ExecTrace), EvalError> {
+    let mut state = ExecState::new(step_budget);
+    for arg in &args {
+        state.register_entry_val(arg)?;
+    }
+    let outputs = eval_proc_in_state(module, entry_name, args, &mut state, None)?;
+    Ok((outputs, state.into_trace()))
+}
+
+/// Evaluates `entry_name(args)` in `module` with capability-safe host `extern proc`
+/// bindings from `host` (`specs/007-host-ffi.md` §2).
+pub fn eval_proc_with_host(
+    module: &LpvmModule,
+    entry_name: &str,
+    args: Vec<RtVal>,
+    step_budget: usize,
+    host: &mut HostRegistry,
+) -> Result<(Vec<RtVal>, ExecTrace), EvalError> {
+    let mut state = ExecState::new(step_budget);
+    for arg in &args {
+        state.register_entry_val(arg)?;
+    }
+    let outputs = eval_proc_in_state(module, entry_name, args, &mut state, Some(host))?;
+    Ok((outputs, state.into_trace()))
+}
+
+/// Evaluates `entry_name(args)` against an existing [`ExecState`] (registering any
+/// newly supplied linear IDs not already live in `state`), enabling persistent
+/// multi-tag reactor execution across shared resource ledgers.
+pub fn eval_proc_in_state(
+    module: &LpvmModule,
+    entry_name: &str,
+    args: Vec<RtVal>,
+    state: &mut ExecState,
+    mut host: Option<&mut HostRegistry>,
+) -> Result<Vec<RtVal>, EvalError> {
     let mut proc_table = HashMap::with_capacity(module.procs.len());
     for proc_ir in &module.procs {
         proc_table.insert(proc_ir.name.as_str(), proc_ir);
@@ -669,13 +869,7 @@ pub fn eval_proc(
         });
     }
 
-    let mut state = ExecState::new(step_budget);
-    for arg in &args {
-        state.register_entry_val(arg)?;
-    }
-
-    let outputs = exec_call(entry_proc, args, &proc_table, &mut state)?;
-    Ok((outputs, state.into_trace()))
+    exec_call(entry_proc, args, &proc_table, state, &mut host)
 }
 
 fn exec_call(
@@ -683,6 +877,7 @@ fn exec_call(
     args: Vec<RtVal>,
     proc_table: &HashMap<&str, &LpvmProc>,
     state: &mut ExecState,
+    host: &mut Option<&mut HostRegistry>,
 ) -> Result<Vec<RtVal>, EvalError> {
     if args.len() != proc_ir.inputs.len() {
         return Err(EvalError::ArityMismatch {
@@ -704,7 +899,7 @@ fn exec_call(
     loop {
         for goal in &curr_body.goals {
             state.charge_step()?;
-            exec_goal(goal, &mut frame, proc_table, state)?;
+            exec_goal(goal, &mut frame, proc_table, state, host)?;
         }
 
         match &curr_body.end {
@@ -755,13 +950,35 @@ fn exec_goal(
     frame: &mut Frame,
     proc_table: &HashMap<&str, &LpvmProc>,
     state: &mut ExecState,
+    host: &mut Option<&mut HostRegistry>,
 ) -> Result<(), EvalError> {
     match goal {
         LpvmGoal::PrimOp {
             op,
             inputs,
             outputs,
-        } => exec_prim(op, inputs, outputs, frame, state),
+        } => {
+            if is_builtin_prim(op) {
+                exec_prim(op, inputs, outputs, frame, state)
+            } else if let Some(h) = host.as_deref_mut() {
+                let mut call_args = Vec::with_capacity(inputs.len());
+                for inp in inputs {
+                    call_args.push(frame.eval_val(inp)?);
+                }
+                if let Some(ret_vals) =
+                    invoke_host_checked(&frame.proc_name, op, call_args, state, h)?
+                {
+                    for (out_reg, val) in outputs.iter().zip(ret_vals) {
+                        frame.bind(out_reg, val)?;
+                    }
+                    Ok(())
+                } else {
+                    Err(EvalError::UnknownPrim { op: op.clone() })
+                }
+            } else {
+                exec_prim(op, inputs, outputs, frame, state)
+            }
+        }
         LpvmGoal::Call {
             callee,
             inputs,
@@ -783,15 +1000,47 @@ fn exec_goal(
                 for inp in inputs {
                     call_args.push(frame.eval_val(inp)?);
                 }
-                let ret_vals = exec_call(callee_proc, call_args, proc_table, state)?;
+                let ret_vals = exec_call(callee_proc, call_args, proc_table, state, host)?;
                 for (out_reg, val) in outputs.iter().zip(ret_vals) {
                     frame.bind(out_reg, val)?;
                 }
                 Ok(())
+            } else if is_builtin_prim(callee) {
+                exec_prim(callee, inputs, outputs, frame, state)
+            } else if let Some(h) = host.as_deref_mut() {
+                if h.contains(callee) {
+                    if outputs.len()
+                        != h.sig(callee)
+                            .map_or(outputs.len(), |sig| sig.outputs.len())
+                    {
+                        let sig = h.sig(callee).expect("checked `contains`");
+                        return Err(EvalError::ArityMismatch {
+                            target: callee.clone(),
+                            expected_in: sig.inputs.len(),
+                            actual_in: inputs.len(),
+                            expected_out: sig.outputs.len(),
+                            actual_out: outputs.len(),
+                        });
+                    }
+                    let mut call_args = Vec::with_capacity(inputs.len());
+                    for inp in inputs {
+                        call_args.push(frame.eval_val(inp)?);
+                    }
+                    let ret_vals =
+                        invoke_host_checked(&frame.proc_name, callee, call_args, state, h)?
+                            .expect("checked `contains`");
+                    for (out_reg, val) in outputs.iter().zip(ret_vals) {
+                        frame.bind(out_reg, val)?;
+                    }
+                    Ok(())
+                } else {
+                    Err(EvalError::UnknownProc {
+                        name: callee.clone(),
+                    })
+                }
             } else {
-                exec_prim(callee, inputs, outputs, frame, state).map_err(|err| match err {
-                    EvalError::UnknownPrim { op } => EvalError::UnknownProc { name: op },
-                    other => other,
+                Err(EvalError::UnknownProc {
+                    name: callee.clone(),
                 })
             }
         }
@@ -965,6 +1214,45 @@ fn exec_prim(
             require_arity(1, 1)?;
             let b = eval_bool(frame, &inputs[0], op)?;
             frame.bind(&outputs[0], RtVal::Bool(b))
+        }
+        "const_bytes" => {
+            require_arity(1, 1)?;
+            let bytes = eval_shared_bytes(frame, &inputs[0], op)?;
+            frame.bind(&outputs[0], RtVal::shared_bytes(bytes))
+        }
+        "len_bytes" => {
+            require_arity(1, 1)?;
+            let bytes = eval_shared_bytes(frame, &inputs[0], op)?;
+            frame.bind(&outputs[0], RtVal::Int(bytes.len() as i64))
+        }
+        "get_byte" => {
+            require_arity(2, 1)?;
+            let bytes = eval_shared_bytes(frame, &inputs[0], op)?;
+            let idx = eval_int(frame, &inputs[1], op)?;
+            if idx < 0 || (idx as usize) >= bytes.len() {
+                return Err(EvalError::IndexOutOfBounds {
+                    proc_name: frame.proc_name.clone(),
+                    op: op.to_string(),
+                    index: idx,
+                    len: bytes.len(),
+                });
+            }
+            let octet = bytes[idx as usize] & 0xFF;
+            frame.bind(&outputs[0], RtVal::Int(octet))
+        }
+        "eq_bytes" => {
+            require_arity(2, 1)?;
+            let a = eval_shared_bytes(frame, &inputs[0], op)?;
+            let b = eval_shared_bytes(frame, &inputs[1], op)?;
+            frame.bind(&outputs[0], RtVal::Bool(a == b))
+        }
+        "append_bytes" => {
+            require_arity(2, 1)?;
+            let (id, mut data) = eval_buf(frame, &inputs[0], op)?;
+            state.assert_buf_live(id, op)?;
+            let bytes = eval_shared_bytes(frame, &inputs[1], op)?;
+            data.extend(bytes);
+            frame.bind(&outputs[0], RtVal::Buf { id, data })
         }
         "add_int" | "sub_int" | "mul_int" | "div_int" => {
             require_arity(2, 1)?;
@@ -1255,6 +1543,22 @@ fn eval_buf(frame: &mut Frame, val: &LpvmVal, op: &str) -> Result<(u64, Vec<i64>
     }
 }
 
+fn eval_shared_bytes(frame: &mut Frame, val: &LpvmVal, op: &str) -> Result<Vec<i64>, EvalError> {
+    match frame.eval_val(val)? {
+        RtVal::Shared(inner) => match *inner {
+            RtVal::Bytes(data) => Ok(data),
+            other => Err(EvalError::TypeMismatch {
+                proc_name: frame.proc_name.clone(),
+                detail: format!("`{op}` expected `!Bytes`, got `Shared({other:?})`"),
+            }),
+        },
+        other => Err(EvalError::TypeMismatch {
+            proc_name: frame.proc_name.clone(),
+            detail: format!("`{op}` expected `!Bytes`, got `{other:?}`"),
+        }),
+    }
+}
+
 fn eval_handle(frame: &mut Frame, val: &LpvmVal, op: &str) -> Result<(u64, String), EvalError> {
     match frame.eval_val(val)? {
         RtVal::Handle { id, label } => Ok((id, label)),
@@ -1285,7 +1589,9 @@ fn eval_zipper(frame: &mut Frame, val: &LpvmVal, op: &str) -> Result<ZipVal, Eva
     }
 }
 
-fn val_matches_type(val: &RtVal, ty: &PlainType) -> bool {
+/// Checks whether a runtime [`RtVal`] inhabits the ground [`PlainType`] `ty`
+/// (rejecting any `Shared` wrapper around a linear resource per `specs/007` §2.3).
+pub fn val_matches_type(val: &RtVal, ty: &PlainType) -> bool {
     match (val, ty) {
         (RtVal::Int(_), PlainType::Scalar(ScalarType::Int)) => true,
         (RtVal::Bool(_), PlainType::Scalar(ScalarType::Bool)) => true,
@@ -1300,7 +1606,9 @@ fn val_matches_type(val: &RtVal, ty: &PlainType) -> bool {
         (RtVal::Inr(Some(v)), PlainType::Sum(_, rt)) => {
             !rt.is_unit_erased() && val_matches_type(v, rt)
         }
-        (RtVal::Shared(inner), PlainType::Shared(inner_ty)) => val_matches_type(inner, inner_ty),
+        (RtVal::Shared(inner), PlainType::Shared(inner_ty)) => {
+            extract_capabilities(inner).is_empty() && val_matches_type(inner, inner_ty)
+        }
         (RtVal::Bytes(_), PlainType::Resource(name)) => name == "Bytes",
         (RtVal::Buf { .. }, PlainType::Resource(name)) => name == "Buf",
         (RtVal::Handle { .. }, res_ty) if is_handle_resource(res_ty) => true,

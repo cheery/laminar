@@ -12,14 +12,6 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Ready
 
-### C-018: Implement `laminar-lpvm` `!Bytes` builtins, capability-safe `HostRegistry`, and linear ledger checks
-
-- **depends_on**: C-015, C-016
-- **owns**: crates/laminar-lpvm/
-- **because**: Adds `const_bytes`/`len_bytes`/`get_byte`/`eq_bytes`/`append_bytes` (`specs/006-byte-literals.md` §3) plus `HostCallCtx` capability handles (`HostBuf`, `OwnedBuf`, `OwnedHandle`) and Layer-2 `E-FFI-LINEAR-VIOLATION` boundary verification (`specs/007-host-ffi.md` §2).
-- **postcondition**: `laminar-lpvm` verifies and evaluates all new `!Bytes` primitives and catches dropped, aliased, or forged linear capabilities across host calls.
-- **verify**: `cargo test --offline -p laminar-lpvm`
-
 ### C-019: Implement `laminar-pipeline` host link validation, `ReactorSim::try_push_physical`, and fix `BUG-005`
 
 - **depends_on**: C-016, C-017, C-018
@@ -46,6 +38,7 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Done
 
+- `C-018`: Implement `crates/laminar-lpvm/` `!Bytes` builtins (`const_bytes`, `len_bytes`, `get_byte`, `eq_bytes`, `append_bytes`), capability-safe `HostRegistry` & `HostCallCtx`, and Layer-2 `E-FFI-LINEAR-VIOLATION` checks (`16/16` tests, `2026-12-06`).
 - `C-017`: Implement `crates/laminar-reactor/` bounded `physical action` `capacity` (`DEFAULT_PHYSICAL_CAPACITY`), `E-REACTOR-INVALID-CAPACITY`, `E-REACTOR-PHYSICAL-SCHEDULE`, `PushOutcome`, and `clamp_physical_floor` (`25/25` tests, `2026-12-06`).
 - `C-016`: Implement `LpvmVal::Bytes`, `λ_F⁰` `T-Bytes` typing & `const_bytes` lowering, and `Oct_≠` `!Bytes` length seeding + 3-measure `append_bytes` projection across `laminar-{core,flow,verify}` (`60/60` tests, `2026-12-06`).
 - `C-015`: Specify capability-safe safe-Rust host FFI bindings (`HostRegistry`, `HostCallCtx`, `Extern-Effect-Default`) and bounded `physical action` ingress (`PushOutcome`, `ShutdownMode`) in `specs/007-host-ffi.md` (`2026-12-06`).

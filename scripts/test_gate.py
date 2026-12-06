@@ -99,14 +99,55 @@ class GateSuiteTests(unittest.TestCase):
         self.assertEqual(len(g03), 2)
 
     def test_g04_enforces_dag_single_piece_flow_and_fixed_bug_regression_proof(self) -> None:
-        frontier = [cid for cid, _, _, _ in compute_ready_frontier(self.root)]
-        self.assertEqual(frontier, ["C-013", "C-014", "C-015"])
+        live_frontier = compute_ready_frontier(self.root)
+        self.assertTrue(all(owns for _, _, _, owns in live_frontier))
 
         board = self.root / "BOARD.md"
+        # Seed a self-contained DAG fixture so frontier assertions stay wave-independent:
+        # keep all card IDs referenced in JOURNAL.md under `## Done` so G05 stays clean.
+        existing_done: list[str] = []
+        for ln in board.read_text(encoding="utf-8").splitlines():
+            s = ln.strip()
+            if s.startswith("- `C-"):
+                existing_done.append(s)
+            elif s.startswith("### C-"):
+                cid = s.split(":", 1)[0].replace("### ", "").strip()
+                existing_done.append(f"- `{cid}`: fixture stub.")
+        board.write_text(
+            "# Work Board\n\n"
+            "## Escalations\n\n_None._\n\n"
+            "## Active\n\n_Empty (WIP 0/1)._\n\n"
+            "## Ready\n\n"
+            "### C-090: Ready track A\n"
+            "- **depends_on**: C-000\n"
+            "- **owns**: crates/laminar-alpha/\n"
+            "- **because**: x\n"
+            "- **postcondition**: y\n"
+            "- **verify**: `./gate`\n\n"
+            "### C-091: Ready track B\n"
+            "- **depends_on**: C-000\n"
+            "- **owns**: crates/laminar-beta/\n"
+            "- **because**: x\n"
+            "- **postcondition**: y\n"
+            "- **verify**: `./gate`\n\n"
+            "### C-092: Blocked downstream track\n"
+            "- **depends_on**: C-090, C-091\n"
+            "- **owns**: crates/laminar-alpha/\n"
+            "- **because**: x\n"
+            "- **postcondition**: y\n"
+            "- **verify**: `./gate`\n\n"
+            "## Done\n\n"
+            + "\n".join(existing_done)
+            + "\n",
+            encoding="utf-8",
+        )
+        frontier = [cid for cid, _, _, _ in compute_ready_frontier(self.root)]
+        self.assertEqual(frontier, ["C-090", "C-091"])
+
         board.write_text(
             board.read_text(encoding="utf-8").replace(
-                "## Active\n\n_Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch the disjoint ready frontier in parallel)._",
-                "## Active\n\n### C-099: Active task\n- **depends_on**: C-001\n- **owns**: crates/laminar-extra/\n- **because**: needed\n- **postcondition**: done\n- **verify**: `./gate`",
+                "## Active\n\n_Empty (WIP 0/1)._",
+                "## Active\n\n### C-099: Active task\n- **depends_on**: C-000\n- **owns**: crates/laminar-extra/\n- **because**: needed\n- **postcondition**: done\n- **verify**: `./gate`",
             ),
             encoding="utf-8",
         )
@@ -115,10 +156,10 @@ class GateSuiteTests(unittest.TestCase):
         # Pulling a blocked card to Active + introducing a cycle + overlapping parallel `owns` + WIP > 1 + premature fixed bug must all fail:
         board.write_text(
             board.read_text(encoding="utf-8")
-            .replace("- **depends_on**: C-001\n- **owns**: crates/laminar-extra/", "- **depends_on**: C-098\n- **owns**: crates/laminar-extra/")
+            .replace("- **depends_on**: C-000\n- **owns**: crates/laminar-extra/", "- **depends_on**: C-098\n- **owns**: crates/laminar-extra/")
             .replace(
                 "## Ready\n",
-                "## Ready\n\n### C-097: Conflicting parallel card\n- **depends_on**: C-012\n- **owns**: specs/005-module-imports.md\n- **because**: x\n- **postcondition**: y\n- **verify**: `./gate`\n\n"
+                "## Ready\n\n### C-097: Conflicting parallel card\n- **depends_on**: C-000\n- **owns**: crates/laminar-alpha/sub/\n- **because**: x\n- **postcondition**: y\n- **verify**: `./gate`\n\n"
                 "### C-098: Cyclic task\n- **depends_on**: C-099\n- **owns**: crates/laminar-cyc/\n- **because**: x\n- **postcondition**: y\n- **verify**: `./gate`\n",
             ),
             encoding="utf-8",

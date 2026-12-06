@@ -12,32 +12,59 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Ready
 
-### C-013: Specify multi-file `.lam` module imports and acyclic package graphs (`OQ-004-1`)
+### C-016: Implement `b"..." : !Bytes` IR, `λ_F⁰` `T-Bytes` typing, and `Oct_≠` length axioms
 
-- **depends_on**: C-011, C-012
-- **owns**: specs/005-module-imports.md
-- **because**: Extends self-contained `.lam` v0 files to explicit DAG module imports (`import "path.lam" exposing (...);`) while preserving `O(|decl|)` modular header lookup without ambient namespaces (`OQ-004-1`).
-- **postcondition**: Complete `005` specification with cycle-detection rules, span resolution across files, and worked positive/negative repair diagnostics.
-- **verify**: `./gate`
+- **depends_on**: C-014
+- **owns**: crates/laminar-core/, crates/laminar-flow/, crates/laminar-verify/
+- **because**: Mechanizes `LpvmVal::Bytes`, `const_bytes` lowering, `!Bytes` length seeding (`len(s_0) == k`), and 3-measure `append_bytes` projection (`specs/006-byte-literals.md` §2–§4).
+- **postcondition**: `laminar-core`, `laminar-flow`, and `laminar-verify` pass all `006` positive/negative typing, `Oct_≠` bounds, and `DCE-PureGoal` collapse tests.
+- **verify**: `cargo test --offline -p laminar-core -p laminar-flow -p laminar-verify`
 
-### C-014: Specify immutable byte-slice literals (`b"..." : !Bytes`) with static `Oct_≠` `len` axioms (`OQ-004-2`)
+### C-017: Implement bounded `physical action` `capacity` and static `A_P` scheduling rules
 
-- **depends_on**: C-011, C-012
-- **owns**: specs/006-byte-literals.md
-- **because**: Enables zero-copy protocol framing and header parsing with compile-time `len(lit) == k` measure axioms in `Oct_≠` (`OQ-004-2`).
-- **postcondition**: Complete `006` specification covering lexical escaping, `!Bytes` typing, `Oct_≠` length seeding, and worked positive/negative repair diagnostics.
-- **verify**: `./gate`
+- **depends_on**: C-015
+- **owns**: crates/laminar-reactor/
+- **because**: Enforces `capacity >= 1` on `physical action`s (`E-REACTOR-INVALID-CAPACITY`), forbids internal `schedule(~p, ...)` on `A_P` (`E-REACTOR-PHYSICAL-SCHEDULE`), and refines `EventQueue::try_push_physical` policies (`specs/007-host-ffi.md` §3–§4).
+- **postcondition**: `laminar-reactor` passes all `007` static ownership/capacity rejections and bounded `EventQueue` physical ingress unit tests.
+- **verify**: `cargo test --offline -p laminar-reactor`
 
-### C-015: Specify capability-safe host FFI bindings and bounded `physical action` ingress (`OQ-004-3`)
+### C-018: Implement `laminar-lpvm` `!Bytes` builtins, capability-safe `HostRegistry`, and linear ledger checks
 
-- **depends_on**: C-010, C-012
-- **owns**: specs/007-host-ffi.md
-- **because**: Connects `extern proc` declarations and linear `physical action` queues (`try_push_physical`) to host Rust callbacks without violating `Buf / Buf` single-consumer linearity (`OQ-004-3`).
-- **postcondition**: Complete `007` specification defining the safe Rust host registration contract, backpressure return semantics, and worked positive/negative repair diagnostics.
-- **verify**: `./gate`
+- **depends_on**: C-015, C-016
+- **owns**: crates/laminar-lpvm/
+- **because**: Adds `const_bytes`/`len_bytes`/`get_byte`/`eq_bytes`/`append_bytes` (`specs/006-byte-literals.md` §3) plus `HostCallCtx` capability handles (`HostBuf`, `OwnedBuf`, `OwnedHandle`) and Layer-2 `E-FFI-LINEAR-VIOLATION` boundary verification (`specs/007-host-ffi.md` §2).
+- **postcondition**: `laminar-lpvm` verifies and evaluates all new `!Bytes` primitives and catches dropped, aliased, or forged linear capabilities across host calls.
+- **verify**: `cargo test --offline -p laminar-lpvm`
+
+### C-019: Implement `laminar-pipeline` host link validation, `ReactorSim::try_push_physical`, and fix `BUG-005`
+
+- **depends_on**: C-016, C-017, C-018
+- **owns**: crates/laminar-pipeline/
+- **because**: Connects `Extern-Effect-Default` (`BUG-005`), `validate_host_bindings` (`E-FFI-*`), lossless `PushOutcome<T>` backpressure, `g_floor` monotonic tag clamping, and `ShutdownMode` drainage (`OQ-002-1`) end to end (`specs/006-byte-literals.md` & `specs/007-host-ffi.md`).
+- **postcondition**: `laminar-pipeline` passes `POS-01`–`POS-03` and `NEG-01`–`NEG-03` from `specs/007-host-ffi.md` and closes `BUG-005` with a regression test.
+- **verify**: `cargo test --offline -p laminar-pipeline`
+
+### C-020: Implement `laminar-syntax` multi-file DAG loader (`G_mod`), `b"..."` lexer, and `capacity` parser
+
+- **depends_on**: C-013, C-019
+- **owns**: crates/laminar-syntax/
+- **because**: Extends `.lam` Stage 1 with `import "..." exposing (...);` 3-color DFS loading and `slug(stem)__name` linking (`specs/005-module-imports.md`), `ByteLit` escapes (`E-LEX-*`, `specs/006-byte-literals.md` §1), and contextual `ActionAttr` `capacity` (`specs/007-host-ffi.md` §3.1).
+- **postcondition**: `laminar-syntax` passes all `POS-*` and `NEG-*` surface tests across `specs/005-module-imports.md`, `specs/006-byte-literals.md`, and `specs/007-host-ffi.md`.
+- **verify**: `cargo test --offline -p laminar-syntax`
+
+### C-021: Implement `laminar-cli` `--package-root` multi-file driver and `--arg b"..."` byte-slice I/O
+
+- **depends_on**: C-013, C-014, C-015, C-020
+- **owns**: crates/laminar-cli/
+- **because**: Exposes `--package-root <dir>` confinement (`specs/005-module-imports.md` §2.1), `--arg 'b"..."'` literal decoding/formatting (`specs/006-byte-literals.md` §3.2), and `E-FFI-UNBOUND-EXTERN` CLI reporting (`specs/007-host-ffi.md` `NEG-01`) in the `laminar` executable.
+- **postcondition**: `laminar-cli` passes end-to-end binary and library tests for multi-file packages, byte-literal CLI runs, and host-unbound rejections with deterministic exit codes `0`/`1`/`2`.
+- **verify**: `cargo test --offline -p laminar-cli`
 
 ## Done
 
+- `C-015`: Specify capability-safe safe-Rust host FFI bindings (`HostRegistry`, `HostCallCtx`, `Extern-Effect-Default`) and bounded `physical action` ingress (`PushOutcome`, `ShutdownMode`) in `specs/007-host-ffi.md` (`2026-12-06`).
+- `C-014`: Specify immutable byte-slice literals (`b"..." : !Bytes`), companion `!Bytes` primitives, and static `Oct_≠` `len` seeding in `specs/006-byte-literals.md` (`2026-12-06`).
+- `C-013`: Specify multi-file `.lam` module imports (`import "..." exposing (...);`), `package_root`-confined 3-color DFS DAGs (`G_mod`), and prefix-free symbol linking in `specs/005-module-imports.md` (`2026-12-06`).
 - `C-012`: Implement `crates/laminar-cli/` `laminar` executable (`check`, `verify`, `emit-lpvm`, `run`) with `--diagnostics=text|json` and deterministic exit codes `0`/`1`/`2` (`4/4` unit + binary e2e tests, `2026-12-05`).
 - `C-011`: Implement `crates/laminar-syntax/` UTF-8 `.lam` lexer, `LL(1)` recursive-descent parser, and Flow/Reactor/Invariant elaborator (`8/8` tests, `2026-12-05`).
 

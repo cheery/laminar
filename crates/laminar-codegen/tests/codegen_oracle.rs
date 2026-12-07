@@ -4198,3 +4198,1710 @@ int main(void) {
     assert_eq!(run_mark.exit_code, 1);
     assert!(run_mark.stderr.contains("LAMINAR RUNTIME TRAP [epoch_reentrant]"));
 }
+
+#[test]
+fn spec_016_pos_01_wrapping_i64_edge_cases_and_hash_mixer_zero_checked_helpers() {
+    // `specs/016-wrapping-compact-tco.md` §1 & POS-01:
+    // - Both `PrimOp` and non-shadowed `Call` dispatch for `wrapping_{add,sub,mul}_i64`.
+    // - `CodegenExtern` declarations for built-ins emit zero `extern` prototypes.
+    // - Unconditional branch-free `uint64_t` lowering even with EMPTY `OverflowSafeSet`,
+    //   while standard `add_int` in a sibling proc still uses `lam_add_i64_checked`.
+    // - Boundary identities (`INT64_MAX + 1`, `INT64_MIN - 1`, `INT64_MIN * -1`, `0 - INT64_MIN`,
+    //   `2^62 * 2`) and FNV-1a hash mixer kernel verified bit-for-bit under
+    //   `cc -std=c99 -Wall -Wextra -Werror -pedantic -O2`.
+    let bytes = PlainType::shared(PlainType::resource("Bytes"));
+    let sp = Span::point("wrapping_hash_kernel.lam", 1, 1);
+
+    let externs = vec![
+        CodegenExtern {
+            name: "wrapping_add_i64".into(),
+            inputs: vec![PlainType::int(), PlainType::int()],
+            outputs: vec![PlainType::int()],
+            span: sp.clone(),
+        },
+        CodegenExtern {
+            name: "wrapping_sub_i64".into(),
+            inputs: vec![PlainType::int(), PlainType::int()],
+            outputs: vec![PlainType::int()],
+            span: sp.clone(),
+        },
+        CodegenExtern {
+            name: "wrapping_mul_i64".into(),
+            inputs: vec![PlainType::int(), PlainType::int()],
+            outputs: vec![PlainType::int()],
+            span: sp,
+        },
+    ];
+
+    // Direct `Call` + `PrimOp` boundary wrapper procs.
+    let w_add = LpvmProc::new(
+        "w_add",
+        vec![
+            TypedReg::new("a_0", PlainType::int()),
+            TypedReg::new("b_0", PlainType::int()),
+        ],
+        vec![TypedReg::new("out_0", PlainType::int())],
+        LpvmBody::done(vec![LpvmGoal::Call {
+            callee: "wrapping_add_i64".into(),
+            inputs: vec![LpvmVal::reg("a_0"), LpvmVal::reg("b_0")],
+            outputs: vec![TypedReg::new("out_0", PlainType::int())],
+        }]),
+    );
+    let w_sub = LpvmProc::new(
+        "w_sub",
+        vec![
+            TypedReg::new("a_0", PlainType::int()),
+            TypedReg::new("b_0", PlainType::int()),
+        ],
+        vec![TypedReg::new("out_0", PlainType::int())],
+        LpvmBody::done(vec![LpvmGoal::PrimOp {
+            op: "wrapping_sub_i64".into(),
+            inputs: vec![LpvmVal::reg("a_0"), LpvmVal::reg("b_0")],
+            outputs: vec![TypedReg::new("out_0", PlainType::int())],
+        }]),
+    );
+    let w_mul = LpvmProc::new(
+        "w_mul",
+        vec![
+            TypedReg::new("a_0", PlainType::int()),
+            TypedReg::new("b_0", PlainType::int()),
+        ],
+        vec![TypedReg::new("out_0", PlainType::int())],
+        LpvmBody::done(vec![LpvmGoal::Call {
+            callee: "wrapping_mul_i64".into(),
+            inputs: vec![LpvmVal::reg("a_0"), LpvmVal::reg("b_0")],
+            outputs: vec![TypedReg::new("out_0", PlainType::int())],
+        }]),
+    );
+
+    // Literal `INT64_MIN` / `INT64_MAX` boundary folding kernel.
+    let wrap_max_plus_one = LpvmProc::new(
+        "wrap_max_plus_one",
+        vec![],
+        vec![TypedReg::new("out_0", PlainType::int())],
+        LpvmBody::done(vec![LpvmGoal::PrimOp {
+            op: "wrapping_add_i64".into(),
+            inputs: vec![LpvmVal::IntLit(i64::MAX), LpvmVal::IntLit(1)],
+            outputs: vec![TypedReg::new("out_0", PlainType::int())],
+        }]),
+    );
+
+    // Spec 016 POS-01 `mix_loop` + `hash_bytes`.
+    let mix_loop = LpvmProc::new(
+        "mix_loop",
+        vec![
+            TypedReg::new("pkt_0", bytes.clone()),
+            TypedReg::new("idx_0", PlainType::int()),
+            TypedReg::new("acc_0", PlainType::int()),
+        ],
+        vec![TypedReg::new("out_0", PlainType::int())],
+        LpvmBody::switch_cmp(
+            vec![LpvmGoal::Call {
+                callee: "len_bytes".into(),
+                inputs: vec![LpvmVal::reg("pkt_0")],
+                outputs: vec![TypedReg::new("n_0", PlainType::int())],
+            }],
+            CmpOp::Ge,
+            LpvmVal::reg("idx_0"),
+            LpvmVal::reg("n_0"),
+            LpvmBody::done(vec![LpvmGoal::PrimOp {
+                op: "copy_int".into(),
+                inputs: vec![LpvmVal::reg("acc_0")],
+                outputs: vec![TypedReg::new("out_0", PlainType::int())],
+            }]),
+            LpvmBody::done(vec![
+                LpvmGoal::Call {
+                    callee: "get_byte".into(),
+                    inputs: vec![LpvmVal::reg("pkt_0"), LpvmVal::reg("idx_0")],
+                    outputs: vec![TypedReg::new("byte_0", PlainType::int())],
+                },
+                LpvmGoal::Call {
+                    callee: "wrapping_add_i64".into(),
+                    inputs: vec![LpvmVal::reg("acc_0"), LpvmVal::reg("byte_0")],
+                    outputs: vec![TypedReg::new("s1_0", PlainType::int())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "wrapping_mul_i64".into(),
+                    inputs: vec![LpvmVal::reg("s1_0"), LpvmVal::IntLit(1_099_511_628_211)],
+                    outputs: vec![TypedReg::new("s2_0", PlainType::int())],
+                },
+                LpvmGoal::Call {
+                    callee: "wrapping_sub_i64".into(),
+                    inputs: vec![LpvmVal::reg("s2_0"), LpvmVal::IntLit(1)],
+                    outputs: vec![TypedReg::new("s3_0", PlainType::int())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "add_int".into(),
+                    inputs: vec![LpvmVal::reg("idx_0"), LpvmVal::IntLit(1)],
+                    outputs: vec![TypedReg::new("idx_1", PlainType::int())],
+                },
+                LpvmGoal::Call {
+                    callee: "mix_loop".into(),
+                    inputs: vec![
+                        LpvmVal::reg("pkt_0"),
+                        LpvmVal::reg("idx_1"),
+                        LpvmVal::reg("s3_0"),
+                    ],
+                    outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                },
+            ]),
+        ),
+    );
+
+    let hash_bytes = LpvmProc::new(
+        "hash_bytes",
+        vec![TypedReg::new("pkt_0", bytes)],
+        vec![TypedReg::new("out_0", PlainType::int())],
+        LpvmBody::done(vec![LpvmGoal::Call {
+            callee: "mix_loop".into(),
+            inputs: vec![
+                LpvmVal::reg("pkt_0"),
+                LpvmVal::IntLit(0),
+                LpvmVal::IntLit(-3_750_763_034_362_895_579),
+            ],
+            outputs: vec![TypedReg::new("out_0", PlainType::int())],
+        }]),
+    );
+
+    // Sibling checked add_int (unproven) to verify wrapping ops never leak into `is_arith_op`.
+    let checked_add = LpvmProc::new(
+        "checked_add",
+        vec![
+            TypedReg::new("a_0", PlainType::int()),
+            TypedReg::new("b_0", PlainType::int()),
+        ],
+        vec![TypedReg::new("out_0", PlainType::int())],
+        LpvmBody::done(vec![LpvmGoal::PrimOp {
+            op: "add_int".into(),
+            inputs: vec![LpvmVal::reg("a_0"), LpvmVal::reg("b_0")],
+            outputs: vec![TypedReg::new("out_0", PlainType::int())],
+        }]),
+    );
+
+    let module = LpvmModule {
+        procs: vec![
+            w_add,
+            w_sub,
+            w_mul,
+            wrap_max_plus_one,
+            mix_loop,
+            hash_bytes,
+            checked_add,
+        ],
+    };
+
+    // Only `idx_0 + 1` in `mix_loop` is marked safe; wrapping ops MUST NOT require OverflowSafeSet!
+    let mut safe = OverflowSafeSet::new();
+    safe.insert(("mix_loop".to_string(), vec![false], 4));
+
+    let lib_c = emit_c_module(
+        &module,
+        &externs,
+        &CodegenOptions {
+            overflow_safe: safe,
+            entry_mode: EntryMode::Library,
+        },
+    )
+    .expect("emit wrapping_i64 C99 library");
+
+    // Built-ins must NOT emit foreign `extern` prototypes.
+    assert!(!lib_c.contains("lam_ext_wrapping_add_i64"));
+    assert!(!lib_c.contains("lam_ext_wrapping_sub_i64"));
+    assert!(!lib_c.contains("lam_ext_wrapping_mul_i64"));
+
+    // Verify `w_add`, `w_sub`, `w_mul`, and `mix_loop` contain ZERO checked overflow helper calls.
+    let w_add_idx = lib_c
+        .find("int64_t lam_p_w_add(int64_t r_a_0, int64_t r_b_0) {")
+        .unwrap();
+    let checked_idx = lib_c
+        .find("int64_t lam_p_checked_add(int64_t r_a_0, int64_t r_b_0) {")
+        .unwrap();
+    let wrapping_region = &lib_c[w_add_idx..checked_idx];
+    assert!(!wrapping_region.contains("lam_add_i64_checked"));
+    assert!(!wrapping_region.contains("lam_sub_i64_checked"));
+    assert!(!wrapping_region.contains("lam_mul_i64_checked"));
+    assert!(wrapping_region.contains("(int64_t)((uint64_t)(r_a_0) + (uint64_t)(r_b_0))"));
+    assert!(wrapping_region.contains("(int64_t)((uint64_t)(r_a_0) - (uint64_t)(r_b_0))"));
+    assert!(wrapping_region.contains("(int64_t)((uint64_t)(r_a_0) * (uint64_t)(r_b_0))"));
+    // Meanwhile `checked_add` still emits `lam_add_i64_checked`.
+    assert!(lib_c[checked_idx..].contains("lam_add_i64_checked"));
+
+    // Compute exact reference FNV-style hash in Rust.
+    let rust_hash = |data: &[u8]| -> i64 {
+        let mut acc: i64 = -3_750_763_034_362_895_579;
+        for &b in data {
+            let s1 = acc.wrapping_add(i64::from(b));
+            let s2 = s1.wrapping_mul(1_099_511_628_211);
+            acc = s2.wrapping_sub(1);
+        }
+        acc
+    };
+    let expected_lam = rust_hash(b"LAM");
+    let expected_long = rust_hash(b"Laminar-Horizon-6-Wrapping-Hash!");
+
+    let host_c = format!(
+        r#"{lib_c}
+int main(void) {{
+    if (lam_p_w_add(INT64_MAX, INT64_C(1)) != INT64_MIN) {{ return 10; }}
+    if (lam_p_w_add(INT64_MIN, INT64_C(-1)) != INT64_MAX) {{ return 11; }}
+    if (lam_p_w_sub(INT64_MIN, INT64_C(1)) != INT64_MAX) {{ return 12; }}
+    if (lam_p_w_sub(INT64_C(0), INT64_MIN) != INT64_MIN) {{ return 13; }}
+    if (lam_p_w_mul(INT64_MIN, INT64_C(-1)) != INT64_MIN) {{ return 14; }}
+    if (lam_p_w_mul(INT64_C(4611686018427387904), INT64_C(2)) != INT64_MIN) {{ return 15; }}
+    if (lam_p_wrap_max_plus_one() != INT64_MIN) {{ return 16; }}
+
+    static const int64_t k_lam[3] = {{ 76, 65, 77 }};
+    if (lam_p_hash_bytes(lam_bytes_from_static(k_lam, 3)) != INT64_C({expected_lam})) {{
+        return 17;
+    }}
+    static const int64_t k_long[32] = {{
+        76, 97, 109, 105, 110, 97, 114, 45,
+        72, 111, 114, 105, 122, 111, 110, 45,
+        54, 45, 87, 114, 97, 112, 112, 105,
+        110, 103, 45, 72, 97, 115, 104, 33
+    }};
+    if (lam_p_hash_bytes(lam_bytes_from_static(k_long, 32)) != INT64_C({expected_long})) {{
+        return 18;
+    }}
+    return 0;
+}}
+"#
+    );
+    let run = compile_and_run_c99("spec016_pos01_wrapping", &[("main.c", &host_c)]);
+    assert_eq!(
+        run.exit_code, 0,
+        "wrapping_i64 C99 check failed with code {}, stderr: {}",
+        run.exit_code, run.stderr
+    );
+    assert!(run.stderr.is_empty());
+}
+
+#[test]
+fn spec_016_pos_02_compact_bytes_lowering_and_2000_step_bounded_slab_reclamation() {
+    // `specs/016-wrapping-compact-tco.md` §2 & POS-02 (`CompactHeaderCache`):
+    // - Direct lowering of `compact_bytes` (both `PrimOp` and `Call`) to `lam_bytes_compact`,
+    //   with zero `extern` prototype emitted when declared in `CodegenExtern`.
+    // - 2,000-step superdense reactor allocating a 1024-word (8192-byte) dynamic slab each tag,
+    //   slicing a 2-word (16-byte) header, calling `compact_bytes`, and storing `(n, compact)`
+    //   in persistent state: proves old 8192-byte slabs are reclaimed every tag so `live_slabs == 1`,
+    //   `live_words == 2`, `live_bytes == 16`, `peak_slabs <= 3`, `peak_bytes <= 8224`.
+    let buf = PlainType::resource("Buf");
+    let bytes = PlainType::shared(PlainType::resource("Bytes"));
+    let st_ty = PlainType::tensor(PlainType::int(), bytes.clone());
+    let sum_1_1 = PlainType::sum(PlainType::unit(), PlainType::unit());
+    let act_list = PlainType::resource("List(Int)");
+    let sp = Span::point("compact_header_cache.lam", 1, 1);
+
+    let externs = vec![CodegenExtern {
+        name: "compact_bytes".into(),
+        inputs: vec![bytes.clone()],
+        outputs: vec![bytes.clone()],
+        span: sp,
+    }];
+
+    // Self-TCO helper `fill_words(b_0, rem_0 ; b_out)` appending `rem_0` words to `b_0`.
+    let fill_words = LpvmProc::new(
+        "fill_words",
+        vec![
+            TypedReg::new("b_0", buf.clone()),
+            TypedReg::new("rem_0", PlainType::int()),
+        ],
+        vec![TypedReg::new("b_out", buf.clone())],
+        LpvmBody::switch_cmp(
+            vec![],
+            CmpOp::Eq,
+            LpvmVal::reg("rem_0"),
+            LpvmVal::IntLit(0),
+            LpvmBody::done(vec![LpvmGoal::Call {
+                callee: "id_buf".into(),
+                inputs: vec![LpvmVal::reg("b_0")],
+                outputs: vec![TypedReg::new("b_out", buf.clone())],
+            }]),
+            LpvmBody::done(vec![
+                LpvmGoal::Call {
+                    callee: "append_int".into(),
+                    inputs: vec![LpvmVal::reg("b_0"), LpvmVal::reg("rem_0")],
+                    outputs: vec![TypedReg::new("b_1", buf.clone())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "sub_int".into(),
+                    inputs: vec![LpvmVal::reg("rem_0"), LpvmVal::IntLit(1)],
+                    outputs: vec![TypedReg::new("rem_1", PlainType::int())],
+                },
+                LpvmGoal::Call {
+                    callee: "fill_words".into(),
+                    inputs: vec![LpvmVal::reg("b_1"), LpvmVal::reg("rem_1")],
+                    outputs: vec![TypedReg::new("b_out", buf.clone())],
+                },
+            ]),
+        ),
+    );
+    let id_buf = LpvmProc::new(
+        "id_buf",
+        vec![TypedReg::new("b_0", buf.clone())],
+        vec![TypedReg::new("b_0", buf.clone())],
+        LpvmBody::done(vec![]),
+    );
+    let id_q = LpvmProc::new(
+        "id_q",
+        vec![TypedReg::new("q_0", act_list.clone())],
+        vec![TypedReg::new("q_0", act_list.clone())],
+        LpvmBody::done(vec![]),
+    );
+
+    // Extra proc exercising `PrimOp("compact_bytes")` on immediate literal `b"LAM\x01"`.
+    let compact_lit = LpvmProc::new(
+        "compact_lit",
+        vec![],
+        vec![TypedReg::new("out_0", bytes.clone())],
+        LpvmBody::done(vec![LpvmGoal::PrimOp {
+            op: "compact_bytes".into(),
+            inputs: vec![LpvmVal::bytes(b"LAM\x01".to_vec())],
+            outputs: vec![TypedReg::new("out_0", bytes.clone())],
+        }]),
+    );
+
+    // Reactor step proc for 2,000-step CompactHeaderCache (1 startup + 1,999 ticks).
+    let step_proc = LpvmProc::new(
+        "step_tag_CompactHeaderCache",
+        vec![
+            TypedReg::new("st_0", st_ty.clone()),
+            TypedReg::new("startup_in", sum_1_1.clone()),
+            TypedReg::new("tick_in", sum_1_1.clone()),
+            TypedReg::new("q_tick_0", act_list.clone()),
+        ],
+        vec![
+            TypedReg::new("st_out", st_ty.clone()),
+            TypedReg::new("q_tick_out", act_list.clone()),
+        ],
+        LpvmBody::switch_cmp(
+            vec![LpvmGoal::InspectTag {
+                sum_in: "startup_in".into(),
+                tag_out: TypedReg::new("st_tag", PlainType::int()),
+                sum_out: TypedReg::new("startup_1", sum_1_1.clone()),
+            }],
+            CmpOp::Ne,
+            LpvmVal::reg("st_tag"),
+            LpvmVal::IntLit(0),
+            // Step 0 (`startup`): schedule tick, keep initial `(0, b"")`.
+            LpvmBody::done(vec![
+                LpvmGoal::UnpackInr {
+                    sum_in: "startup_1".into(),
+                    out: None,
+                },
+                LpvmGoal::UnpackInl {
+                    sum_in: "tick_in".into(),
+                    out: None,
+                },
+                LpvmGoal::UnpackPair {
+                    pair_in: "st_0".into(),
+                    left_out: TypedReg::new("n_init", PlainType::int()),
+                    right_out: TypedReg::new("_b_init", bytes.clone()),
+                },
+                LpvmGoal::PrimOp {
+                    op: "const_bytes".into(),
+                    inputs: vec![LpvmVal::bytes(Vec::new())],
+                    outputs: vec![TypedReg::new("empty_b", bytes.clone())],
+                },
+                LpvmGoal::PackPair {
+                    left: LpvmVal::reg("n_init"),
+                    right: LpvmVal::reg("empty_b"),
+                    pair_out: TypedReg::new("st_out", st_ty.clone()),
+                },
+                LpvmGoal::PrimOp {
+                    op: "pack_cons".into(),
+                    inputs: vec![LpvmVal::IntLit(0), LpvmVal::reg("q_tick_0")],
+                    outputs: vec![TypedReg::new("q_tick_out", act_list.clone())],
+                },
+            ]),
+            // Tick steps: build 1024-word slab, slice 2 words, compact via `compact_bytes`.
+            LpvmBody::switch_cmp(
+                vec![
+                    LpvmGoal::UnpackInl {
+                        sum_in: "startup_1".into(),
+                        out: None,
+                    },
+                    LpvmGoal::UnpackInr {
+                        sum_in: "tick_in".into(),
+                        out: None,
+                    },
+                    LpvmGoal::UnpackPair {
+                        pair_in: "st_0".into(),
+                        left_out: TypedReg::new("n_0", PlainType::int()),
+                        right_out: TypedReg::new("_prev", bytes.clone()),
+                    },
+                    LpvmGoal::Call {
+                        callee: "alloc_buf".into(),
+                        inputs: vec![],
+                        outputs: vec![TypedReg::new("b_0", buf.clone())],
+                    },
+                    LpvmGoal::Call {
+                        callee: "fill_words".into(),
+                        inputs: vec![LpvmVal::reg("b_0"), LpvmVal::IntLit(1024)],
+                        outputs: vec![TypedReg::new("b_full", buf)],
+                    },
+                    LpvmGoal::Call {
+                        callee: "freeze_buf".into(),
+                        inputs: vec![LpvmVal::reg("b_full")],
+                        outputs: vec![TypedReg::new("big_0", bytes.clone())],
+                    },
+                    LpvmGoal::Call {
+                        callee: "slice_bytes".into(),
+                        inputs: vec![LpvmVal::reg("big_0"), LpvmVal::IntLit(0), LpvmVal::IntLit(2)],
+                        outputs: vec![TypedReg::new("hdr_0", bytes.clone())],
+                    },
+                    LpvmGoal::Call {
+                        callee: "compact_bytes".into(),
+                        inputs: vec![LpvmVal::reg("hdr_0")],
+                        outputs: vec![TypedReg::new("compact_0", bytes.clone())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "add_int".into(),
+                        inputs: vec![LpvmVal::reg("n_0"), LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("n_1", PlainType::int())],
+                    },
+                    LpvmGoal::PackPair {
+                        left: LpvmVal::reg("n_1"),
+                        right: LpvmVal::reg("compact_0"),
+                        pair_out: TypedReg::new("st_out", st_ty.clone()),
+                    },
+                ],
+                CmpOp::Lt,
+                LpvmVal::reg("n_0"),
+                LpvmVal::IntLit(1998),
+                LpvmBody::done(vec![LpvmGoal::PrimOp {
+                    op: "pack_cons".into(),
+                    inputs: vec![LpvmVal::IntLit(0), LpvmVal::reg("q_tick_0")],
+                    outputs: vec![TypedReg::new("q_tick_out", act_list.clone())],
+                }]),
+                LpvmBody::done(vec![LpvmGoal::Call {
+                    callee: "id_q".into(),
+                    inputs: vec![LpvmVal::reg("q_tick_0")],
+                    outputs: vec![TypedReg::new("q_tick_out", act_list)],
+                }]),
+            ),
+        ),
+    );
+
+    let module = LpvmModule {
+        procs: vec![id_buf, id_q, fill_words, compact_lit, step_proc],
+    };
+
+    let harness = ReactorHarnessSpec {
+        step_proc_name: "step_tag_CompactHeaderCache".into(),
+        state_slots: vec![ReactorStateSlotSpec {
+            qualified_name: "cached".into(),
+            ty: st_ty,
+            initial: Some(CInitVal::Pair(
+                Box::new(CInitVal::Int(0)),
+                Box::new(CInitVal::Bytes(Vec::new())),
+            )),
+            constructed_at_startup: false,
+        }],
+        constructive_startups: vec![],
+        destructive_shutdowns: vec![],
+        uses_startup_trig: true,
+        uses_shutdown_trig: false,
+        triggered_actions: vec![ReactorActionSpec {
+            qualified_name: "tick".into(),
+            payload_ty: PlainType::unit(),
+            min_delay: 1,
+            min_spacing: 0,
+            policy: CSpacingPolicy::Defer,
+        }],
+        scheduled_actions: vec![ReactorActionSpec {
+            qualified_name: "tick".into(),
+            payload_ty: PlainType::unit(),
+            min_delay: 1,
+            min_spacing: 0,
+            policy: CSpacingPolicy::Defer,
+        }],
+        root_inputs: vec![],
+        root_outputs: vec![],
+    };
+
+    let mut safe = OverflowSafeSet::new();
+    safe.insert(("fill_words".to_string(), vec![false], 1));
+    safe.insert(("step_tag_CompactHeaderCache".to_string(), vec![false], 8));
+
+    let c_src = emit_c_module(
+        &module,
+        &externs,
+        &CodegenOptions {
+            overflow_safe: safe,
+            entry_mode: EntryMode::ReactorSteps {
+                reactor: "CompactHeaderCache".into(),
+                steps: 2000,
+                harness: Box::new(harness),
+            },
+        },
+    )
+    .expect("emit CompactHeaderCache C99");
+
+    assert!(!c_src.contains("lam_ext_compact_bytes"));
+    assert!(
+        c_src.contains("lam_bytes_t r_compact_0 = lam_bytes_compact(r_hdr_0);"),
+        "expected direct lam_bytes_compact lowering"
+    );
+
+    // 1. Default run: clean stdout and empty stderr.
+    let default_run = compile_and_run_c99("spec016_pos02_compact_default", &[("main.c", &c_src)]);
+    assert_eq!(default_run.exit_code, 0, "stderr: {}", default_run.stderr);
+    assert!(default_run.stderr.is_empty());
+    assert_eq!(
+        default_run.stdout,
+        concat!(
+            "OK: CompactHeaderCache completed 2000 tag step(s) through (1999, 0)\n",
+            "  state cached = (1999, !bytes[1024, 1023])\n",
+            "  live_bufs = 0, leaked = 0\n"
+        )
+    );
+
+    // 2. Traced run (`LAMINAR_TRACE_EPOCHS=1`): exact 16-byte steady-state retention.
+    let traced_run = compile_and_run_c99_with_env(
+        "spec016_pos02_compact_traced",
+        &[("main.c", &c_src)],
+        &[("LAMINAR_TRACE_EPOCHS", "1")],
+    );
+    assert_eq!(traced_run.exit_code, 0, "stderr: {}", traced_run.stderr);
+    assert_eq!(traced_run.stdout, default_run.stdout);
+    let stats = parse_epoch_trace_stats(&traced_run.stderr);
+    assert_eq!(stats.sweeps, 2000);
+    assert_eq!(stats.live_slabs, 1);
+    assert_eq!(stats.live_words, 2);
+    assert_eq!(stats.live_bytes, 16);
+    assert!(
+        stats.peak_slabs <= 3,
+        "expected bounded peak_slabs <= 3, got {}",
+        stats.peak_slabs
+    );
+    assert!(
+        stats.peak_bytes <= 8224,
+        "expected bounded peak_bytes <= 8224, got {}",
+        stats.peak_bytes
+    );
+    assert_eq!(stats.total_alloc, 3998);
+    assert_eq!(stats.total_freed, 3997);
+}
+
+#[test]
+fn spec_016_pos_03_mutual_tco_3node_scc_300k_hops_and_linear_buf_ping_pong() {
+    // `specs/016-wrapping-compact-tco.md` §3 & POS-03 (`mutual_tco_fsm.lam`):
+    // - SCC 0 (`|C| = 3`, `n_out = 1`): `state_a -> state_b -> state_c -> state_a` with
+    //   `wrapping_add_i64` + `sub_int`, executing 300,000 mutual hops in O(1) C stack depth.
+    // - SCC 1 (`|C| = 2`, `n_out = 2`): linear `Buf`-threading `ping_buf <-> pong_buf` with
+    //   shared `lam_tco_ret_1_t`, differential parity against `laminar-lpvm`, and 100,000-hop
+    //   O(1) C stack run with zero refcounting (`live_bufs = 1, frozen_bufs = 0, freed_bufs = 0`).
+    let buf = PlainType::resource("Buf");
+
+    let make_fsm_state = |name: &str, next: &str, delta: i64| -> LpvmProc {
+        LpvmProc::new(
+            name,
+            vec![
+                TypedReg::new("n_0", PlainType::int()),
+                TypedReg::new("acc_0", PlainType::int()),
+            ],
+            vec![TypedReg::new("out_0", PlainType::int())],
+            LpvmBody::switch_cmp(
+                vec![],
+                CmpOp::Eq,
+                LpvmVal::reg("n_0"),
+                LpvmVal::IntLit(0),
+                LpvmBody::done(vec![LpvmGoal::PrimOp {
+                    op: "copy_int".into(),
+                    inputs: vec![LpvmVal::reg("acc_0")],
+                    outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                }]),
+                LpvmBody::done(vec![
+                    LpvmGoal::PrimOp {
+                        op: "sub_int".into(),
+                        inputs: vec![LpvmVal::reg("n_0"), LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("n_1", PlainType::int())],
+                    },
+                    LpvmGoal::Call {
+                        callee: "wrapping_add_i64".into(),
+                        inputs: vec![LpvmVal::reg("acc_0"), LpvmVal::IntLit(delta)],
+                        outputs: vec![TypedReg::new("acc_1", PlainType::int())],
+                    },
+                    LpvmGoal::Call {
+                        callee: next.into(),
+                        inputs: vec![LpvmVal::reg("n_1"), LpvmVal::reg("acc_1")],
+                        outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                    },
+                ]),
+            ),
+        )
+    };
+
+    let state_a = make_fsm_state("state_a", "state_b", 3);
+    let state_b = make_fsm_state("state_b", "state_c", 5);
+    let state_c = make_fsm_state("state_c", "state_a", 7);
+
+    let id_buf = LpvmProc::new(
+        "id_buf",
+        vec![TypedReg::new("b_0", buf.clone())],
+        vec![TypedReg::new("b_0", buf.clone())],
+        LpvmBody::done(vec![]),
+    );
+
+    let make_ping_pong = |name: &str, next: &str, base_ret: i64, item: i64| -> LpvmProc {
+        LpvmProc::new(
+            name,
+            vec![
+                TypedReg::new("b_0", buf.clone()),
+                TypedReg::new("n_0", PlainType::int()),
+            ],
+            vec![
+                TypedReg::new("out_0", PlainType::int()),
+                TypedReg::new("b_out", buf.clone()),
+            ],
+            LpvmBody::switch_cmp(
+                vec![],
+                CmpOp::Eq,
+                LpvmVal::reg("n_0"),
+                LpvmVal::IntLit(0),
+                LpvmBody::done(vec![
+                    LpvmGoal::PrimOp {
+                        op: "const_int".into(),
+                        inputs: vec![LpvmVal::IntLit(base_ret)],
+                        outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                    },
+                    LpvmGoal::Call {
+                        callee: "id_buf".into(),
+                        inputs: vec![LpvmVal::reg("b_0")],
+                        outputs: vec![TypedReg::new("b_out", buf.clone())],
+                    },
+                ]),
+                LpvmBody::done(vec![
+                    LpvmGoal::Call {
+                        callee: "append_int".into(),
+                        inputs: vec![LpvmVal::reg("b_0"), LpvmVal::IntLit(item)],
+                        outputs: vec![TypedReg::new("b_1", buf.clone())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "sub_int".into(),
+                        inputs: vec![LpvmVal::reg("n_0"), LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("n_1", PlainType::int())],
+                    },
+                    LpvmGoal::Call {
+                        callee: next.into(),
+                        inputs: vec![LpvmVal::reg("b_1"), LpvmVal::reg("n_1")],
+                        outputs: vec![
+                            TypedReg::new("out_0", PlainType::int()),
+                            TypedReg::new("b_out", buf.clone()),
+                        ],
+                    },
+                ]),
+            ),
+        )
+    };
+
+    let ping_buf = make_ping_pong("ping_buf", "pong_buf", 0, 1);
+    let pong_buf = make_ping_pong("pong_buf", "ping_buf", 1, 2);
+
+    // 1. Combined module with both SCC 0 (3-node FSM) and SCC 1 (2-node linear Buf ping-pong).
+    let combined_mod = LpvmModule {
+        procs: vec![
+            state_a,
+            state_b,
+            state_c,
+            id_buf.clone(),
+            ping_buf.clone(),
+            pong_buf.clone(),
+        ],
+    };
+
+    let mut safe = OverflowSafeSet::new();
+    safe.insert(("state_a".to_string(), vec![false], 0));
+    safe.insert(("state_b".to_string(), vec![false], 0));
+    safe.insert(("state_c".to_string(), vec![false], 0));
+    safe.insert(("ping_buf".to_string(), vec![false], 1));
+    safe.insert(("pong_buf".to_string(), vec![false], 1));
+
+    let fsm_c = emit_c_module(
+        &combined_mod,
+        &[],
+        &CodegenOptions {
+            overflow_safe: safe.clone(),
+            entry_mode: EntryMode::ProcEntry {
+                entry: "state_a".into(),
+                args: vec![CInitVal::Int(300_000), CInitVal::Int(0)],
+            },
+        },
+    )
+    .expect("emit POS-03 combined mutual-TCO C99");
+
+    // Verify exact Spec 016 §3.3 symbol generation for both SCCs.
+    assert!(fsm_c.contains("typedef enum {\n    LAM_TCO_0_state_a = 0,\n    LAM_TCO_0_state_b = 1,\n    LAM_TCO_0_state_c = 2\n} lam_tco_tag_0_t;"));
+    assert!(fsm_c.contains("} lam_tco_frame_0_t;"));
+    assert!(fsm_c.contains("static int64_t lam_tco_run_0(lam_tco_tag_0_t _tag, lam_tco_frame_0_t *_frame)"));
+    assert!(fsm_c.contains("typedef enum {\n    LAM_TCO_1_ping_buf = 0,\n    LAM_TCO_1_pong_buf = 1\n} lam_tco_tag_1_t;"));
+    assert!(fsm_c.contains("} lam_tco_ret_1_t;"));
+    assert!(fsm_c.contains("static lam_tco_ret_1_t lam_tco_run_1(lam_tco_tag_1_t _tag, lam_tco_frame_1_t *_frame)"));
+
+    // 300,000 mutual hops = 100,000 * (3 + 5 + 7) = 1,500,000 in O(1) C stack!
+    let fsm_run = compile_and_run_c99("spec016_pos03_300k_fsm", &[("main.c", &fsm_c)]);
+    assert_eq!(fsm_run.exit_code, 0, "stderr: {}", fsm_run.stderr);
+    assert!(fsm_run.stderr.is_empty());
+    assert_eq!(
+        fsm_run.stdout,
+        "OK: state_a\n  outputs = [1500000]\n  live_bufs = 0, frozen_bufs = 0, freed_bufs = 0\n"
+    );
+
+    // 2. Differential parity of linear `Buf` ping-pong against `laminar-lpvm` (`verify_module` + `eval_proc`).
+    let buf_mod = LpvmModule {
+        procs: vec![id_buf, ping_buf, pong_buf],
+    };
+    assert_differential_proc_entry(
+        "spec016_pos03_ping_pong_oracle",
+        &buf_mod,
+        "ping_buf",
+        vec![CInitVal::Buf(vec![9]), CInitVal::Int(7)],
+        safe.clone(),
+    );
+
+    // 3. Deep 100,000-hop linear `Buf` ping-pong in O(1) C stack (check len + checksum via wrapper).
+    let deep_ping_c = emit_c_module(
+        &buf_mod,
+        &[],
+        &CodegenOptions {
+            overflow_safe: safe,
+            entry_mode: EntryMode::Library,
+        },
+    )
+    .expect("emit ping_buf library");
+    let deep_host = format!(
+        "{deep_ping_c}\n{}",
+        r#"
+int main(void) {
+    lam_buf_t b = lam_alloc_buf_empty();
+    lam_ret_ping_buf_t res = lam_p_ping_buf(b, INT64_C(100000));
+    if (res.out_0 != INT64_C(0)) { return 10; }
+    if (res.out_1.len != INT64_C(100000)) { return 11; }
+    if (lam_rt_live_bufs != 1 || lam_rt_frozen_bufs != 0 || lam_rt_freed_bufs != 0) {
+        return 12;
+    }
+    int64_t sum = lam_checksum_and_free(res.out_1, "host");
+    /* 50,000 ones + 50,000 twos = 150,000 */
+    if (sum != INT64_C(150000) || lam_rt_live_bufs != 0 || lam_rt_freed_bufs != 1) {
+        return 13;
+    }
+    return 0;
+}
+"#
+    );
+    let deep_ping_run = compile_and_run_c99("spec016_pos03_deep_buf_pingpong", &[("main.c", &deep_host)]);
+    assert_eq!(
+        deep_ping_run.exit_code, 0,
+        "deep linear Buf ping-pong failed with code {}, stderr: {}",
+        deep_ping_run.exit_code, deep_ping_run.stderr
+    );
+    assert!(deep_ping_run.stderr.is_empty());
+}
+
+#[test]
+fn spec_016_pos_04_mixed_self_tco_nontail_branch_mismatched_return_and_zero_arity_sccs() {
+    // `specs/016-wrapping-compact-tco.md` §§3.2–3.4 & POS-04:
+    // Part A: Coexistence in one verified module:
+    //   - `self_loop` (`|C| == 1`, self-tail) -> direct `while (1)`, no `lam_tco_*`.
+    //   - `{mix_even, mix_odd}` (`|C| == 2`, mutual tail + self-tail + non-tail branch) -> `lam_tco_run_0`.
+    //   - `{parity_int, parity_bool}` (mismatched return `[Int]` vs `[Bool]`) -> fallback direct calls.
+    //   - `{nt_f, nt_g}` (purely non-tail mutual recursion) -> fallback direct calls.
+    // Part B: Edge-case trampoline shapes in `Library` mode compiled with `-Wall -Wextra -Werror -pedantic -O2`:
+    //   - 0-input mutual SCC (`has_any_inputs == false` -> zero `lam_tco_frame_*_t` emitted).
+    //   - Mixed 0-input + 2-input mutual SCC (no empty union sub-struct; 100,000 hops).
+    //   - 0-output (`void`) mutual SCC (`return;` / no `return void_call();`; 100,000 hops).
+    //   - Unused parameter inside mutual-TCO SCC + cross-SCC multi-output tail exit.
+    let self_loop = LpvmProc::new(
+        "self_loop",
+        vec![
+            TypedReg::new("n_0", PlainType::int()),
+            TypedReg::new("acc_0", PlainType::int()),
+        ],
+        vec![TypedReg::new("out_0", PlainType::int())],
+        LpvmBody::switch_cmp(
+            vec![],
+            CmpOp::Eq,
+            LpvmVal::reg("n_0"),
+            LpvmVal::IntLit(0),
+            LpvmBody::done(vec![LpvmGoal::PrimOp {
+                op: "copy_int".into(),
+                inputs: vec![LpvmVal::reg("acc_0")],
+                outputs: vec![TypedReg::new("out_0", PlainType::int())],
+            }]),
+            LpvmBody::done(vec![
+                LpvmGoal::PrimOp {
+                    op: "sub_int".into(),
+                    inputs: vec![LpvmVal::reg("n_0"), LpvmVal::IntLit(1)],
+                    outputs: vec![TypedReg::new("n_1", PlainType::int())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "add_int".into(),
+                    inputs: vec![LpvmVal::reg("acc_0"), LpvmVal::IntLit(1)],
+                    outputs: vec![TypedReg::new("acc_1", PlainType::int())],
+                },
+                LpvmGoal::Call {
+                    callee: "self_loop".into(),
+                    inputs: vec![LpvmVal::reg("n_1"), LpvmVal::reg("acc_1")],
+                    outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                },
+            ]),
+        ),
+    );
+
+    // `mix_even`: n == 0 -> acc; n == 1 -> non-tail `mix_odd(0, acc) + 10`;
+    //             n == 2 -> self-tail `mix_even(0, acc + 5)`; else -> mutual-tail `mix_odd(n - 1, acc + 1)`.
+    let mix_even = LpvmProc::new(
+        "mix_even",
+        vec![
+            TypedReg::new("n_0", PlainType::int()),
+            TypedReg::new("acc_0", PlainType::int()),
+        ],
+        vec![TypedReg::new("out_0", PlainType::int())],
+        LpvmBody::switch_cmp(
+            vec![],
+            CmpOp::Eq,
+            LpvmVal::reg("n_0"),
+            LpvmVal::IntLit(0),
+            LpvmBody::done(vec![LpvmGoal::PrimOp {
+                op: "copy_int".into(),
+                inputs: vec![LpvmVal::reg("acc_0")],
+                outputs: vec![TypedReg::new("out_0", PlainType::int())],
+            }]),
+            LpvmBody::switch_cmp(
+                vec![],
+                CmpOp::Eq,
+                LpvmVal::reg("n_0"),
+                LpvmVal::IntLit(1),
+                LpvmBody::done(vec![
+                    LpvmGoal::Call {
+                        callee: "mix_odd".into(),
+                        inputs: vec![LpvmVal::IntLit(0), LpvmVal::reg("acc_0")],
+                        outputs: vec![TypedReg::new("sub_0", PlainType::int())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "add_int".into(),
+                        inputs: vec![LpvmVal::reg("sub_0"), LpvmVal::IntLit(10)],
+                        outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                    },
+                ]),
+                LpvmBody::switch_cmp(
+                    vec![],
+                    CmpOp::Eq,
+                    LpvmVal::reg("n_0"),
+                    LpvmVal::IntLit(2),
+                    LpvmBody::done(vec![
+                        LpvmGoal::PrimOp {
+                            op: "add_int".into(),
+                            inputs: vec![LpvmVal::reg("acc_0"), LpvmVal::IntLit(5)],
+                            outputs: vec![TypedReg::new("acc_s", PlainType::int())],
+                        },
+                        LpvmGoal::Call {
+                            callee: "mix_even".into(),
+                            inputs: vec![LpvmVal::IntLit(0), LpvmVal::reg("acc_s")],
+                            outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                        },
+                    ]),
+                    LpvmBody::done(vec![
+                        LpvmGoal::PrimOp {
+                            op: "sub_int".into(),
+                            inputs: vec![LpvmVal::reg("n_0"), LpvmVal::IntLit(1)],
+                            outputs: vec![TypedReg::new("n_1", PlainType::int())],
+                        },
+                        LpvmGoal::PrimOp {
+                            op: "add_int".into(),
+                            inputs: vec![LpvmVal::reg("acc_0"), LpvmVal::IntLit(1)],
+                            outputs: vec![TypedReg::new("acc_1", PlainType::int())],
+                        },
+                        LpvmGoal::Call {
+                            callee: "mix_odd".into(),
+                            inputs: vec![LpvmVal::reg("n_1"), LpvmVal::reg("acc_1")],
+                            outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                        },
+                    ]),
+                ),
+            ),
+        ),
+    );
+
+    let mix_odd = LpvmProc::new(
+        "mix_odd",
+        vec![
+            TypedReg::new("n_0", PlainType::int()),
+            TypedReg::new("acc_0", PlainType::int()),
+        ],
+        vec![TypedReg::new("out_0", PlainType::int())],
+        LpvmBody::switch_cmp(
+            vec![],
+            CmpOp::Eq,
+            LpvmVal::reg("n_0"),
+            LpvmVal::IntLit(0),
+            LpvmBody::done(vec![LpvmGoal::PrimOp {
+                op: "copy_int".into(),
+                inputs: vec![LpvmVal::reg("acc_0")],
+                outputs: vec![TypedReg::new("out_0", PlainType::int())],
+            }]),
+            LpvmBody::done(vec![
+                LpvmGoal::PrimOp {
+                    op: "sub_int".into(),
+                    inputs: vec![LpvmVal::reg("n_0"), LpvmVal::IntLit(1)],
+                    outputs: vec![TypedReg::new("n_1", PlainType::int())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "add_int".into(),
+                    inputs: vec![LpvmVal::reg("acc_0"), LpvmVal::IntLit(2)],
+                    outputs: vec![TypedReg::new("acc_1", PlainType::int())],
+                },
+                LpvmGoal::Call {
+                    callee: "mix_even".into(),
+                    inputs: vec![LpvmVal::reg("n_1"), LpvmVal::reg("acc_1")],
+                    outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                },
+            ]),
+        ),
+    );
+
+    let parity_int = LpvmProc::new(
+        "parity_int",
+        vec![TypedReg::new("n_0", PlainType::int())],
+        vec![TypedReg::new("out_0", PlainType::int())],
+        LpvmBody::switch_cmp(
+            vec![],
+            CmpOp::Eq,
+            LpvmVal::reg("n_0"),
+            LpvmVal::IntLit(0),
+            LpvmBody::done(vec![LpvmGoal::PrimOp {
+                op: "const_int".into(),
+                inputs: vec![LpvmVal::IntLit(1)],
+                outputs: vec![TypedReg::new("out_0", PlainType::int())],
+            }]),
+            LpvmBody::switch_cmp(
+                vec![
+                    LpvmGoal::PrimOp {
+                        op: "sub_int".into(),
+                        inputs: vec![LpvmVal::reg("n_0"), LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("n_1", PlainType::int())],
+                    },
+                    LpvmGoal::Call {
+                        callee: "parity_bool".into(),
+                        inputs: vec![LpvmVal::reg("n_1")],
+                        outputs: vec![TypedReg::new("b_0", PlainType::bool_ty())],
+                    },
+                ],
+                CmpOp::Eq,
+                LpvmVal::reg("b_0"),
+                LpvmVal::BoolLit(true),
+                LpvmBody::done(vec![LpvmGoal::PrimOp {
+                    op: "const_int".into(),
+                    inputs: vec![LpvmVal::IntLit(1)],
+                    outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                }]),
+                LpvmBody::done(vec![LpvmGoal::PrimOp {
+                    op: "const_int".into(),
+                    inputs: vec![LpvmVal::IntLit(0)],
+                    outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                }]),
+            ),
+        ),
+    );
+
+    let parity_bool = LpvmProc::new(
+        "parity_bool",
+        vec![TypedReg::new("n_0", PlainType::int())],
+        vec![TypedReg::new("out_0", PlainType::bool_ty())],
+        LpvmBody::switch_cmp(
+            vec![],
+            CmpOp::Eq,
+            LpvmVal::reg("n_0"),
+            LpvmVal::IntLit(0),
+            LpvmBody::done(vec![LpvmGoal::PrimOp {
+                op: "const_bool".into(),
+                inputs: vec![LpvmVal::BoolLit(false)],
+                outputs: vec![TypedReg::new("out_0", PlainType::bool_ty())],
+            }]),
+            LpvmBody::switch_cmp(
+                vec![
+                    LpvmGoal::PrimOp {
+                        op: "sub_int".into(),
+                        inputs: vec![LpvmVal::reg("n_0"), LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("n_1", PlainType::int())],
+                    },
+                    LpvmGoal::Call {
+                        callee: "parity_int".into(),
+                        inputs: vec![LpvmVal::reg("n_1")],
+                        outputs: vec![TypedReg::new("i_0", PlainType::int())],
+                    },
+                ],
+                CmpOp::Eq,
+                LpvmVal::reg("i_0"),
+                LpvmVal::IntLit(1),
+                LpvmBody::done(vec![LpvmGoal::PrimOp {
+                    op: "const_bool".into(),
+                    inputs: vec![LpvmVal::BoolLit(true)],
+                    outputs: vec![TypedReg::new("out_0", PlainType::bool_ty())],
+                }]),
+                LpvmBody::done(vec![LpvmGoal::PrimOp {
+                    op: "const_bool".into(),
+                    inputs: vec![LpvmVal::BoolLit(false)],
+                    outputs: vec![TypedReg::new("out_0", PlainType::bool_ty())],
+                }]),
+            ),
+        ),
+    );
+
+    // Purely non-tail mutual recursion (`nt_f`, `nt_g`).
+    let nt_f = LpvmProc::new(
+        "nt_f",
+        vec![TypedReg::new("n_0", PlainType::int())],
+        vec![TypedReg::new("out_0", PlainType::int())],
+        LpvmBody::switch_cmp(
+            vec![],
+            CmpOp::Eq,
+            LpvmVal::reg("n_0"),
+            LpvmVal::IntLit(0),
+            LpvmBody::done(vec![LpvmGoal::PrimOp {
+                op: "const_int".into(),
+                inputs: vec![LpvmVal::IntLit(0)],
+                outputs: vec![TypedReg::new("out_0", PlainType::int())],
+            }]),
+            LpvmBody::done(vec![
+                LpvmGoal::PrimOp {
+                    op: "sub_int".into(),
+                    inputs: vec![LpvmVal::reg("n_0"), LpvmVal::IntLit(1)],
+                    outputs: vec![TypedReg::new("n_1", PlainType::int())],
+                },
+                LpvmGoal::Call {
+                    callee: "nt_g".into(),
+                    inputs: vec![LpvmVal::reg("n_1")],
+                    outputs: vec![TypedReg::new("sub_0", PlainType::int())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "add_int".into(),
+                    inputs: vec![LpvmVal::reg("sub_0"), LpvmVal::IntLit(1)],
+                    outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                },
+            ]),
+        ),
+    );
+    let nt_g = LpvmProc::new(
+        "nt_g",
+        vec![TypedReg::new("n_0", PlainType::int())],
+        vec![TypedReg::new("out_0", PlainType::int())],
+        LpvmBody::switch_cmp(
+            vec![],
+            CmpOp::Eq,
+            LpvmVal::reg("n_0"),
+            LpvmVal::IntLit(0),
+            LpvmBody::done(vec![LpvmGoal::PrimOp {
+                op: "const_int".into(),
+                inputs: vec![LpvmVal::IntLit(0)],
+                outputs: vec![TypedReg::new("out_0", PlainType::int())],
+            }]),
+            LpvmBody::done(vec![
+                LpvmGoal::PrimOp {
+                    op: "sub_int".into(),
+                    inputs: vec![LpvmVal::reg("n_0"), LpvmVal::IntLit(1)],
+                    outputs: vec![TypedReg::new("n_1", PlainType::int())],
+                },
+                LpvmGoal::Call {
+                    callee: "nt_f".into(),
+                    inputs: vec![LpvmVal::reg("n_1")],
+                    outputs: vec![TypedReg::new("sub_0", PlainType::int())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "add_int".into(),
+                    inputs: vec![LpvmVal::reg("sub_0"), LpvmVal::IntLit(2)],
+                    outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                },
+            ]),
+        ),
+    );
+
+    let mixed_mod = LpvmModule {
+        procs: vec![
+            self_loop,
+            mix_even,
+            mix_odd,
+            parity_int,
+            parity_bool,
+            nt_f,
+            nt_g,
+        ],
+    };
+
+    // Differential checks against `laminar-lpvm` across all modes.
+    let c_mix_odd = assert_differential_proc_entry(
+        "spec016_pos04_mix_even_nontail",
+        &mixed_mod,
+        "mix_even",
+        vec![CInitVal::Int(11), CInitVal::Int(0)],
+        OverflowSafeSet::new(),
+    );
+    // Only ONE trampoline (for `{mix_even, mix_odd}`) should be emitted!
+    assert!(c_mix_odd.contains("lam_tco_run_0"));
+    assert!(!c_mix_odd.contains("lam_tco_run_1"));
+    assert!(!c_mix_odd.contains("LAM_TCO_0_self_loop"));
+    assert!(!c_mix_odd.contains("LAM_TCO_0_parity_int"));
+    assert!(!c_mix_odd.contains("LAM_TCO_0_nt_f"));
+    // Non-tail branch inside `mix_even` calls `lam_p_mix_odd(...)` directly!
+    assert!(c_mix_odd.contains("int64_t r_sub_0 = lam_p_mix_odd(INT64_C(0), r_acc_0);"));
+
+    // Even path hitting self-tail edge inside mutual SCC (`n == 2` -> `mix_even(0, acc + 5)`).
+    assert_differential_proc_entry(
+        "spec016_pos04_mix_even_selftail",
+        &mixed_mod,
+        "mix_even",
+        vec![CInitVal::Int(12), CInitVal::Int(0)],
+        OverflowSafeSet::new(),
+    );
+    assert_differential_proc_entry(
+        "spec016_pos04_self_loop",
+        &mixed_mod,
+        "self_loop",
+        vec![CInitVal::Int(25), CInitVal::Int(0)],
+        OverflowSafeSet::new(),
+    );
+    assert_differential_proc_entry(
+        "spec016_pos04_parity_even",
+        &mixed_mod,
+        "parity_int",
+        vec![CInitVal::Int(10)],
+        OverflowSafeSet::new(),
+    );
+    assert_differential_proc_entry(
+        "spec016_pos04_parity_odd",
+        &mixed_mod,
+        "parity_int",
+        vec![CInitVal::Int(11)],
+        OverflowSafeSet::new(),
+    );
+    assert_differential_proc_entry(
+        "spec016_pos04_nontail_mutual",
+        &mixed_mod,
+        "nt_f",
+        vec![CInitVal::Int(10)],
+        OverflowSafeSet::new(),
+    );
+
+    // Deep 100,001-hop run on mixed mutual-TCO SCC (hits non-tail branch at n == 1 after 100,000 O(1) hops!).
+    let deep_mix_c = emit_c_module(
+        &mixed_mod,
+        &[],
+        &CodegenOptions {
+            overflow_safe: OverflowSafeSet::new(),
+            entry_mode: EntryMode::ProcEntry {
+                entry: "mix_even".into(),
+                args: vec![CInitVal::Int(100_001), CInitVal::Int(0)],
+            },
+        },
+    )
+    .expect("emit deep mixed mutual-TCO");
+    let deep_mix_run = compile_and_run_c99("spec016_pos04_deep_mixed", &[("main.c", &deep_mix_c)]);
+    assert_eq!(deep_mix_run.exit_code, 0, "stderr: {}", deep_mix_run.stderr);
+    // 50,000 pairs of (+1, +2) = 150,000, then n == 1 -> mix_odd(0, 150000) + 10 = 150,010.
+    assert!(
+        deep_mix_run.stdout.contains("outputs = [150010]"),
+        "unexpected stdout: {}",
+        deep_mix_run.stdout
+    );
+
+    // Part B: 0-input SCC, mixed 0-input/N-input SCC, 0-output (`void`) SCC, unused param,
+    // and cross-SCC multi-output tail exit.
+    let sp = Span::point("edge_tco.lam", 1, 1);
+    let edge_externs = vec![CodegenExtern {
+        name: "host_tick".into(),
+        inputs: vec![],
+        outputs: vec![PlainType::int()],
+        span: sp,
+    }];
+
+    // SCC 0: 0-input mutual SCC (`zero_a() <-> zero_b()`, returns `Int`, ZERO `lam_tco_frame_0_t`!).
+    let zero_a = LpvmProc::new(
+        "zero_a",
+        vec![],
+        vec![TypedReg::new("out_0", PlainType::int())],
+        LpvmBody::switch_cmp(
+            vec![LpvmGoal::Call {
+                callee: "host_tick".into(),
+                inputs: vec![],
+                outputs: vec![TypedReg::new("rem_0", PlainType::int())],
+            }],
+            CmpOp::Le,
+            LpvmVal::reg("rem_0"),
+            LpvmVal::IntLit(0),
+            LpvmBody::done(vec![LpvmGoal::PrimOp {
+                op: "const_int".into(),
+                inputs: vec![LpvmVal::IntLit(111)],
+                outputs: vec![TypedReg::new("out_0", PlainType::int())],
+            }]),
+            LpvmBody::done(vec![LpvmGoal::Call {
+                callee: "zero_b".into(),
+                inputs: vec![],
+                outputs: vec![TypedReg::new("out_0", PlainType::int())],
+            }]),
+        ),
+    );
+    let zero_b = LpvmProc::new(
+        "zero_b",
+        vec![],
+        vec![TypedReg::new("out_0", PlainType::int())],
+        LpvmBody::switch_cmp(
+            vec![LpvmGoal::Call {
+                callee: "host_tick".into(),
+                inputs: vec![],
+                outputs: vec![TypedReg::new("rem_0", PlainType::int())],
+            }],
+            CmpOp::Le,
+            LpvmVal::reg("rem_0"),
+            LpvmVal::IntLit(0),
+            LpvmBody::done(vec![LpvmGoal::PrimOp {
+                op: "const_int".into(),
+                inputs: vec![LpvmVal::IntLit(222)],
+                outputs: vec![TypedReg::new("out_0", PlainType::int())],
+            }]),
+            LpvmBody::done(vec![LpvmGoal::Call {
+                callee: "zero_a".into(),
+                inputs: vec![],
+                outputs: vec![TypedReg::new("out_0", PlainType::int())],
+            }]),
+        ),
+    );
+
+    // SCC 1: mixed 0-input (`mix0_start()`) + 2-input (`mix0_step(n, unused)`) with cross-SCC exit!
+    let cross_exit = LpvmProc::new(
+        "cross_exit",
+        vec![TypedReg::new("x_0", PlainType::int())],
+        vec![
+            TypedReg::new("a_0", PlainType::int()),
+            TypedReg::new("b_0", PlainType::int()),
+        ],
+        LpvmBody::done(vec![
+            LpvmGoal::PrimOp {
+                op: "copy_int".into(),
+                inputs: vec![LpvmVal::reg("x_0")],
+                outputs: vec![TypedReg::new("a_0", PlainType::int())],
+            },
+            LpvmGoal::PrimOp {
+                op: "add_int".into(),
+                inputs: vec![LpvmVal::reg("x_0"), LpvmVal::IntLit(1)],
+                outputs: vec![TypedReg::new("b_0", PlainType::int())],
+            },
+        ]),
+    );
+    let mix0_start = LpvmProc::new(
+        "mix0_start",
+        vec![],
+        vec![
+            TypedReg::new("r0", PlainType::int()),
+            TypedReg::new("r1", PlainType::int()),
+        ],
+        LpvmBody::switch_cmp(
+            vec![LpvmGoal::Call {
+                callee: "host_tick".into(),
+                inputs: vec![],
+                outputs: vec![TypedReg::new("rem_0", PlainType::int())],
+            }],
+            CmpOp::Le,
+            LpvmVal::reg("rem_0"),
+            LpvmVal::IntLit(0),
+            LpvmBody::done(vec![LpvmGoal::Call {
+                callee: "cross_exit".into(),
+                inputs: vec![LpvmVal::IntLit(77)],
+                outputs: vec![
+                    TypedReg::new("r0", PlainType::int()),
+                    TypedReg::new("r1", PlainType::int()),
+                ],
+            }]),
+            LpvmBody::done(vec![LpvmGoal::Call {
+                callee: "mix0_step".into(),
+                inputs: vec![LpvmVal::reg("rem_0"), LpvmVal::IntLit(999)],
+                outputs: vec![
+                    TypedReg::new("r0", PlainType::int()),
+                    TypedReg::new("r1", PlainType::int()),
+                ],
+            }]),
+        ),
+    );
+    let mix0_step = LpvmProc::new(
+        "mix0_step",
+        vec![
+            TypedReg::new("k_0", PlainType::int()),
+            TypedReg::new("unused_0", PlainType::int()),
+        ],
+        vec![
+            TypedReg::new("r0", PlainType::int()),
+            TypedReg::new("r1", PlainType::int()),
+        ],
+        LpvmBody::switch_cmp(
+            vec![],
+            CmpOp::Le,
+            LpvmVal::reg("k_0"),
+            LpvmVal::IntLit(0),
+            LpvmBody::done(vec![LpvmGoal::Call {
+                callee: "cross_exit".into(),
+                inputs: vec![LpvmVal::IntLit(88)],
+                outputs: vec![
+                    TypedReg::new("r0", PlainType::int()),
+                    TypedReg::new("r1", PlainType::int()),
+                ],
+            }]),
+            LpvmBody::done(vec![LpvmGoal::Call {
+                callee: "mix0_start".into(),
+                inputs: vec![],
+                outputs: vec![
+                    TypedReg::new("r0", PlainType::int()),
+                    TypedReg::new("r1", PlainType::int()),
+                ],
+            }]),
+        ),
+    );
+
+    // SCC 2: 0-output (`void`) mutual SCC (`void_a(n) <-> void_b(n)`).
+    let void_a = LpvmProc::new(
+        "void_a",
+        vec![TypedReg::new("n_0", PlainType::int())],
+        vec![],
+        LpvmBody::switch_cmp(
+            vec![],
+            CmpOp::Le,
+            LpvmVal::reg("n_0"),
+            LpvmVal::IntLit(0),
+            LpvmBody::done(vec![]),
+            LpvmBody::done(vec![
+                LpvmGoal::PrimOp {
+                    op: "sub_int".into(),
+                    inputs: vec![LpvmVal::reg("n_0"), LpvmVal::IntLit(1)],
+                    outputs: vec![TypedReg::new("n_1", PlainType::int())],
+                },
+                LpvmGoal::Call {
+                    callee: "void_b".into(),
+                    inputs: vec![LpvmVal::reg("n_1")],
+                    outputs: vec![],
+                },
+            ]),
+        ),
+    );
+    let void_b = LpvmProc::new(
+        "void_b",
+        vec![TypedReg::new("n_0", PlainType::int())],
+        vec![],
+        LpvmBody::switch_cmp(
+            vec![],
+            CmpOp::Le,
+            LpvmVal::reg("n_0"),
+            LpvmVal::IntLit(0),
+            LpvmBody::done(vec![]),
+            LpvmBody::done(vec![
+                LpvmGoal::PrimOp {
+                    op: "sub_int".into(),
+                    inputs: vec![LpvmVal::reg("n_0"), LpvmVal::IntLit(1)],
+                    outputs: vec![TypedReg::new("n_1", PlainType::int())],
+                },
+                LpvmGoal::Call {
+                    callee: "void_a".into(),
+                    inputs: vec![LpvmVal::reg("n_1")],
+                    outputs: vec![],
+                },
+            ]),
+        ),
+    );
+
+    let edge_mod = LpvmModule {
+        procs: vec![
+            zero_a, zero_b, cross_exit, mix0_start, mix0_step, void_a, void_b,
+        ],
+    };
+    let edge_c = emit_c_module(
+        &edge_mod,
+        &edge_externs,
+        &CodegenOptions {
+            overflow_safe: OverflowSafeSet::new(),
+            entry_mode: EntryMode::Library,
+        },
+    )
+    .expect("emit zero-arity & void mutual-TCO library");
+
+    // SCC 0 has zero inputs -> must NOT emit empty union `lam_tco_frame_0_t`!
+    assert!(!edge_c.contains("lam_tco_frame_0_t"));
+    assert!(edge_c.contains("static int64_t lam_tco_run_0(lam_tco_tag_0_t _tag)"));
+    // SCC 1 has mixed 0-input/2-input -> frame union must omit empty struct for `mix0_start`!
+    assert!(edge_c.contains("lam_tco_frame_1_t"));
+    assert!(!edge_c.contains("} p_mix0_start;"));
+    assert!(edge_c.contains("} p_mix0_step;"));
+    // SCC 2 is void -> `static void lam_tco_run_2(...)`.
+    assert!(edge_c.contains("static void lam_tco_run_2("));
+
+    let edge_host = format!(
+        "{edge_c}\n{}",
+        r#"
+static int64_t g_ticks = 0;
+int64_t lam_ext_host_tick(void) {
+    if (g_ticks > 0) {
+        g_ticks -= 1;
+        return g_ticks;
+    }
+    return INT64_C(0);
+}
+
+int main(void) {
+    /* 1. 0-input SCC: 100,001 ticks -> stops in zero_a (111); 100,002 ticks -> stops in zero_b (222). */
+    g_ticks = INT64_C(100001);
+    if (lam_p_zero_a() != INT64_C(111)) { return 10; }
+    g_ticks = INT64_C(100002);
+    if (lam_p_zero_a() != INT64_C(222)) { return 14; }
+
+    /* 2. Mixed 0-input/2-input SCC with cross-SCC multi-output exit: 100,000 hops. */
+    g_ticks = INT64_C(50000);
+    lam_ret_mix0_start_t res = lam_p_mix0_start();
+    if (res.out_0 != INT64_C(77) || res.out_1 != INT64_C(78)) { return 11; }
+
+    /* 3. 0-output (void) SCC: 100,000 hops. */
+    lam_p_void_a(INT64_C(100000));
+    return 0;
+}
+"#
+    );
+    let edge_run = compile_and_run_c99("spec016_pos04_edge_sccs", &[("main.c", &edge_host)]);
+    assert_eq!(
+        edge_run.exit_code, 0,
+        "edge SCCs failed with code {}, stderr: {}",
+        edge_run.exit_code, edge_run.stderr
+    );
+    assert!(edge_run.stderr.is_empty());
+}
+
+#[test]
+fn spec_016_neg_04_trap_provenance_overflow_safe_and_unsupported_types_in_mutual_scc() {
+    // 1. Deterministic trap provenance + exact `GoalCoord` `OverflowSafeSet` preservation inside
+    //    a mutual-TCO SCC (`specs/016-wrapping-compact-tco.md` §3.5):
+    //    - `trap_a` has `sub_int` at `("trap_a", vec![false], 0)` IN `overflow_safe` (fast path).
+    //    - `trap_b` has `add_int` NOT in `overflow_safe` -> overflows on `INT64_MAX + 1` and
+    //      reports `inside \`trap_b\`` (NEVER `lam_tco_run_0` or `trap_a`).
+    let trap_a = LpvmProc::new(
+        "trap_a",
+        vec![
+            TypedReg::new("n_0", PlainType::int()),
+            TypedReg::new("x_0", PlainType::int()),
+        ],
+        vec![TypedReg::new("out_0", PlainType::int())],
+        LpvmBody::switch_cmp(
+            vec![],
+            CmpOp::Eq,
+            LpvmVal::reg("n_0"),
+            LpvmVal::IntLit(0),
+            LpvmBody::done(vec![LpvmGoal::PrimOp {
+                op: "copy_int".into(),
+                inputs: vec![LpvmVal::reg("x_0")],
+                outputs: vec![TypedReg::new("out_0", PlainType::int())],
+            }]),
+            LpvmBody::done(vec![
+                LpvmGoal::PrimOp {
+                    op: "sub_int".into(),
+                    inputs: vec![LpvmVal::reg("n_0"), LpvmVal::IntLit(1)],
+                    outputs: vec![TypedReg::new("n_1", PlainType::int())],
+                },
+                LpvmGoal::Call {
+                    callee: "trap_b".into(),
+                    inputs: vec![LpvmVal::reg("n_1"), LpvmVal::reg("x_0")],
+                    outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                },
+            ]),
+        ),
+    );
+    let trap_b = LpvmProc::new(
+        "trap_b",
+        vec![
+            TypedReg::new("n_0", PlainType::int()),
+            TypedReg::new("x_0", PlainType::int()),
+        ],
+        vec![TypedReg::new("out_0", PlainType::int())],
+        LpvmBody::switch_cmp(
+            vec![],
+            CmpOp::Eq,
+            LpvmVal::reg("n_0"),
+            LpvmVal::IntLit(0),
+            LpvmBody::done(vec![LpvmGoal::PrimOp {
+                op: "add_int".into(),
+                inputs: vec![LpvmVal::reg("x_0"), LpvmVal::IntLit(1)],
+                outputs: vec![TypedReg::new("out_0", PlainType::int())],
+            }]),
+            LpvmBody::done(vec![
+                LpvmGoal::PrimOp {
+                    op: "sub_int".into(),
+                    inputs: vec![LpvmVal::reg("n_0"), LpvmVal::IntLit(1)],
+                    outputs: vec![TypedReg::new("n_1", PlainType::int())],
+                },
+                LpvmGoal::Call {
+                    callee: "trap_a".into(),
+                    inputs: vec![LpvmVal::reg("n_1"), LpvmVal::reg("x_0")],
+                    outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                },
+            ]),
+        ),
+    );
+
+    let trap_mod = LpvmModule {
+        procs: vec![trap_a, trap_b],
+    };
+    let mut safe = OverflowSafeSet::new();
+    safe.insert(("trap_a".to_string(), vec![false], 0));
+
+    let trap_c = emit_c_module(
+        &trap_mod,
+        &[],
+        &CodegenOptions {
+            overflow_safe: safe,
+            entry_mode: EntryMode::ProcEntry {
+                entry: "trap_a".into(),
+                args: vec![CInitVal::Int(1), CInitVal::Int(i64::MAX)],
+            },
+        },
+    )
+    .expect("emit trap provenance mutual-TCO C99");
+
+    // Verify `trap_a`'s proven `sub_int` used fast path, while `trap_b`'s unproven `add_int` stayed checked.
+    let case_a_idx = trap_c.find("case LAM_TCO_0_trap_a:").unwrap();
+    let case_b_idx = trap_c.find("case LAM_TCO_0_trap_b:").unwrap();
+    assert!(trap_c[case_a_idx..case_b_idx].contains("(int64_t)((uint64_t)(r_n_0) - (uint64_t)(INT64_C(1)))"));
+    assert!(!trap_c[case_a_idx..case_b_idx].contains("lam_sub_i64_checked"));
+    assert!(trap_c[case_b_idx..].contains("lam_add_i64_checked(r_x_0, INT64_C(1), \"trap_b\")"));
+
+    let trap_run = compile_and_run_c99("spec016_neg04_trap_provenance", &[("main.c", &trap_c)]);
+    assert_eq!(trap_run.exit_code, 1);
+    assert!(
+        trap_run
+            .stderr
+            .contains("LAMINAR RUNTIME TRAP [overflow]: integer overflow in `add_int` inside `trap_b`"),
+        "expected trap_b provenance, got stderr: {}",
+        trap_run.stderr
+    );
+    assert!(!trap_run.stderr.contains("lam_tco_run_0"));
+
+    // 2. `NEG-04` Case B: Unsupported types (`0`, `!Buf`, unlowered `Fn`) inside a mutual-TCO SCC
+    //    must be rejected with `E-CODEGEN-UNSUPPORTED` before trampoline emission.
+    let make_bad_scc = |bad_ty: PlainType| -> LpvmModule {
+        let a = LpvmProc::new(
+            "bad_tco_a",
+            vec![
+                TypedReg::new("n_0", PlainType::int()),
+                TypedReg::new("z_0", bad_ty.clone()),
+            ],
+            vec![TypedReg::new("out_0", PlainType::int())],
+            LpvmBody::switch_cmp(
+                vec![],
+                CmpOp::Eq,
+                LpvmVal::reg("n_0"),
+                LpvmVal::IntLit(0),
+                LpvmBody::done(vec![LpvmGoal::PrimOp {
+                    op: "const_int".into(),
+                    inputs: vec![LpvmVal::IntLit(0)],
+                    outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                }]),
+                LpvmBody::done(vec![
+                    LpvmGoal::PrimOp {
+                        op: "sub_int".into(),
+                        inputs: vec![LpvmVal::reg("n_0"), LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("n_1", PlainType::int())],
+                    },
+                    LpvmGoal::Call {
+                        callee: "bad_tco_b".into(),
+                        inputs: vec![LpvmVal::reg("n_1"), LpvmVal::reg("z_0")],
+                        outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                    },
+                ]),
+            ),
+        );
+        let b = LpvmProc::new(
+            "bad_tco_b",
+            vec![
+                TypedReg::new("n_0", PlainType::int()),
+                TypedReg::new("z_0", bad_ty),
+            ],
+            vec![TypedReg::new("out_0", PlainType::int())],
+            LpvmBody::switch_cmp(
+                vec![],
+                CmpOp::Eq,
+                LpvmVal::reg("n_0"),
+                LpvmVal::IntLit(0),
+                LpvmBody::done(vec![LpvmGoal::PrimOp {
+                    op: "const_int".into(),
+                    inputs: vec![LpvmVal::IntLit(1)],
+                    outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                }]),
+                LpvmBody::done(vec![
+                    LpvmGoal::PrimOp {
+                        op: "sub_int".into(),
+                        inputs: vec![LpvmVal::reg("n_0"), LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("n_1", PlainType::int())],
+                    },
+                    LpvmGoal::Call {
+                        callee: "bad_tco_a".into(),
+                        inputs: vec![LpvmVal::reg("n_1"), LpvmVal::reg("z_0")],
+                        outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                    },
+                ]),
+            ),
+        );
+        LpvmModule { procs: vec![a, b] }
+    };
+
+    for bad_ty in [
+        PlainType::Empty,
+        PlainType::shared(PlainType::resource("Buf")),
+        PlainType::Fn {
+            params: vec![ParamType::value(PlainType::int())],
+            ret: Box::new(RetType::Plain(PlainType::int())),
+        },
+    ] {
+        let bad_mod = make_bad_scc(bad_ty);
+        let err = emit_c_module(&bad_mod, &[], &CodegenOptions::default()).unwrap_err();
+        assert_eq!(err.len(), 2, "expected diagnostics for both SCC procs: {err:?}");
+        assert!(err.iter().all(|d| d.code == E_CODEGEN_UNSUPPORTED));
+    }
+
+    // 3. Invalid arities for `wrapping_*_i64` and `compact_bytes` rejected with `E-CODEGEN-UNSUPPORTED`.
+    let bad_arity_mod = LpvmModule {
+        procs: vec![LpvmProc::new(
+            "bad_arity",
+            vec![
+                TypedReg::new("x_0", PlainType::int()),
+                TypedReg::new("s_0", PlainType::shared(PlainType::resource("Bytes"))),
+            ],
+            vec![TypedReg::new("out_0", PlainType::int())],
+            LpvmBody::done(vec![
+                LpvmGoal::PrimOp {
+                    op: "wrapping_add_i64".into(),
+                    inputs: vec![LpvmVal::reg("x_0")],
+                    outputs: vec![TypedReg::new("a_0", PlainType::int())],
+                },
+                LpvmGoal::Call {
+                    callee: "wrapping_sub_i64".into(),
+                    inputs: vec![LpvmVal::reg("x_0"), LpvmVal::IntLit(1), LpvmVal::IntLit(2)],
+                    outputs: vec![TypedReg::new("b_0", PlainType::int())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "wrapping_mul_i64".into(),
+                    inputs: vec![LpvmVal::reg("x_0"), LpvmVal::IntLit(2)],
+                    outputs: vec![],
+                },
+                LpvmGoal::Call {
+                    callee: "compact_bytes".into(),
+                    inputs: vec![LpvmVal::reg("s_0"), LpvmVal::reg("s_0")],
+                    outputs: vec![TypedReg::new("c_0", PlainType::shared(PlainType::resource("Bytes")))],
+                },
+                LpvmGoal::PrimOp {
+                    op: "copy_int".into(),
+                    inputs: vec![LpvmVal::reg("x_0")],
+                    outputs: vec![TypedReg::new("out_0", PlainType::int())],
+                },
+            ]),
+        )],
+    };
+    let arity_errs = emit_c_module(&bad_arity_mod, &[], &CodegenOptions::default()).unwrap_err();
+    assert_eq!(
+        arity_errs.len(),
+        4,
+        "expected 4 E-CODEGEN-UNSUPPORTED arity errors, got: {arity_errs:?}"
+    );
+    assert!(arity_errs.iter().all(|d| d.code == E_CODEGEN_UNSUPPORTED));
+}

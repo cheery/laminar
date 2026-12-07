@@ -15,6 +15,10 @@ use crate::mangle::{
     extern_fn_name, extern_ret_type, format_c_str, format_i64_lit, proc_fn_name, proc_ret_type,
     reg_var_name,
 };
+use crate::tco::{
+    analyze_tail_call_sccs, tco_frame_field, tco_frame_type, tco_ret_type, tco_run_fn,
+    tco_tag_type, tco_tag_variant, MutualTcoScc, TailCallPlan,
+};
 use crate::types::{
     c_type_name, classify_type, list_elem_type, pack_cons_fn, pack_zhere_fn, pack_znext_fn,
     validate_type, zipper_elem_type, CTypeKind, SumLayout, TypeRegistry, UNSUPPORTED_BLIND_SPOT,
@@ -37,6 +41,9 @@ pub fn is_codegen_builtin(name: &str) -> bool {
             | "neg_int"
             | "div_int"
             | "mod_int"
+            | "wrapping_add_i64"
+            | "wrapping_sub_i64"
+            | "wrapping_mul_i64"
             | "alloc_buf"
             | "len_buf"
             | "get_buf"
@@ -47,6 +54,7 @@ pub fn is_codegen_builtin(name: &str) -> bool {
             | "get_byte"
             | "eq_bytes"
             | "slice_bytes"
+            | "compact_bytes"
             | "freeze_buf"
             | "free_buf"
             | "checksum_and_free"
@@ -395,11 +403,11 @@ fn validate_builtin_arity(
 ) {
     let ok = match op {
         "const_int" | "const_bool" | "const_bytes" | "copy_int" | "copy_bool" | "neg_int"
-        | "len_bytes" | "freeze_buf" | "checksum_and_free" | "pack_zhere" | "unpack_zhere" => {
-            in_len == 1 && outputs.len() == 1
-        }
-        "add_int" | "sub_int" | "mul_int" | "div_int" | "mod_int" | "append_int"
-        | "append_bytes" | "get_byte" | "eq_bytes" | "pack_cons" | "pack_znext" => {
+        | "len_bytes" | "compact_bytes" | "freeze_buf" | "checksum_and_free" | "pack_zhere"
+        | "unpack_zhere" => in_len == 1 && outputs.len() == 1,
+        "add_int" | "sub_int" | "mul_int" | "div_int" | "mod_int" | "wrapping_add_i64"
+        | "wrapping_sub_i64" | "wrapping_mul_i64" | "append_int" | "append_bytes"
+        | "get_byte" | "eq_bytes" | "pack_cons" | "pack_znext" => {
             in_len == 2 && outputs.len() == 1
         }
         "slice_bytes" | "set_buf" => in_len == 3 && outputs.len() == 1,
@@ -604,7 +612,8 @@ fn emit_proc_signature(proc_ir: &LpvmProc, out: &mut String) {
     out.push(')');
 }
 
-/// Emits C99 function definitions for every `LpvmProc` in `module`.
+/// Emits C99 function definitions for every `LpvmProc` in `module`, fusing multi-procedure
+/// mutually tail-recursive SCCs into tagged `switch` trampolines (`specs/016-wrapping-compact-tco.md` §3).
 pub fn emit_proc_defs(
     module: &LpvmModule,
     externs: &[CodegenExtern],
@@ -623,18 +632,242 @@ pub fn emit_proc_defs(
         }
     }
 
-    for proc_ir in &module.procs {
+    let tco_plan = analyze_tail_call_sccs(module);
+    let env = ModuleEmitEnv {
+        module,
+        plan: &tco_plan,
+        defined_procs: &defined_procs,
+        extern_map: &extern_map,
+        overflow_safe,
+        bytes_pool,
+    };
+
+    for scc in &tco_plan.mutual_sccs {
+        emit_mutual_tco_trampoline(&env, scc, out);
+    }
+
+    for (proc_idx, proc_ir) in module.procs.iter().enumerate() {
+        if let Some(scc_id) = tco_plan.proc_to_scc[proc_idx] {
+            emit_mutual_tco_wrapper(proc_ir, &tco_plan.mutual_sccs[scc_id], out);
+        } else {
+            let mut ctx = ProcEmitCtx {
+                proc_ir,
+                defined_procs: env.defined_procs,
+                extern_map: env.extern_map,
+                overflow_safe: env.overflow_safe,
+                bytes_pool: env.bytes_pool,
+                tco_mode: EmitTcoMode::Standalone,
+                call_tmp_counter: 0,
+                out,
+            };
+            ctx.emit_proc();
+        }
+    }
+}
+
+struct ModuleEmitEnv<'a> {
+    module: &'a LpvmModule,
+    plan: &'a TailCallPlan,
+    defined_procs: &'a BTreeMap<&'a str, &'a LpvmProc>,
+    extern_map: &'a BTreeMap<&'a str, &'a CodegenExtern>,
+    overflow_safe: &'a OverflowSafeSet,
+    bytes_pool: &'a BytesLiteralPool,
+}
+
+fn emit_mutual_tco_trampoline(env: &ModuleEmitEnv<'_>, scc: &MutualTcoScc, out: &mut String) {
+    let module = env.module;
+    let plan = env.plan;
+    let rep = &module.procs[scc.members[0]];
+    let tag_ty = tco_tag_type(scc.scc_id);
+    let run_fn = tco_run_fn(scc.scc_id);
+
+    let _ = writeln!(
+        out,
+        "/* Mutual-TCO SCC #{} tagged switch trampoline (specs/016-wrapping-compact-tco.md §3) */",
+        scc.scc_id
+    );
+
+    // 1. Dispatch tag enum.
+    let _ = writeln!(out, "typedef enum {{");
+    for (ord, &member_idx) in scc.members.iter().enumerate() {
+        let member = &module.procs[member_idx];
+        let comma = if ord + 1 < scc.members.len() { "," } else { "" };
+        let _ = writeln!(
+            out,
+            "    {} = {ord}{comma}",
+            tco_tag_variant(scc.scc_id, &member.name)
+        );
+    }
+    let _ = writeln!(out, "}} {tag_ty};\n");
+
+    // 2. Shared trampoline return type.
+    let ret_str = match scc.output_arity {
+        0 => "void".to_string(),
+        1 => c_type_name(&rep.outputs[0].ty),
+        _ => {
+            let ret_ty = tco_ret_type(scc.scc_id);
+            let _ = writeln!(out, "typedef struct {{");
+            for (idx, reg) in rep.outputs.iter().enumerate() {
+                let _ = writeln!(out, "    {} out_{idx};", c_type_name(&reg.ty));
+            }
+            let _ = writeln!(out, "}} {ret_ty};\n");
+            ret_ty
+        }
+    };
+
+    // 3. Zero-empty-union parameter frame (omitted iff every SCC member takes 0 inputs).
+    if scc.has_any_inputs {
+        let frame_ty = tco_frame_type(scc.scc_id);
+        let _ = writeln!(out, "typedef union {{");
+        for &member_idx in &scc.members {
+            let member = &module.procs[member_idx];
+            if member.inputs.is_empty() {
+                continue;
+            }
+            let _ = writeln!(out, "    struct {{");
+            for (idx, inp) in member.inputs.iter().enumerate() {
+                let _ = writeln!(out, "        {} a_{idx};", c_type_name(&inp.ty));
+            }
+            let _ = writeln!(out, "    }} {};", tco_frame_field(&member.name));
+        }
+        let _ = writeln!(out, "}} {frame_ty};\n");
+        let _ = writeln!(
+            out,
+            "static {ret_str} {run_fn}({tag_ty} _tag, {frame_ty} *_frame) {{"
+        );
+    } else {
+        let _ = writeln!(out, "static {ret_str} {run_fn}({tag_ty} _tag) {{");
+    }
+
+    // 4. Tagged switch loop body.
+    out.push_str("    while (1) {\n");
+    out.push_str("        switch (_tag) {\n");
+    for &member_idx in &scc.members {
+        let member = &module.procs[member_idx];
+        let tag_variant = tco_tag_variant(scc.scc_id, &member.name);
+        let _ = writeln!(out, "            case {tag_variant}: {{");
+
+        if !member.inputs.is_empty() {
+            let field = tco_frame_field(&member.name);
+            for (idx, inp) in member.inputs.iter().enumerate() {
+                let _ = writeln!(
+                    out,
+                    "                {} {} = _frame->{field}.a_{idx};",
+                    c_type_name(&inp.ty),
+                    reg_var_name(&inp.name)
+                );
+            }
+        }
+
+        let tco_mode = EmitTcoMode::MutualScc {
+            scc,
+            proc_idx: member_idx,
+            module,
+            plan,
+        };
+        let mut body_reads = BTreeSet::new();
+        collect_body_reads(&member.body, member, tco_mode, &mut body_reads);
+        for inp in &member.inputs {
+            if !body_reads.contains(inp.name.as_str()) {
+                let _ = writeln!(out, "                (void){};", reg_var_name(&inp.name));
+            }
+        }
+
+        let mut reg_types: BTreeMap<String, PlainType> = BTreeMap::new();
+        for inp in &member.inputs {
+            reg_types.insert(inp.name.clone(), inp.ty.clone());
+        }
+        let mut branch_path = Vec::new();
         let mut ctx = ProcEmitCtx {
-            proc_ir,
-            defined_procs: &defined_procs,
-            extern_map: &extern_map,
-            overflow_safe,
-            bytes_pool,
+            proc_ir: member,
+            defined_procs: env.defined_procs,
+            extern_map: env.extern_map,
+            overflow_safe: env.overflow_safe,
+            bytes_pool: env.bytes_pool,
+            tco_mode,
             call_tmp_counter: 0,
             out,
         };
-        ctx.emit_proc();
+        ctx.emit_body(&member.body, 4, &mut branch_path, &mut reg_types);
+        out.push_str("            }\n");
     }
+
+    let _ = writeln!(out, "            default:");
+    let _ = writeln!(
+        out,
+        "                lam_trap_variant(\"tco_dispatch\", {});",
+        format_c_str(&rep.name)
+    );
+    let _ = writeln!(out, "                continue;");
+    out.push_str("        }\n");
+    out.push_str("    }\n");
+    out.push_str("}\n\n");
+}
+
+fn emit_mutual_tco_wrapper(proc_ir: &LpvmProc, scc: &MutualTcoScc, out: &mut String) {
+    emit_proc_signature(proc_ir, out);
+    out.push_str(" {\n");
+
+    let tag_variant = tco_tag_variant(scc.scc_id, &proc_ir.name);
+    let run_fn = tco_run_fn(scc.scc_id);
+
+    let call_expr = if scc.has_any_inputs {
+        let frame_ty = tco_frame_type(scc.scc_id);
+        let _ = writeln!(out, "    {frame_ty} _frame;");
+        if !proc_ir.inputs.is_empty() {
+            let field = tco_frame_field(&proc_ir.name);
+            for (idx, inp) in proc_ir.inputs.iter().enumerate() {
+                let _ = writeln!(
+                    out,
+                    "    _frame.{field}.a_{idx} = {};",
+                    reg_var_name(&inp.name)
+                );
+            }
+        }
+        format!("{run_fn}({tag_variant}, &_frame)")
+    } else {
+        format!("{run_fn}({tag_variant})")
+    };
+
+    match proc_ir.outputs.len() {
+        0 => {
+            let _ = writeln!(out, "    {call_expr};");
+        }
+        1 => {
+            let _ = writeln!(out, "    return {call_expr};");
+        }
+        n => {
+            let tco_ret = tco_ret_type(scc.scc_id);
+            let proc_ret = proc_ret_type(&proc_ir.name);
+            let _ = writeln!(out, "    {tco_ret} _res = {call_expr};");
+            let _ = write!(out, "    return ({proc_ret}){{ ");
+            for idx in 0..n {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, ".out_{idx} = _res.out_{idx}");
+            }
+            out.push_str(" };\n");
+        }
+    }
+
+    out.push_str("}\n\n");
+}
+
+#[derive(Clone, Copy)]
+enum EmitTcoMode<'a> {
+    Standalone,
+    MutualScc {
+        scc: &'a MutualTcoScc,
+        proc_idx: usize,
+        module: &'a LpvmModule,
+        plan: &'a TailCallPlan,
+    },
+}
+
+enum ActiveTailJump {
+    SelfLoop,
+    MutualScc { target_idx: usize },
 }
 
 struct ProcEmitCtx<'a> {
@@ -643,6 +876,7 @@ struct ProcEmitCtx<'a> {
     extern_map: &'a BTreeMap<&'a str, &'a CodegenExtern>,
     overflow_safe: &'a OverflowSafeSet,
     bytes_pool: &'a BytesLiteralPool,
+    tco_mode: EmitTcoMode<'a>,
     call_tmp_counter: usize,
     out: &'a mut String,
 }
@@ -654,7 +888,12 @@ impl<'a> ProcEmitCtx<'a> {
 
         let has_tco = body_has_self_tail_call(&self.proc_ir.body, self.proc_ir);
         let mut body_reads = BTreeSet::new();
-        collect_body_reads(&self.proc_ir.body, self.proc_ir, &mut body_reads);
+        collect_body_reads(
+            &self.proc_ir.body,
+            self.proc_ir,
+            self.tco_mode,
+            &mut body_reads,
+        );
 
         for inp in &self.proc_ir.inputs {
             if !body_reads.contains(inp.name.as_str()) {
@@ -687,8 +926,24 @@ impl<'a> ProcEmitCtx<'a> {
         reg_types: &mut BTreeMap<String, PlainType>,
     ) {
         let pad = "    ".repeat(indent_level);
-        let is_tco_leaf = is_direct_self_tail_call_leaf(body, self.proc_ir);
-        let regular_goal_count = if is_tco_leaf {
+        let tail_jump = match self.tco_mode {
+            EmitTcoMode::Standalone => {
+                if is_direct_self_tail_call_leaf(body, self.proc_ir) {
+                    Some(ActiveTailJump::SelfLoop)
+                } else {
+                    None
+                }
+            }
+            EmitTcoMode::MutualScc {
+                scc,
+                proc_idx,
+                module,
+                plan,
+            } => plan
+                .intra_scc_tail_target(body, proc_idx, scc.scc_id, module)
+                .map(|target_idx| ActiveTailJump::MutualScc { target_idx }),
+        };
+        let regular_goal_count = if tail_jump.is_some() {
             body.goals.len() - 1
         } else {
             body.goals.len()
@@ -696,7 +951,13 @@ impl<'a> ProcEmitCtx<'a> {
 
         for (goal_idx, goal) in body.goals[..regular_goal_count].iter().enumerate() {
             let mut downstream_reads = BTreeSet::new();
-            collect_tail_reads(body, goal_idx + 1, self.proc_ir, &mut downstream_reads);
+            collect_tail_reads(
+                body,
+                goal_idx + 1,
+                self.proc_ir,
+                self.tco_mode,
+                &mut downstream_reads,
+            );
             self.emit_goal(goal, goal_idx, branch_path, reg_types, &pad);
             for def in goal.defined_regs() {
                 reg_types.insert(def.name.clone(), def.ty.clone());
@@ -707,8 +968,8 @@ impl<'a> ProcEmitCtx<'a> {
         }
 
         match &body.end {
-            LpvmEnd::Done => {
-                if is_tco_leaf {
+            LpvmEnd::Done => match tail_jump {
+                Some(ActiveTailJump::SelfLoop) => {
                     let tail_call = body.goals.last().expect("tco leaf has final Call");
                     if let LpvmGoal::Call { inputs: args, .. } = tail_call {
                         for (idx, (param, arg)) in
@@ -730,10 +991,44 @@ impl<'a> ProcEmitCtx<'a> {
                         }
                         let _ = writeln!(self.out, "{pad}continue;");
                     }
-                } else {
+                }
+                Some(ActiveTailJump::MutualScc { target_idx }) => {
+                    if let EmitTcoMode::MutualScc { scc, module, .. } = self.tco_mode {
+                        let target = &module.procs[target_idx];
+                        let tail_call = body.goals.last().expect("mutual tco leaf has final Call");
+                        if let LpvmGoal::Call { inputs: args, .. } = tail_call {
+                            if !target.inputs.is_empty() {
+                                for (idx, (param, arg)) in
+                                    target.inputs.iter().zip(args.iter()).enumerate()
+                                {
+                                    let _ = writeln!(
+                                        self.out,
+                                        "{pad}{} _next_{idx} = {};",
+                                        c_type_name(&param.ty),
+                                        self.emit_val(arg)
+                                    );
+                                }
+                                let field = tco_frame_field(&target.name);
+                                for idx in 0..target.inputs.len() {
+                                    let _ = writeln!(
+                                        self.out,
+                                        "{pad}_frame->{field}.a_{idx} = _next_{idx};"
+                                    );
+                                }
+                            }
+                            let _ = writeln!(
+                                self.out,
+                                "{pad}_tag = {};",
+                                tco_tag_variant(scc.scc_id, &target.name)
+                            );
+                            let _ = writeln!(self.out, "{pad}continue;");
+                        }
+                    }
+                }
+                None => {
                     self.emit_return(&pad);
                 }
-            }
+            },
             LpvmEnd::SwitchCmp {
                 op,
                 lhs,
@@ -770,7 +1065,10 @@ impl<'a> ProcEmitCtx<'a> {
                 );
             }
             _ => {
-                let ret_ty = proc_ret_type(&self.proc_ir.name);
+                let ret_ty = match self.tco_mode {
+                    EmitTcoMode::MutualScc { scc, .. } => tco_ret_type(scc.scc_id),
+                    EmitTcoMode::Standalone => proc_ret_type(&self.proc_ir.name),
+                };
                 let _ = write!(self.out, "{pad}return ({ret_ty}){{ ");
                 for (idx, out_reg) in self.proc_ir.outputs.iter().enumerate() {
                     if idx > 0 {
@@ -1194,6 +1492,33 @@ impl<'a> ProcEmitCtx<'a> {
                     );
                 }
             }
+            "wrapping_add_i64" => {
+                let a = self.emit_val(&inputs[0]);
+                let b = self.emit_val(&inputs[1]);
+                let out_var = reg_var_name(&outputs[0].name);
+                let _ = writeln!(
+                    self.out,
+                    "{pad}int64_t {out_var} = (int64_t)((uint64_t)({a}) + (uint64_t)({b}));"
+                );
+            }
+            "wrapping_sub_i64" => {
+                let a = self.emit_val(&inputs[0]);
+                let b = self.emit_val(&inputs[1]);
+                let out_var = reg_var_name(&outputs[0].name);
+                let _ = writeln!(
+                    self.out,
+                    "{pad}int64_t {out_var} = (int64_t)((uint64_t)({a}) - (uint64_t)({b}));"
+                );
+            }
+            "wrapping_mul_i64" => {
+                let a = self.emit_val(&inputs[0]);
+                let b = self.emit_val(&inputs[1]);
+                let out_var = reg_var_name(&outputs[0].name);
+                let _ = writeln!(
+                    self.out,
+                    "{pad}int64_t {out_var} = (int64_t)((uint64_t)({a}) * (uint64_t)({b}));"
+                );
+            }
             "alloc_buf" => {
                 let out_var = reg_var_name(&outputs[0].name);
                 if let Some(seed) = inputs.first() {
@@ -1291,6 +1616,14 @@ impl<'a> ProcEmitCtx<'a> {
                 let _ = writeln!(
                     self.out,
                     "{pad}lam_bytes_t {} = lam_slice_bytes({s}, {off}, {n}, {proc_str});",
+                    reg_var_name(&outputs[0].name)
+                );
+            }
+            "compact_bytes" => {
+                let s = self.emit_val(&inputs[0]);
+                let _ = writeln!(
+                    self.out,
+                    "{pad}lam_bytes_t {} = lam_bytes_compact({s});",
                     reg_var_name(&outputs[0].name)
                 );
             }
@@ -1552,17 +1885,33 @@ fn body_has_self_tail_call(body: &LpvmBody, proc_ir: &LpvmProc) -> bool {
     }
 }
 
-fn collect_body_reads<'a>(body: &'a LpvmBody, proc_ir: &'a LpvmProc, out: &mut BTreeSet<&'a str>) {
-    collect_tail_reads(body, 0, proc_ir, out);
+fn collect_body_reads<'a>(
+    body: &'a LpvmBody,
+    proc_ir: &'a LpvmProc,
+    tco_mode: EmitTcoMode<'_>,
+    out: &mut BTreeSet<&'a str>,
+) {
+    collect_tail_reads(body, 0, proc_ir, tco_mode, out);
 }
 
 fn collect_tail_reads<'a>(
     body: &'a LpvmBody,
     start_goal: usize,
     proc_ir: &'a LpvmProc,
+    tco_mode: EmitTcoMode<'_>,
     out: &mut BTreeSet<&'a str>,
 ) {
-    let is_tco = is_direct_self_tail_call_leaf(body, proc_ir);
+    let is_tco = match tco_mode {
+        EmitTcoMode::Standalone => is_direct_self_tail_call_leaf(body, proc_ir),
+        EmitTcoMode::MutualScc {
+            scc,
+            proc_idx,
+            module,
+            plan,
+        } => plan
+            .intra_scc_tail_target(body, proc_idx, scc.scc_id, module)
+            .is_some(),
+    };
     for goal in &body.goals[start_goal..] {
         for r in goal.input_regs() {
             out.insert(r);
@@ -1589,8 +1938,8 @@ fn collect_tail_reads<'a>(
             if let Some(r) = rhs.as_reg() {
                 out.insert(r);
             }
-            collect_body_reads(on_true, proc_ir, out);
-            collect_body_reads(on_false, proc_ir, out);
+            collect_body_reads(on_true, proc_ir, tco_mode, out);
+            collect_body_reads(on_false, proc_ir, tco_mode, out);
         }
     }
 }

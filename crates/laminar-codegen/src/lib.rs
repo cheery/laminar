@@ -17,6 +17,7 @@ pub mod emit;
 pub mod harness;
 pub mod mangle;
 pub mod prelude;
+pub mod tco;
 pub mod types;
 
 /// Post-DCE goal coordinate `(proc_name, switch_branch_path, goal_index)`:

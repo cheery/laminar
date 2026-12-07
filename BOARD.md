@@ -20,14 +20,6 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 - **postcondition**: `crates/laminar-syntax/` parses, type/linearity-elaborates, and links named `struct` and `enum` definitions (including multi-file imports) and exhaustive `match` expressions directly onto `Tensor`/`Sum` IR per `C-041`, emitting exact structured diagnostics for unknown types/fields/variants, non-exhaustive matches, and linear ADT misuse, with full unit and elaboration tests passing.
 - **verify**: `cargo test --offline -p laminar-syntax`
 
-### C-046: Implement C99 `uint64_t` wrapping `i64` ops, `compact_bytes`, and mutual-TCO SCC trampolines in `crates/laminar-codegen/`
-- **depends_on**: `C-042`
-- **owns**: `crates/laminar-codegen/`
-- **effort**: `standard`
-- **because**: Implementing the C99 lowering half of `C-042` discharges `OQ-011-1`, `OQ-014-1`, and `OQ-012-1` in native binaries with zero C undefined behavior and `O(1)` C stack depth for mutually tail-recursive state machines (`docs/roadmap.md` Bridges 2 & 4).
-- **postcondition**: `crates/laminar-codegen/` lowers `wrapping_{add,sub,mul}_i64` to branch-free `uint64_t` arithmetic, lowers `compact_bytes` directly to `lam_bytes_compact`, fuses mutually tail-recursive multi-procedure SCCs into tagged `switch` trampolines achieving `O(1)` C stack depth, and locks all three features with `cc -std=c99 -Wall -Wextra -Werror -pedantic -O2` differential oracle tests.
-- **verify**: `cargo test --offline -p laminar-codegen`
-
 ### C-047: Add Horizon-6 `.lam` showcase examples and CLI/C99 differential e2e checks
 - **depends_on**: `C-043`, `C-044`, `C-045`, `C-046`
 - **owns**: `examples/`, `crates/laminar-cli/src/`, `crates/laminar-cli/tests/cli_e2e.rs`, `crates/laminar-cli/tests/examples_gallery.rs`
@@ -38,6 +30,7 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Done
 
+- `C-046`: Implement branch-free `uint64_t` C99 lowering for `wrapping_{add,sub,mul}_i64`, direct `lam_bytes_compact` lowering for `compact_bytes`, and Tarjan SCC tagged `switch` mutual-TCO trampolines (`O(1)` C stack depth, coexisting with self-TCO `while (1)`) in `crates/laminar-codegen/` with `cc -std=c99 -Wall -Wextra -Werror -pedantic -O2` oracle tests (`10/10` unit + `24/24` oracle tests, `2026-12-07`).
 - `C-045`: Implement pure builtins `wrapping_{add,sub,mul}_i64` (exact two's-complement `i64` semantics, `Oct_≠` singleton folding + `[MIN_I64, MAX_I64]` bounds safe under `--strict-i64`) and `compact_bytes` (`BytesView::compact` slab detachment + `Oct_≠` forward/backward `len` transfer, `E-FFI-BUILTIN-SHADOW`) across `crates/laminar-{lpvm,verify,pipeline}/` (`21/21` lpvm + `42/42` verify + `30/30` pipeline tests, `2026-12-07`).
 - `C-041`: Specify Stage-1 surface named `struct`/`enum` ADTs, `LL(1)` syntax, linear vs unrestricted `!`-peeling rules, exhaustive `match` lowering onto unboxed `Tensor`/`Sum` with zero kernel growth, module visibility, and 15 `E-ADT-*` diagnostics in `specs/015-surface-adts.md` (`2026-12-07`).
 - `C-042`: Specify pure builtins `wrapping_{add,sub,mul}_i64` (`uint64_t` branch-free C99 lowering, `--strict-i64` safe), `compact_bytes(s: !Bytes) -> !Bytes` (`BytesView::compact`, `lam_bytes_compact`, `E-FFI-BUILTIN-SHADOW`), and mutual-TCO Tarjan SCC tagged `switch` trampolines (`O(1)` C stack depth) in `specs/016-wrapping-compact-tco.md` (`2026-12-07`).

@@ -1,0 +1,92 @@
+// SipHash-Style Bitwise & Wrapping ARX Kernel Showcase
+// (`specs/018-bitwise-and-monitored-c99-ffi.md` §1 & `specs/016-wrapping-compact-tco.md`)
+//
+// Demonstrates:
+// - All six pure, total, UB-free bitwise/shift/rotate `i64` builtins
+//   (`bitand_i64`, `bitor_i64`, `bitxor_i64`, `shl_i64`, `lshr_i64`, `rotr_i64`)
+//   composed with two's-complement wrapping arithmetic (`wrapping_add_i64`,
+//   `wrapping_sub_i64`, `wrapping_mul_i64`).
+// - Stage-4 `Oct_!=` sound non-negative mask (`bitand_i64(word, 255)`) and
+//   positive logical right-shift (`lshr_i64(word, 56)`) range propagation, plus
+//   exact singleton folding of shift/rotate edge identities (`shift = 0, 1, 63, 64`).
+// - Verification under `--strict-i64` with zero `lam_*_i64_checked` overflow
+//   helpers and zero foreign `lam_ext_*` declarations in emitted ISO C99.
+
+extern proc bitand_i64(a: Int, b: Int) -> Int;
+extern proc bitor_i64(a: Int, b: Int) -> Int;
+extern proc bitxor_i64(a: Int, b: Int) -> Int;
+extern proc shl_i64(a: Int, shift: Int) -> Int;
+extern proc lshr_i64(a: Int, shift: Int) -> Int;
+extern proc rotr_i64(a: Int, shift: Int) -> Int;
+extern proc wrapping_add_i64(a: Int, b: Int) -> Int;
+extern proc wrapping_sub_i64(a: Int, b: Int) -> Int;
+extern proc wrapping_mul_i64(a: Int, b: Int) -> Int;
+extern proc len_bytes(s: !Bytes) -> Int;
+extern proc get_byte(s: !Bytes, idx: Int) -> Int;
+
+// Single SipHash-style ARX mixing round combining all 6 bitwise/shift/rotate
+// builtins with wrapping two's-complement arithmetic (100% UB-free in C99).
+proc sip_mix_round(v0: Int, v1: Int, key: Int) -> Int {
+  let s0 = wrapping_add_i64(v0, v1);
+  let r1 = rotr_i64(v1, 51);
+  let x1 = bitxor_i64(r1, s0);
+  let hi = shl_i64(x1, 3);
+  let lo = bitand_i64(lshr_i64(key, 5), 2147483647);
+  let mixed = bitor_i64(bitxor_i64(s0, hi), lo);
+  let scaled = wrapping_mul_i64(mixed, 2862933555777941757);
+  wrapping_sub_i64(scaled, r1)
+}
+
+// Tail-recursive keyed `!Bytes` digest loop (`decreases len(pkt) - idx`).
+// Loop index increment `idx + 1` is statically proven overflow-free under `--strict-i64`.
+requires  0 <= idx && idx <= len(pkt)
+decreases len(pkt) - idx
+proc siphash_loop(pkt: !Bytes, idx: Int, v0: Int, v1: Int, key: Int) -> Int {
+  if idx >= len_bytes(pkt) {
+    bitxor_i64(v0, v1)
+  } else {
+    let b = get_byte(pkt, idx);
+    let m = bitxor_i64(v1, b);
+    let next0 = sip_mix_round(v0, m, key);
+    let next1 = rotr_i64(wrapping_add_i64(v1, next0), 17);
+    siphash_loop(pkt, idx + 1, next0, next1, key)
+  }
+}
+
+// Keyed 64-bit SipHash-style digest over an immutable `!Bytes` slice.
+proc siphash_bytes(pkt: !Bytes, k0: Int, k1: Int) -> Int {
+  let init0 = bitxor_i64(k0, 8317987319222330741);
+  let init1 = bitxor_i64(k1, 7237128888997146477);
+  siphash_loop(pkt, 0, init0, init1, bitxor_i64(k0, k1))
+}
+
+// Extracts low and high octets of any signed 64-bit word.
+// `Oct_!=` proves `0 <= lo <= 255` via non-negative mask bound and
+// `0 <= hi <= 255` via positive logical right-shift bound, erasing both `assert`s
+// and proving `lo + hi` overflow-free under `--strict-i64`.
+ensures 0 <= result && result <= 510
+proc extract_low_high_octets(word: Int) -> Int {
+  let lo = bitand_i64(word, 255);
+  let hi = lshr_i64(word, 56);
+  assert 0 <= lo;
+  assert lo <= 255;
+  assert 0 <= hi;
+  assert hi <= 255;
+  lo + hi
+}
+
+// Statically verified shift/rotate boundary identities folded by `Oct_!=`.
+ensures result == 1
+proc bitwise_boundary_identities() -> Int {
+  let r0 = rotr_i64(1, 0);
+  let r64 = rotr_i64(1, 64);
+  let r1 = rotr_i64(1, 1);
+  let shr_neg1 = lshr_i64(-1, 1);
+  let shl63 = shl_i64(1, 63);
+  assert r0 == 1;
+  assert r64 == 1;
+  assert r1 == -9223372036854775808;
+  assert shr_neg1 == 9223372036854775807;
+  assert shl63 == -9223372036854775808;
+  r0
+}

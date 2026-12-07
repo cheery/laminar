@@ -1,0 +1,8 @@
+// Gold repair: uses the verified built-in `rotr_i64` directly (with zero custom
+// `HostRegistry` shadowing) alongside `bitxor_i64` under `--strict-i64`.
+extern proc rotr_i64(a: Int, shift: Int) -> Int;
+extern proc bitxor_i64(a: Int, b: Int) -> Int;
+
+proc mix_rotate(x: Int, k: Int) -> Int {
+  bitxor_i64(rotr_i64(x, k), 0)
+}

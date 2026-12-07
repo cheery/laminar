@@ -1,0 +1,8 @@
+// Broken: assumes `bitxor_i64(x, 1) > x` (unsound; `bitxor_i64(1, 1) == 0 < 1`).
+extern proc bitxor_i64(a: Int, b: Int) -> Int;
+
+proc extract_byte_or_flip(x: Int) -> Int {
+  let y = bitxor_i64(x, 1);
+  assert y > x;
+  y
+}

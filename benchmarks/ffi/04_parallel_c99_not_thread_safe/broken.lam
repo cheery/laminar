@@ -1,0 +1,38 @@
+// Broken: calls unaudited non-thread-safe custom `extern proc crc32_buf` inside a
+// parallel `--threads 2` C99 reactor (`E-FFI-NOT-THREAD-SAFE`).
+extern proc alloc_buf(seed: Int) -> Buf;
+extern proc crc32_buf(b: Buf / Buf) -> Int
+  ensures 0 <= result && len(post(b)) == len(b);
+extern proc free_buf(b: Buf) -> 1;
+
+reactor LeftWorker {
+  output digest : Int;
+  reaction run stateless (
+    triggers: (startup),
+    effects:  (digest : OutShare(Int))
+  ) -> 1 {
+    let b = alloc_buf(42);
+    let c = crc32_buf(~b);
+    free_buf(b);
+    set(~digest, c);
+  }
+}
+
+reactor RightWorker {
+  output tag : Int;
+  reaction run stateless (
+    triggers: (startup),
+    effects:  (tag : OutShare(Int))
+  ) -> 1 {
+    set(~tag, 7);
+  }
+}
+
+reactor FfiRouter {
+  output digest : Int;
+  output tag    : Int;
+  child left  = LeftWorker;
+  child right = RightWorker;
+  connect left.digest -> digest;
+  connect right.tag   -> tag;
+}

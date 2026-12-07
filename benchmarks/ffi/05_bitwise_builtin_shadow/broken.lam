@@ -1,0 +1,7 @@
+// Broken: pairs with a host attempting to register a custom callback shadowing
+// built-in bitwise primitive `rotr_i64` (`E-FFI-BUILTIN-SHADOW`).
+extern proc rotr_i64(a: Int, shift: Int) -> Int;
+
+proc mix_rotate(x: Int, k: Int) -> Int {
+  rotr_i64(x, k)
+}

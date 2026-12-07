@@ -1,0 +1,24 @@
+// Gold repair: supplies both type arguments `Result(Buf, Int)` at type and
+// constructor sites (and proves owned `match` discarding `Result::Err(_)` under `--strict-i64`).
+extern proc alloc_buf(seed: Int) -> Buf;
+extern proc checksum_and_free(b: Buf) -> Int;
+
+enum Result(T, E) {
+  Ok(T),
+  Err(E),
+}
+
+proc unwrap_or_zero(r: Result(Buf, Int)) -> Int {
+  match r {
+    Result::Ok(b) => checksum_and_free(b),
+    Result::Err(_) => 0,
+  }
+}
+
+proc run_decode(ok: Bool, seed: Int) -> Int {
+  if ok {
+    unwrap_or_zero(Result(Buf, Int)::Ok(alloc_buf(seed)))
+  } else {
+    unwrap_or_zero(Result(Buf, Int)::Err(404))
+  }
+}

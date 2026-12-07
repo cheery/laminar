@@ -15,6 +15,10 @@ Runnable single- and multi-file `.lam` showcase programs exercising Laminar's th
 | **Wrapping `i64` Hash Kernel** | [wrapping_hash_kernel.lam](wrapping_hash_kernel.lam) | Explicit two's-complement 64-bit modular arithmetic (`wrapping_add_i64`, `wrapping_sub_i64`, `wrapping_mul_i64`), `Oct_!=` boundary constant folding, `--strict-i64` verification, and unconditional branch-free `uint64_t` ISO C99 lowering with zero checked-overflow helpers. |
 | **`compact_bytes` Bounded-Heap Header Cache** | [compact_header_cache.lam](compact_header_cache.lam) | First-class `compact_bytes` (`BytesView::compact` / `lam_bytes_compact`), `Oct_!=` `LinDef` & length preservation (`compact_then_slice_first`), and 2,000-step `CompactHeaderCache` reactor detaching 4-word (`32`-byte) headers from 1028-word frames so `LAMINAR_TRACE_EPOCHS=1` proves `O(1)` live slabs/bytes. |
 | **Deep Mutual-TCO State Machine** | [mutual_tco_fsm.lam](mutual_tco_fsm.lam) | Mutually tail-recursive 3-state FSM (`state_a`/`state_b`/`state_c`, `|SCC| = 3`) and linear `Buf` ping-pong (`ping_buf`/`pong_buf`, `|SCC| = 2`) verified under `--strict-i64`, fusing into `lam_tco_run_*` tagged `switch` C99 trampolines executing `300,000+` hops in `O(1)` stack depth. |
+| **Stage-1 Monomorphized Generic ADTs** | [generic_adts.lam](generic_adts.lam) | Parametric `struct Pair(A, B)`, `enum Option(T)`, and `enum Result(T, E)` monomorphized onto unboxed `Tensor`/`Sum` layouts; owned `match` discarding `Result::Err(_)` verified under `--strict-i64` (`BUG-012` / `DCE-LinSumUnpack`); generic `GenericPipeline` reactor (`OutLin`/`OutShare`). |
+| **SipHash-Style Bitwise ARX Kernel** | [siphash_bitwise_kernel.lam](siphash_bitwise_kernel.lam) | All six UB-free `i64` bitwise/shift/rotate builtins (`bitand_i64`, `bitor_i64`, `bitxor_i64`, `shl_i64`, `lshr_i64`, `rotr_i64`) + `wrapping_{add,sub,mul}_i64`, `Oct_!=` non-negative mask / logical-shift range bounds & edge folding, `--strict-i64` branch-free `uint64_t` C99 lowering. |
+| **Parallel Pooled C99 Reactor** | [parallel_pooled_reactor.lam](parallel_pooled_reactor.lam) | Four causally independent `!Bytes` + `compact_bytes` lanes (`W = 4` chains) compiled with `emit-c --strict-i64 --threads 4 --slab-pool` (`cc -std=c99 -pthread -Werror -pedantic -O2`), proving byte-identical `1/4`-thread stdout and `LAMINAR_TRACE_EPOCHS=1` pool recycling (`pool_hits > 10,000`, `O(1)` live slabs). |
+| **Monitored C99 FFI Watchdog** | [monitored_ffi_watchdog.lam](monitored_ffi_watchdog.lam) | Contract-bearing `extern proc` declarations (`read_u16_be`, `append_u32_be`, `host_clock_now_ns`, `host_timer_*`) verified under `--strict-i64` and lowered with `emit-c --monitored-ffi` (Layer-2 linear capability & portable 65-bit `lam_i65_t` Layer-3 contract wrappers) + `DeadlineWatchdog` reactor. |
 
 ## Running Examples
 
@@ -101,9 +105,46 @@ cargo run --offline -p laminar-cli -- emit-c examples/mutual_tco_fsm.lam --entry
 cc -std=c99 -Wall -Wextra -Werror -pedantic -O2 /tmp/mutual_tco.c -o /tmp/mutual_tco && /tmp/mutual_tco
 ```
 
+### 10. Stage-1 Monomorphized Generic ADTs
+
+```bash
+cargo run --offline -p laminar-cli -- verify examples/generic_adts.lam --strict-i64
+cargo run --offline -p laminar-cli -- run examples/generic_adts.lam --entry exercise_result_dce --arg true --arg 30 --strict-i64
+cargo run --offline -p laminar-cli -- run examples/generic_adts.lam --entry exercise_result_dce --arg false --arg 30 --strict-i64
+cargo run --offline -p laminar-cli -- run examples/generic_adts.lam --entry exercise_pair_and_option --arg 10 --arg 'b"LAM"' --strict-i64
+cargo run --offline -p laminar-cli -- run examples/generic_adts.lam --reactor GenericPipeline --steps 5 --strict-i64
+```
+
+### 11. SipHash-Style Bitwise ARX Kernel
+
+```bash
+cargo run --offline -p laminar-cli -- verify examples/siphash_bitwise_kernel.lam --strict-i64
+cargo run --offline -p laminar-cli -- run examples/siphash_bitwise_kernel.lam --entry siphash_bytes --arg 'b"LAM\x01"' --arg 12345 --arg 67890 --strict-i64
+cargo run --offline -p laminar-cli -- run examples/siphash_bitwise_kernel.lam --entry extract_low_high_octets --arg -1 --strict-i64
+cargo run --offline -p laminar-cli -- emit-c examples/siphash_bitwise_kernel.lam --entry siphash_bytes --arg 'b"LAM\x01"' --arg 12345 --arg 67890 --strict-i64 > /tmp/siphash.c
+cc -std=c99 -Wall -Wextra -Werror -pedantic -O2 /tmp/siphash.c -o /tmp/siphash && /tmp/siphash
+```
+
+### 12. Parallel Pooled C99 Reactor
+
+```bash
+cargo run --offline -p laminar-cli -- verify examples/parallel_pooled_reactor.lam --strict-i64
+cargo run --offline -p laminar-cli -- run examples/parallel_pooled_reactor.lam --reactor ParallelHeaderCache --steps 500 --threads 4 --strict-i64
+cargo run --offline -p laminar-cli -- emit-c examples/parallel_pooled_reactor.lam --reactor ParallelHeaderCache --steps 500 --threads 4 --slab-pool --strict-i64 > /tmp/parallel_pooled.c
+cc -std=c99 -pthread -Wall -Wextra -Werror -pedantic -O2 /tmp/parallel_pooled.c -o /tmp/parallel_pooled && LAMINAR_TRACE_EPOCHS=1 /tmp/parallel_pooled
+```
+
+### 13. Monitored C99 FFI Watchdog
+
+```bash
+cargo run --offline -p laminar-cli -- verify examples/monitored_ffi_watchdog.lam --strict-i64
+cargo run --offline -p laminar-cli -- emit-c examples/monitored_ffi_watchdog.lam --strict-i64 --monitored-ffi > /tmp/monitored_ffi_watchdog.c
+cc -std=c99 -Wall -Wextra -Werror -pedantic -O2 -c /tmp/monitored_ffi_watchdog.c -o /tmp/monitored_ffi_watchdog.o
+```
+
 ## Automated Differential Gallery Suite
 
-Run the full gallery check (covering `check`, `verify`, `emit-c` library compilation, `laminar run` vs `cc -std=c99 -Wall -Wextra -Werror -pedantic -O2` differential stdout equivalence, `LAMINAR_TRACE_EPOCHS` bounded-heap telemetry, zero checked-overflow helper elision, and `300,000`-hop `O(1)`-stack mutual-TCO execution for every file under `examples/`):
+Run the full gallery check (covering `check`, `verify`, `emit-c` library compilation, `laminar run` vs `cc -std=c99 [-pthread] -Wall -Wextra -Werror -pedantic -O2` differential stdout equivalence, `LAMINAR_TRACE_EPOCHS` bounded-heap and `--slab-pool` telemetry, `--monitored-ffi` Layer-2/3 traps, zero checked-overflow helper elision, and `300,000`-hop `O(1)`-stack mutual-TCO execution for every file under `examples/`):
 
 ```bash
 cargo test --offline -p laminar-cli --test examples_gallery

@@ -24,7 +24,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use laminar_cli::run_cli_with_host;
-use laminar_lpvm::{HostPurity, HostRegistry, SharedBytes};
+use laminar_core::PlainType;
+use laminar_lpvm::{ExternSig, HostPurity, HostRegistry, SharedBytes};
+use laminar_pipeline::{render_diagnostics, DiagnosticFormat};
 
 static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -91,21 +93,29 @@ fn run_laminar_bin(args: &[String]) -> (i32, String, String) {
     )
 }
 
-fn compile_and_run_c99(tag: &str, c_src: &str) -> (i32, String, String) {
+fn compile_and_run_c99_with_flags(
+    tag: &str,
+    c_src: &str,
+    pthread: bool,
+) -> (i32, String, String) {
     let tmp = TempBuildDir::new(tag);
     let c_path = tmp.dir.join("main.c");
     let bin_path = tmp.dir.join("prog");
     fs::write(&c_path, c_src).expect("write emitted c99 source");
 
-    let cc_out = Command::new("cc")
-        .args([
-            "-std=c99",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-pedantic",
-            "-O2",
-        ])
+    let mut cmd = Command::new("cc");
+    cmd.args([
+        "-std=c99",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-pedantic",
+        "-O2",
+    ]);
+    if pthread {
+        cmd.arg("-pthread");
+    }
+    let cc_out = cmd
         .arg(&c_path)
         .arg("-o")
         .arg(&bin_path)
@@ -113,7 +123,7 @@ fn compile_and_run_c99(tag: &str, c_src: &str) -> (i32, String, String) {
         .expect("invoke cc");
     assert!(
         cc_out.status.success(),
-        "cc failed for `{tag}`:\nstderr:\n{}\n--- C99 ---\n{c_src}",
+        "cc failed for `{tag}` (pthread={pthread}):\nstderr:\n{}\n--- C99 ---\n{c_src}",
         String::from_utf8_lossy(&cc_out.stderr),
     );
 
@@ -125,6 +135,10 @@ fn compile_and_run_c99(tag: &str, c_src: &str) -> (i32, String, String) {
         String::from_utf8(run_out.stdout).expect("c99 stdout utf8"),
         String::from_utf8(run_out.stderr).expect("c99 stderr utf8"),
     )
+}
+
+fn compile_and_run_c99(tag: &str, c_src: &str) -> (i32, String, String) {
+    compile_and_run_c99_with_flags(tag, c_src, false)
 }
 
 fn compile_c99_library_object(tag: &str, c_src: &str) {
@@ -521,6 +535,8 @@ enum BrokenTrigger<'a> {
     RunReactor { reactor: &'a str, steps: usize, threads: usize },
     EmitCLibrary,
     EmitCProc { entry: &'a str, args: &'a [&'a str] },
+    EmitCReactor { reactor: &'a str, steps: usize, threads: usize },
+    HostBuiltinShadow { builtin: &'a str },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -536,6 +552,12 @@ enum GoldRunSpec<'a> {
         steps: usize,
         expected_substrings: &'a [&'a str],
         assert_no_checked_i64_ops: bool,
+    },
+    StandaloneParallelReactor {
+        reactor: &'a str,
+        steps: usize,
+        threads: usize,
+        expected_substrings: &'a [&'a str],
     },
     HostProc {
         entry: &'a str,
@@ -567,6 +589,7 @@ const REQUIRED_FAMILIES: &[&str] = &[
     "E-VERIFY-",
     "E-FFI-",
     "E-CODEGEN-",
+    "E-ADT-",
 ];
 
 const BENCHMARKS: &[BenchmarkCase<'static>] = &[
@@ -765,6 +788,22 @@ const BENCHMARKS: &[BenchmarkCase<'static>] = &[
             assert_no_checked_i64_ops: true,
         },
     },
+    BenchmarkCase {
+        id: "verify/05_bitwise_unsound_order",
+        family_prefix: "E-VERIFY-",
+        expected_code: "E-VERIFY-UNPROVEN-ASSERT",
+        expected_violation_substr: "assert_cmp",
+        expected_repair_substr: "requires",
+        host_fixture: HostFixture::None,
+        broken_trigger: BrokenTrigger::Verify { strict_i64: true },
+        gold_strict_i64: true,
+        gold_run: GoldRunSpec::StandaloneProc {
+            entry: "extract_byte_or_flip",
+            args: &["-1"],
+            expected_substrings: &["outputs = [255]"],
+            assert_no_checked_i64_ops: true,
+        },
+    },
     // --- Family 4: E-FFI-* ---
     BenchmarkCase {
         id: "ffi/01_unbound_extern",
@@ -827,6 +866,49 @@ const BENCHMARKS: &[BenchmarkCase<'static>] = &[
             ],
         },
     },
+    BenchmarkCase {
+        id: "ffi/04_parallel_c99_not_thread_safe",
+        family_prefix: "E-FFI-",
+        expected_code: "E-FFI-NOT-THREAD-SAFE",
+        expected_violation_substr: "crc32_buf",
+        expected_repair_substr: "thread safety",
+        host_fixture: HostFixture::None,
+        broken_trigger: BrokenTrigger::EmitCReactor {
+            reactor: "FfiRouter",
+            steps: 2,
+            threads: 2,
+        },
+        gold_strict_i64: true,
+        gold_run: GoldRunSpec::StandaloneParallelReactor {
+            reactor: "FfiRouter",
+            steps: 2,
+            threads: 2,
+            expected_substrings: &[
+                "OK: FfiRouter completed 1 tag step(s) through (0, 0)",
+                "last output digest = Present(21)",
+                "last output tag = Present(7)",
+                "live_bufs = 0, leaked = 0",
+            ],
+        },
+    },
+    BenchmarkCase {
+        id: "ffi/05_bitwise_builtin_shadow",
+        family_prefix: "E-FFI-",
+        expected_code: "E-FFI-BUILTIN-SHADOW",
+        expected_violation_substr: "rotr_i64",
+        expected_repair_substr: "host_rotr_i64",
+        host_fixture: HostFixture::None,
+        broken_trigger: BrokenTrigger::HostBuiltinShadow {
+            builtin: "rotr_i64",
+        },
+        gold_strict_i64: true,
+        gold_run: GoldRunSpec::StandaloneProc {
+            entry: "mix_rotate",
+            args: &["1", "1"],
+            expected_substrings: &["outputs = [-9223372036854775808]"],
+            assert_no_checked_i64_ops: true,
+        },
+    },
     // --- Family 5: E-CODEGEN-* ---
     BenchmarkCase {
         id: "codegen/01_unsupported_empty_type",
@@ -860,6 +942,61 @@ const BENCHMARKS: &[BenchmarkCase<'static>] = &[
             entry: "encode_sample",
             args: &["20"],
             expected_substrings: &["outputs = [41]"],
+            assert_no_checked_i64_ops: true,
+        },
+    },
+    // --- Family 6: E-ADT-* (Horizon-7 Generic ADTs) ---
+    BenchmarkCase {
+        id: "adt/01_generic_type_arity_mismatch",
+        family_prefix: "E-ADT-",
+        expected_code: "E-ADT-TYPE-ARITY-MISMATCH",
+        expected_violation_substr: "Result",
+        expected_repair_substr: "type argument",
+        host_fixture: HostFixture::None,
+        broken_trigger: BrokenTrigger::Check,
+        gold_strict_i64: true,
+        gold_run: GoldRunSpec::StandaloneProc {
+            entry: "run_decode",
+            args: &["false", "42"],
+            expected_substrings: &[
+                "outputs = [0]",
+                "live_bufs = 0, frozen_bufs = 0, freed_bufs = 0",
+            ],
+            assert_no_checked_i64_ops: true,
+        },
+    },
+    BenchmarkCase {
+        id: "adt/02_polymorphic_recursive_adt",
+        family_prefix: "E-ADT-",
+        expected_code: "E-ADT-RECURSIVE-TYPE",
+        expected_violation_substr: "Nest",
+        expected_repair_substr: "cycle",
+        host_fixture: HostFixture::None,
+        broken_trigger: BrokenTrigger::Check,
+        gold_strict_i64: true,
+        gold_run: GoldRunSpec::StandaloneProc {
+            entry: "score_pair",
+            args: &["19", "23"],
+            expected_substrings: &["outputs = [42]"],
+            assert_no_checked_i64_ops: true,
+        },
+    },
+    BenchmarkCase {
+        id: "adt/03_linear_generic_shared",
+        family_prefix: "E-ADT-",
+        expected_code: "E-ADT-LINEAR-SHARED",
+        expected_violation_substr: "Pair(Int, Buf)",
+        expected_repair_substr: "freeze_buf",
+        host_fixture: HostFixture::None,
+        broken_trigger: BrokenTrigger::Check,
+        gold_strict_i64: true,
+        gold_run: GoldRunSpec::StandaloneProc {
+            entry: "run_shared",
+            args: &["41"],
+            expected_substrings: &[
+                "outputs = [42]",
+                "live_bufs = 0, frozen_bufs = 1, freed_bufs = 0",
+            ],
             assert_no_checked_i64_ops: true,
         },
     },
@@ -923,6 +1060,25 @@ fn build_broken_cli_args(
                 args.push(a.to_string());
             }
         }
+        BrokenTrigger::EmitCReactor {
+            reactor,
+            steps,
+            threads,
+        } => {
+            args.push("emit-c".to_string());
+            args.push(file_arg.to_string());
+            args.push("--reactor".to_string());
+            args.push(reactor.to_string());
+            args.push("--steps".to_string());
+            args.push(steps.to_string());
+            if threads > 1 {
+                args.push("--threads".to_string());
+                args.push(threads.to_string());
+            }
+        }
+        BrokenTrigger::HostBuiltinShadow { .. } => {
+            unreachable!("HostBuiltinShadow is handled directly via HostRegistry::register_raw")
+        }
     }
     args.push(diag_flag.to_string());
     args
@@ -982,9 +1138,29 @@ fn verify_benchmark_case(case: &BenchmarkCase<'_>) {
     // Phase 1: `broken.lam` MUST fail with exit code 1 and exact structured
     // diagnostics in BOTH `--diagnostics=text` and `--diagnostics=json`.
     // ------------------------------------------------------------------------
-    let (txt_rc, txt_out, txt_err) = invoke_case_cli(case, &broken_path, "broken.lam", |f| {
-        build_broken_cli_args(f, case.broken_trigger, "--diagnostics=text")
-    });
+    let (txt_rc, txt_out, txt_err, json_rc, json_out, json_err) =
+        if let BrokenTrigger::HostBuiltinShadow { builtin } = case.broken_trigger {
+            let sig = ExternSig::new(
+                builtin,
+                vec![PlainType::int(), PlainType::int()],
+                vec![PlainType::int()],
+            );
+            let mut host = HostRegistry::new();
+            let diag = *host
+                .register_raw(sig, HostPurity::Pure, |_ctx, args| Ok(vec![args[0].clone()]))
+                .expect_err("builtin shadowing must be rejected");
+            let txt = render_diagnostics(std::slice::from_ref(&diag), DiagnosticFormat::Text);
+            let json = render_diagnostics(std::slice::from_ref(&diag), DiagnosticFormat::JsonLines);
+            (1, txt, String::new(), 1, json, String::new())
+        } else {
+            let (tr, to, te) = invoke_case_cli(case, &broken_path, "broken.lam", |f| {
+                build_broken_cli_args(f, case.broken_trigger, "--diagnostics=text")
+            });
+            let (jr, jo, je) = invoke_case_cli(case, &broken_path, "broken.lam", |f| {
+                build_broken_cli_args(f, case.broken_trigger, "--diagnostics=json")
+            });
+            (tr, to, te, jr, jo, je)
+        };
     assert_eq!(
         txt_rc, 1,
         "expected exit code 1 for broken `{}` (text), got {txt_rc}:\nstdout:\n{txt_out}\nstderr:\n{txt_err}",
@@ -1012,9 +1188,6 @@ fn verify_benchmark_case(case: &BenchmarkCase<'_>) {
         case.id
     );
 
-    let (json_rc, json_out, json_err) = invoke_case_cli(case, &broken_path, "broken.lam", |f| {
-        build_broken_cli_args(f, case.broken_trigger, "--diagnostics=json")
-    });
     assert_eq!(
         json_rc, 1,
         "expected exit code 1 for broken `{}` (json), got {json_rc}:\nstdout:\n{json_out}\nstderr:\n{json_err}",
@@ -1044,12 +1217,25 @@ fn verify_benchmark_case(case: &BenchmarkCase<'_>) {
         case.family_prefix,
         case.id
     );
-    assert!(
-        matching.file.ends_with("broken.lam"),
-        "unexpected `location.file` `{}` for `{}`",
-        matching.file,
-        case.id
-    );
+    match case.broken_trigger {
+        BrokenTrigger::HostBuiltinShadow { builtin } => {
+            assert_eq!(
+                matching.file,
+                format!("host_registry:{builtin}"),
+                "unexpected `location.file` `{}` for `{}`",
+                matching.file,
+                case.id
+            );
+        }
+        _ => {
+            assert!(
+                matching.file.ends_with("broken.lam"),
+                "unexpected `location.file` `{}` for `{}`",
+                matching.file,
+                case.id
+            );
+        }
+    }
     assert!(
         matching.start_line >= 1
             && matching.start_col >= 1
@@ -1324,6 +1510,90 @@ fn verify_benchmark_case(case: &BenchmarkCase<'_>) {
                 );
             }
         }
+        GoldRunSpec::StandaloneParallelReactor {
+            reactor,
+            steps,
+            threads,
+            expected_substrings,
+        } => {
+            let mut run1_args = vec![
+                "run".to_string(),
+                gold_str.clone(),
+                "--reactor".to_string(),
+                reactor.to_string(),
+                "--steps".to_string(),
+                steps.to_string(),
+                "--threads".to_string(),
+                "1".to_string(),
+            ];
+            let mut run_n_args = vec![
+                "run".to_string(),
+                gold_str.clone(),
+                "--reactor".to_string(),
+                reactor.to_string(),
+                "--steps".to_string(),
+                steps.to_string(),
+                "--threads".to_string(),
+                threads.to_string(),
+            ];
+            let mut emit1_args = vec![
+                "emit-c".to_string(),
+                gold_str.clone(),
+                "--reactor".to_string(),
+                reactor.to_string(),
+                "--steps".to_string(),
+                steps.to_string(),
+                "--threads".to_string(),
+                "1".to_string(),
+            ];
+            let mut emit_n_args = vec![
+                "emit-c".to_string(),
+                gold_str.clone(),
+                "--reactor".to_string(),
+                reactor.to_string(),
+                "--steps".to_string(),
+                steps.to_string(),
+                "--threads".to_string(),
+                threads.to_string(),
+                "--slab-pool".to_string(),
+            ];
+            if case.gold_strict_i64 {
+                for cmd in [&mut run1_args, &mut run_n_args, &mut emit1_args, &mut emit_n_args] {
+                    cmd.push("--strict-i64".to_string());
+                }
+            }
+            let (r1_rc, r1_out, r1_err) = run_laminar_bin(&run1_args);
+            assert_eq!(r1_rc, 0, "gold `{}` run --threads 1 failed: {r1_out}\n{r1_err}", case.id);
+            assert!(r1_err.is_empty());
+
+            let (rn_rc, rn_out, rn_err) = run_laminar_bin(&run_n_args);
+            assert_eq!(rn_rc, 0, "gold `{}` run --threads {threads} failed: {rn_out}\n{rn_err}", case.id);
+            assert!(rn_err.is_empty());
+            assert_eq!(rn_out, r1_out, "gold `{}` run 1-vs-{threads} mismatch", case.id);
+
+            let (e1_rc, c1_src, e1_err) = run_laminar_bin(&emit1_args);
+            assert_eq!(e1_rc, 0, "gold `{}` emit-c --threads 1 failed: {c1_src}\n{e1_err}", case.id);
+            assert!(e1_err.is_empty());
+            assert!(!c1_src.contains("pthread_"));
+            let (c1_rc, c1_out, c1_err) = compile_and_run_c99_with_flags(&format!("{tag}_t1"), &c1_src, false);
+            assert_eq!(c1_rc, 0, "gold `{}` c99 t1 failed: {c1_err}", case.id);
+            assert_eq!(c1_out, r1_out);
+
+            let (en_rc, cn_src, en_err) = run_laminar_bin(&emit_n_args);
+            assert_eq!(en_rc, 0, "gold `{}` emit-c --threads {threads} failed: {cn_src}\n{en_err}", case.id);
+            assert!(en_err.is_empty());
+            let (cn_rc, cn_out, cn_err) = compile_and_run_c99_with_flags(&format!("{tag}_t{threads}"), &cn_src, true);
+            assert_eq!(cn_rc, 0, "gold `{}` c99 t{threads} failed: {cn_err}", case.id);
+            assert_eq!(cn_out, r1_out);
+
+            for &sub in expected_substrings {
+                assert!(
+                    cn_out.contains(sub),
+                    "expected `{sub}` in gold `{}` parallel C99 output:\n{cn_out}",
+                    case.id
+                );
+            }
+        }
         GoldRunSpec::HostProc {
             entry,
             args,
@@ -1527,4 +1797,9 @@ fn bench_family_ffi() {
 #[test]
 fn bench_family_codegen() {
     verify_family("E-CODEGEN-");
+}
+
+#[test]
+fn bench_family_adt() {
+    verify_family("E-ADT-");
 }

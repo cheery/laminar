@@ -1,0 +1,37 @@
+// Gold repair: replaces unaudited foreign `crc32_buf` with verified built-in
+// bitwise/checksum primitives that execute lock-free across `--threads 2` C99 workers.
+extern proc alloc_buf(seed: Int) -> Buf;
+extern proc checksum_and_free(b: Buf) -> Int;
+extern proc rotr_i64(a: Int, shift: Int) -> Int;
+extern proc bitxor_i64(a: Int, b: Int) -> Int;
+
+reactor LeftWorker {
+  output digest : Int;
+  reaction run stateless (
+    triggers: (startup),
+    effects:  (digest : OutShare(Int))
+  ) -> 1 {
+    let b = alloc_buf(42);
+    let c = bitxor_i64(rotr_i64(checksum_and_free(b), 1), 0);
+    set(~digest, c);
+  }
+}
+
+reactor RightWorker {
+  output tag : Int;
+  reaction run stateless (
+    triggers: (startup),
+    effects:  (tag : OutShare(Int))
+  ) -> 1 {
+    set(~tag, 7);
+  }
+}
+
+reactor FfiRouter {
+  output digest : Int;
+  output tag    : Int;
+  child left  = LeftWorker;
+  child right = RightWorker;
+  connect left.digest -> digest;
+  connect right.tag   -> tag;
+}

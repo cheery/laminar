@@ -1,0 +1,35 @@
+// Gold repair: freezes `Buf` into `!Bytes` so `Pair(Int, !Bytes)` is unrestricted (`!`-shareable).
+extern proc alloc_buf(seed: Int) -> Buf;
+extern proc freeze_buf(b: Buf) -> !Bytes;
+extern proc len_bytes(s: !Bytes) -> Int;
+
+struct Pair(A, B) {
+  first: A,
+  second: B,
+}
+
+ensures 0 <= result && result <= 1000000
+proc clamp_metric(x: Int) -> Int {
+  if x < 0 {
+    0
+  } else {
+    if x > 1000000 {
+      1000000
+    } else {
+      x
+    }
+  }
+}
+
+ensures 0 <= result && result <= 2000000
+proc inspect_shared(p: !Pair(Int, !Bytes)) -> Int {
+  clamp_metric(p.first) + clamp_metric(len_bytes(p.second))
+}
+
+requires 0 <= seed && seed <= 1000000
+ensures  0 <= result && result <= 2000000
+proc run_shared(seed: Int) -> Int {
+  let frozen = freeze_buf(alloc_buf(seed));
+  let p = Pair(Int, !Bytes) { first: seed, second: frozen };
+  inspect_shared(p)
+}

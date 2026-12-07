@@ -1161,8 +1161,22 @@ OK: Router completed 1 tag step(s) through (0, 0)
                 "CLI ERROR: --threads is only valid with --reactor <Name>, not --entry <proc>\n",
             ),
             (
-                &["emit-c", multicast_str, "--reactor", "Router", "--threads", "2", diag_mode],
-                "CLI ERROR: --threads is only valid with laminar run --reactor <Name>\n",
+                &["emit-c", multicast_str, "--threads", "2", diag_mode],
+                "CLI ERROR: --threads is only valid with --reactor <Name>, not library mode\n",
+            ),
+            (
+                &[
+                    "emit-c",
+                    frame_str,
+                    "--entry",
+                    "build_and_verify_frame",
+                    "--arg",
+                    "41",
+                    "--threads",
+                    "2",
+                    diag_mode,
+                ],
+                "CLI ERROR: --threads is only valid with --reactor <Name>, not --entry <proc>\n",
             ),
             (
                 &["check", multicast_str, "--threads", "2", diag_mode],
@@ -2006,6 +2020,528 @@ proc bad_wrap_monotone(x: Int) -> Int {
         bad_wrap_s.contains("E-VERIFY-UNPROVEN-ASSERT"),
         "expected E-VERIFY-UNPROVEN-ASSERT:\n{bad_wrap_s}"
     );
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+fn compile_c99_binary_with_flags(
+    dir: &std::path::Path,
+    name: &str,
+    c_src: &str,
+    pthread: bool,
+) -> std::path::PathBuf {
+    let sub = dir.join(name);
+    fs::create_dir_all(&sub).expect("create c99 build subdir");
+    let c_path = sub.join("main.c");
+    let out_bin = sub.join("prog");
+    fs::write(&c_path, c_src).expect("write c99 source");
+
+    let mut cmd = Command::new("cc");
+    cmd.args([
+        "-std=c99",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-pedantic",
+        "-O2",
+    ]);
+    if pthread {
+        cmd.arg("-pthread");
+    }
+    let cc_out = cmd
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&out_bin)
+        .output()
+        .expect("invoke cc");
+    assert!(
+        cc_out.status.success(),
+        "cc failed for `{name}` (pthread={pthread}):\nstderr:\n{}\n--- C99 ---\n{c_src}",
+        String::from_utf8_lossy(&cc_out.stderr),
+    );
+    out_bin
+}
+
+#[test]
+fn laminar_horizon7_emit_c_threads_slab_pool_and_monitored_ffi_e2e() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("laminar_h7_emit_c_e2e_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+    let bin = env!("CARGO_BIN_EXE_laminar");
+    let router_path = tmp_dir.join("multicast_router.lam");
+    fs::write(&router_path, MULTICAST_ROUTER_POS01_SRC).expect("write multicast_router.lam");
+    let router_str = router_path.to_str().unwrap();
+
+    let counter_path = tmp_dir.join("frame_counter_daemon.lam");
+    fs::write(&counter_path, EPOCH_FRAME_COUNTER_2500_SRC).expect("write frame_counter_daemon.lam");
+    let counter_str = counter_path.to_str().unwrap();
+
+    // 1. Subprocess exit-code-`2` flag validation in both text and JSONL modes.
+    for diag_mode in ["--diagnostics=text", "--diagnostics=json"] {
+        let bad_cases: &[(&[&str], &str)] = &[
+            (
+                &["emit-c", router_str, "--reactor", "Router", "--threads", "0", diag_mode],
+                "CLI ERROR: invalid --threads 0 (expected positive integer in 1..=256)\n",
+            ),
+            (
+                &["emit-c", router_str, "--reactor", "Router", "--threads=257", diag_mode],
+                "CLI ERROR: invalid --threads 257 (expected positive integer in 1..=256)\n",
+            ),
+            (
+                &["emit-c", router_str, "--reactor", "Router", "--threads", "abc", diag_mode],
+                "CLI ERROR: invalid --threads abc (expected positive integer in 1..=256)\n",
+            ),
+            (
+                &["emit-c", router_str, "--reactor", "Router", diag_mode, "--threads"],
+                "CLI ERROR: missing thread count after --threads\n",
+            ),
+            (
+                &["emit-c", router_str, "--reactor", "Router", "--threads=", diag_mode],
+                "CLI ERROR: missing thread count after --threads\n",
+            ),
+            (
+                &["emit-c", router_str, "--threads", "4", diag_mode],
+                "CLI ERROR: --threads is only valid with --reactor <Name>, not library mode\n",
+            ),
+            (
+                &["check", router_str, "--slab-pool", diag_mode],
+                "CLI ERROR: --slab-pool is only valid with laminar emit-c\n",
+            ),
+            (
+                &["verify", router_str, "--slab-pool", diag_mode],
+                "CLI ERROR: --slab-pool is only valid with laminar emit-c\n",
+            ),
+            (
+                &["emit-lpvm", router_str, "--slab-pool", diag_mode],
+                "CLI ERROR: --slab-pool is only valid with laminar emit-c\n",
+            ),
+            (
+                &["run", router_str, "--reactor", "Router", "--slab-pool", diag_mode],
+                "CLI ERROR: --slab-pool is only valid with laminar emit-c\n",
+            ),
+            (
+                &["check", router_str, "--monitored-ffi", diag_mode],
+                "CLI ERROR: unknown option `--monitored-ffi` for `laminar check`\n",
+            ),
+            (
+                &["verify", router_str, "--monitored-ffi", diag_mode],
+                "CLI ERROR: unknown option `--monitored-ffi` for `laminar verify`\n",
+            ),
+            (
+                &["emit-lpvm", router_str, "--monitored-ffi", diag_mode],
+                "CLI ERROR: unknown option `--monitored-ffi` for `laminar emit-lpvm`\n",
+            ),
+            (
+                &["run", router_str, "--reactor", "Router", "--monitored-ffi", diag_mode],
+                "CLI ERROR: unknown option `--monitored-ffi` for `laminar run`\n",
+            ),
+            (
+                &["emit-c", router_str, "--no-verify", "--strict-i64", diag_mode],
+                "CLI ERROR: cannot combine `--strict-i64` with `--no-verify` on `laminar emit-c` (Stage-5 `Oct_≠` verification is disabled)\n",
+            ),
+        ];
+
+        for &(args, expected_err) in bad_cases {
+            let out = Command::new(bin)
+                .args(args)
+                .output()
+                .expect("spawn invalid h7 flag");
+            assert_eq!(out.status.code(), Some(2), "expected exit 2 for {args:?}");
+            assert!(out.stdout.is_empty(), "expected empty stdout for {args:?}");
+            assert_eq!(
+                String::from_utf8(out.stderr).expect("utf8 stderr"),
+                expected_err,
+                "args={args:?}"
+            );
+        }
+    }
+
+    // 2. `emit-c --reactor Router --threads 1` (zero pthread) vs `--threads 4 --slab-pool`
+    //    (POSIX `pthread`) byte-identical to `laminar run --threads 1/4`.
+    let run_out = Command::new(bin)
+        .args(["run", router_str, "--reactor", "Router", "--steps", "4", "--threads", "4"])
+        .output()
+        .expect("run Router t4");
+    assert_eq!(run_out.status.code(), Some(0));
+    let expected_router = String::from_utf8(run_out.stdout).expect("utf8");
+
+    let c_t1 = Command::new(bin)
+        .args(["emit-c", router_str, "--reactor", "Router", "--steps", "4", "--threads", "1"])
+        .output()
+        .expect("emit-c Router t1");
+    assert_eq!(c_t1.status.code(), Some(0));
+    let c_t1_src = String::from_utf8(c_t1.stdout).expect("utf8");
+    assert!(!c_t1_src.contains("_POSIX_C_SOURCE"));
+    assert!(!c_t1_src.contains("<pthread.h>"));
+    assert!(!c_t1_src.contains("pthread_"));
+    let t1_bin = compile_c99_binary_with_flags(&tmp_dir, "router_t1", &c_t1_src, false);
+    let t1_run = Command::new(&t1_bin).output().expect("exec router_t1");
+    assert_eq!(t1_run.status.code(), Some(0));
+    assert_eq!(String::from_utf8(t1_run.stdout).expect("utf8"), expected_router);
+
+    let c_t4 = Command::new(bin)
+        .args([
+            "emit-c",
+            router_str,
+            "--reactor",
+            "Router",
+            "--steps",
+            "4",
+            "--threads",
+            "4",
+            "--slab-pool",
+        ])
+        .output()
+        .expect("emit-c Router t4 slab-pool");
+    assert_eq!(c_t4.status.code(), Some(0));
+    let c_t4_src = String::from_utf8(c_t4.stdout).expect("utf8");
+    assert!(c_t4_src.contains("#include <pthread.h>"));
+    let t4_bin = compile_c99_binary_with_flags(&tmp_dir, "router_t4_pool", &c_t4_src, true);
+    let t4_run = Command::new(&t4_bin)
+        .env("LAMINAR_TRACE_EPOCHS", "1")
+        .output()
+        .expect("exec router_t4_pool");
+    assert_eq!(t4_run.status.code(), Some(0));
+    assert_eq!(String::from_utf8(t4_run.stdout).expect("utf8"), expected_router);
+    let t4_stderr = String::from_utf8(t4_run.stderr).expect("utf8");
+    assert!(t4_stderr.contains("LAMINAR EPOCH STATS:"));
+    assert!(t4_stderr.contains("pool_hits="));
+    assert!(t4_stderr.contains("pool_misses="));
+
+    // 3. Single-threaded `--slab-pool` on 2,500-step `FrameCounterDaemon`:
+    //    zero `pthread` symbols and exact steady-state warmup metrics (`pool_misses=2`, `pool_hits=4996`).
+    let pool_emit = Command::new(bin)
+        .args([
+            "emit-c",
+            counter_str,
+            "--reactor",
+            "FrameCounterDaemon",
+            "--steps",
+            "2500",
+            "--slab-pool",
+            "--strict-i64",
+        ])
+        .output()
+        .expect("emit-c FrameCounterDaemon --slab-pool");
+    assert_eq!(pool_emit.status.code(), Some(0));
+    let pool_src = String::from_utf8(pool_emit.stdout).expect("utf8");
+    assert!(!pool_src.contains("pthread_"));
+    let pool_bin = compile_c99_binary_with_flags(&tmp_dir, "counter_2500_pool", &pool_src, false);
+    let pool_run = Command::new(&pool_bin)
+        .env("LAMINAR_TRACE_EPOCHS", "1")
+        .output()
+        .expect("exec counter_2500_pool");
+    assert_eq!(pool_run.status.code(), Some(0));
+    let pool_stderr = String::from_utf8(pool_run.stderr).expect("utf8");
+    assert!(
+        pool_stderr.contains("pool_hits=4996 pool_misses=2 pool_recycled=4998 pool_cached_slabs=2"),
+        "unexpected pool telemetry:\n{pool_stderr}"
+    );
+
+    // 4. `emit-c --no-verify --monitored-ffi`: portable 65-bit `lam_i65_t` catches
+    //    `INT64_MAX + 1 <= INT64_MAX` caller precondition violation without `__int128`.
+    let i65_path = tmp_dir.join("i65_contract.lam");
+    fs::write(
+        &i65_path,
+        "\
+extern proc inc_bounded(x: Int) -> Int
+  requires x + 1 <= 9223372036854775807
+  ensures  result == x + 1;
+
+proc call_inc(x: Int) -> Int {
+  inc_bounded(x)
+}
+",
+    )
+    .expect("write i65_contract.lam");
+    let i65_emit = Command::new(bin)
+        .args([
+            "emit-c",
+            i65_path.to_str().unwrap(),
+            "--no-verify",
+            "--monitored-ffi",
+        ])
+        .output()
+        .expect("emit-c i65 monitored");
+    assert_eq!(i65_emit.status.code(), Some(0), "{i65_emit:?}");
+    let mut i65_c = String::from_utf8(i65_emit.stdout).expect("utf8");
+    assert!(!i65_c.contains("__int128"));
+    i65_c.push_str(
+        r#"
+int64_t lam_ext_inc_bounded(int64_t x) {
+    return x + INT64_C(1);
+}
+int main(void) {
+    (void)lam_p_call_inc(INT64_MAX);
+    return 0;
+}
+"#,
+    );
+    let (rc, out, err) = compile_and_run_c99(&tmp_dir, "i65_caller_trap", &[("main.c", &i65_c)]);
+    assert_eq!(rc, 1, "expected caller i65 trap exit 1, stdout={out}");
+    assert!(
+        err.contains("LAMINAR RUNTIME TRAP [E-FFI-CONTRACT-VIOLATION] (caller):"),
+        "stderr={err}"
+    );
+    assert!(err.contains("9223372036854775808"), "expected exact i65 value in stderr:\n{err}");
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn laminar_horizon7_generic_adt_diagnostics_and_bitwise_shadow_e2e() {
+    use laminar_core::PlainType;
+    use laminar_lpvm::{ExternSig, HostPurity, HostRegistry, E_FFI_BUILTIN_SHADOW};
+    use laminar_pipeline::{render_diagnostics, DiagnosticFormat};
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("laminar_h7_adt_diag_e2e_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+    let bin = env!("CARGO_BIN_EXE_laminar");
+
+    // 1. All Horizon-7 generic ADT diagnostics in text + JSONL via subprocess `laminar check`.
+    let cases: &[(&str, &str, &[&str])] = &[
+        (
+            "bad_arity.lam",
+            "\
+struct Point { x: Int, y: Int }
+enum Result(T, E) { Ok(T), Err(E) }
+proc bad_types(a: Result(Int), b: Point(Int)) -> Int {
+  let _ = Result::Ok(1);
+  0
+}
+",
+            &["E-ADT-TYPE-ARITY-MISMATCH"],
+        ),
+        (
+            "dup_tparam.lam",
+            "\
+struct BadPair(A, A) {
+  x: A,
+  y: A,
+}
+",
+            &["E-ADT-DUPLICATE-TYPE-PARAM"],
+        ),
+        (
+            "unbound_tparam.lam",
+            "\
+struct BadUnbound(A) {
+  x: A,
+  y: B,
+}
+",
+            &["E-ADT-UNBOUND-TYPE-PARAM"],
+        ),
+        (
+            "poly_rec.lam",
+            "\
+struct Pair(A, B) { a: A, b: B }
+enum Nest(T) {
+  Leaf(T),
+  Branch(Nest(Pair(T, T))),
+}
+",
+            &["E-ADT-RECURSIVE-TYPE"],
+        ),
+        (
+            "mono_blowup.lam",
+            "\
+struct D0(T) { a: T, b: T }
+struct D1(T) { a: D0(T), b: D0(T) }
+struct D2(T) { a: D1(T), b: D1(T) }
+struct D3(T) { a: D2(T), b: D2(T) }
+struct D4(T) { a: D3(T), b: D3(T) }
+struct D5(T) { a: D4(T), b: D4(T) }
+struct D6(T) { a: D5(T), b: D5(T) }
+struct D7(T) { a: D6(T), b: D6(T) }
+struct D8(T) { a: D7(T), b: D7(T) }
+struct D9(T) { a: D8(T), b: D8(T) }
+struct D10(T) { a: D9(T), b: D9(T) }
+struct D11(T) { a: D10(T), b: D10(T) }
+struct D12(T) { a: D11(T), b: D11(T) }
+proc huge(x: D12(Int)) -> Int { 0 }
+",
+            &["E-ADT-MONO-DEPTH"],
+        ),
+        (
+            "linear_generic_bad.lam",
+            "\
+struct Pair(A, B) { first: A, second: B }
+proc bad_share(p: !Pair(Int, Buf)) -> Int { p.first }
+proc bad_drop(p: Pair(Int, Buf)) -> Int { p.first }
+",
+            &["E-ADT-LINEAR-SHARED", "E-ADT-LINEAR-FIELD-DROP"],
+        ),
+        (
+            "nominal_generic_mismatch.lam",
+            "\
+struct Pair(A, B) { first: A, second: B }
+struct Meters { raw: Int }
+struct Seconds { raw: Int }
+proc expect_sec(p: Pair(Seconds, Int)) -> Int { p.second }
+proc bad_call(p: Pair(Meters, Int)) -> Int { expect_sec(p) }
+",
+            &["E-ADT-TYPE-MISMATCH"],
+        ),
+    ];
+
+    for &(fname, src, expected_codes) in cases {
+        let path = tmp_dir.join(fname);
+        fs::write(&path, src).expect("write generic adt diag fixture");
+
+        let text_out = Command::new(bin)
+            .args(["check", path.to_str().unwrap(), "--diagnostics=text"])
+            .output()
+            .expect("spawn check text");
+        assert_eq!(text_out.status.code(), Some(1), "fname={fname}: {text_out:?}");
+        assert!(text_out.stderr.is_empty());
+        let text_s = String::from_utf8(text_out.stdout).expect("utf8");
+        for &code in expected_codes {
+            assert!(
+                text_s.contains(&format!("FAIL [{code}]")),
+                "missing `FAIL [{code}]` in {fname}:\n{text_s}"
+            );
+        }
+
+        let json_out = Command::new(bin)
+            .args(["check", path.to_str().unwrap(), "--diagnostics=json"])
+            .output()
+            .expect("spawn check json");
+        assert_eq!(json_out.status.code(), Some(1), "fname={fname}: {json_out:?}");
+        assert!(json_out.stderr.is_empty());
+        let json_s = String::from_utf8(json_out.stdout).expect("utf8");
+        let lines: Vec<&str> = json_s.lines().collect();
+        assert!(!lines.is_empty());
+        for &code in expected_codes {
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.starts_with(&format!("{{\"code\":\"{code}\""))),
+                "missing JSONL `{code}` in {fname}:\n{json_s}"
+            );
+        }
+    }
+
+    // 2. All 6 Horizon-7 bitwise builtins rejected by `HostRegistry` with `E-FFI-BUILTIN-SHADOW`.
+    for builtin in [
+        "bitand_i64",
+        "bitor_i64",
+        "bitxor_i64",
+        "shl_i64",
+        "lshr_i64",
+        "rotr_i64",
+    ] {
+        let sig = ExternSig::new(
+            builtin,
+            vec![PlainType::int(), PlainType::int()],
+            vec![PlainType::int()],
+        );
+        let mut host = HostRegistry::new();
+        let diag = *host
+            .register_raw(sig, HostPurity::Pure, |_ctx, args| Ok(vec![args[0].clone()]))
+            .expect_err("bitwise builtin shadowing must be rejected");
+        assert_eq!(diag.code, E_FFI_BUILTIN_SHADOW, "builtin `{builtin}`");
+        let txt = render_diagnostics(std::slice::from_ref(&diag), DiagnosticFormat::Text);
+        assert!(txt.contains(&format!("FAIL [{E_FFI_BUILTIN_SHADOW}]")));
+        assert!(txt.contains(builtin));
+        let json = render_diagnostics(std::slice::from_ref(&diag), DiagnosticFormat::JsonLines);
+        assert!(json.starts_with(&format!("{{\"code\":\"{E_FFI_BUILTIN_SHADOW}\"")));
+    }
+
+    // 3. Multi-file generic ADT package (`--package-root`) differential `run` vs `emit-c`.
+    let pkg_dir = tmp_dir.join("pkg");
+    let cmd_dir = tmp_dir.join("cmd");
+    fs::create_dir_all(&pkg_dir).unwrap();
+    fs::create_dir_all(&cmd_dir).unwrap();
+    fs::write(
+        pkg_dir.join("types.lam"),
+        "\
+struct Pair(A, B) { first: A, second: B }
+enum Result(T, E) { Ok(T), Err(E) }
+",
+    )
+    .unwrap();
+    let app_path = cmd_dir.join("app.lam");
+    fs::write(
+        &app_path,
+        "\
+import \"../pkg/types.lam\" exposing (Pair, Result);
+extern proc alloc_buf(seed: Int) -> Buf;
+extern proc checksum_and_free(b: Buf) -> Int;
+
+proc unwrap_pair_or_zero(r: Result(Pair(Int, Buf), Int)) -> Int {
+  match r {
+    Result::Ok(p) => {
+      let Pair(Int, Buf) { first, second } = p;
+      let s = checksum_and_free(second);
+      if 0 <= first && first <= 1000 && 0 <= s && s <= 1000 {
+        first + s
+      } else {
+        0
+      }
+    },
+    Result::Err(_) => 0,
+  }
+}
+
+proc run_pkg(ok: Bool) -> Int {
+  if ok {
+    let b = alloc_buf(40);
+    unwrap_pair_or_zero(Result(Pair(Int, Buf), Int)::Ok(Pair(Int, Buf) { first: 2, second: b }))
+  } else {
+    unwrap_pair_or_zero(Result(Pair(Int, Buf), Int)::Err(500))
+  }
+}
+",
+    )
+    .unwrap();
+
+    for (arg, expected) in [("true", "outputs = [42]"), ("false", "outputs = [0]")] {
+        let r_out = Command::new(bin)
+            .args([
+                "run",
+                app_path.to_str().unwrap(),
+                "--package-root",
+                tmp_dir.to_str().unwrap(),
+                "--entry",
+                "run_pkg",
+                "--arg",
+                arg,
+            ])
+            .output()
+            .expect("run generic pkg");
+        assert_eq!(r_out.status.code(), Some(0), "arg={arg}: {r_out:?}");
+        let r_s = String::from_utf8(r_out.stdout).expect("utf8");
+        assert!(r_s.contains(expected), "arg={arg}: {r_s}");
+
+        let c_out = Command::new(bin)
+            .args([
+                "emit-c",
+                app_path.to_str().unwrap(),
+                "--package-root",
+                tmp_dir.to_str().unwrap(),
+                "--entry",
+                "run_pkg",
+                "--arg",
+                arg,
+            ])
+            .output()
+            .expect("emit-c generic pkg");
+        assert_eq!(c_out.status.code(), Some(0), "arg={arg}: {c_out:?}");
+        let c_src = String::from_utf8(c_out.stdout).expect("utf8");
+        let (rc, native_out, native_err) =
+            compile_and_run_c99(&tmp_dir, &format!("gen_pkg_{arg}"), &[("main.c", &c_src)]);
+        assert_eq!(rc, 0, "stderr: {native_err}");
+        assert_eq!(
+            native_out.lines().skip(1).collect::<Vec<_>>(),
+            r_s.lines().skip(1).collect::<Vec<_>>()
+        );
+    }
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }

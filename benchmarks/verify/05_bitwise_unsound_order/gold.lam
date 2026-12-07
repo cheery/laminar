@@ -1,0 +1,11 @@
+// Gold repair: uses `bitand_i64(x, 255)` whose non-negative mask bound `0 <= y <= 255`
+// is soundly proven by Stage-4 `Oct_!=` under `--strict-i64`.
+extern proc bitand_i64(a: Int, b: Int) -> Int;
+
+ensures 0 <= result && result <= 255
+proc extract_byte_or_flip(x: Int) -> Int {
+  let y = bitand_i64(x, 255);
+  assert 0 <= y;
+  assert y <= 255;
+  y
+}

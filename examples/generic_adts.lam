@@ -1,0 +1,182 @@
+// Stage-1 Monomorphized Generic `struct` & `enum` ADTs Showcase
+// (`specs/019-generic-adts.md`, `BUG-012` / `DCE-LinSumUnpack`)
+//
+// Demonstrates:
+// - Parametric `struct Pair(A, B)` instantiated as both linear `Pair(Int, Buf)`
+//   (with in-place field borrow `~p.second` and partial `..` borrow) and
+//   unrestricted `Pair(Int, !Bytes)` (`!` copyable with zero GC/refcounting).
+// - Parametric `enum Option(T)` and `enum Result(T, E)` monomorphized in Stage 1
+//   onto unboxed `Tensor`/`Sum` layouts with zero kernel growth.
+// - Owned `match` over linear `Result(Buf, Int)` discarding `Result::Err(_) => 0`
+//   under full `laminar verify --strict-i64` (end-to-end `BUG-012` proof that
+//   `DCE-LinSumUnpack` preserves linear-sum consumption across dead unrestricted arms).
+// - Reactor interoperability with generic constant state `Option(Header)::None`,
+//   `OutLin(Result(Buf, Int))`, and `OutShare(Result(Header, Int))`.
+
+extern proc alloc_buf(seed: Int) -> Buf;
+extern proc len_buf(b: Buf / Buf) -> Int;
+extern proc append_int(b: Buf / Buf, x: Int) -> 1;
+extern proc freeze_buf(b: Buf) -> !Bytes;
+extern proc checksum_and_free(b: Buf) -> Int;
+extern proc len_bytes(s: !Bytes) -> Int;
+
+struct Header {
+  version: Int,
+  tag: !Bytes,
+}
+
+struct Pair(A, B) {
+  first: A,
+  second: B,
+}
+
+enum Option(T) {
+  None,
+  Some(T),
+}
+
+enum Result(T, E) {
+  Ok(T),
+  Err(E),
+}
+
+// Clamps unpacked scalar metrics into `[0, 1000000]` for `--strict-i64` totality.
+ensures 0 <= result && result <= 1000000
+proc clamp_metric(x: Int) -> Int {
+  if x < 0 {
+    0
+  } else {
+    if x > 1000000 {
+      1000000
+    } else {
+      x
+    }
+  }
+}
+
+// Owned `match` over linear `Result(Buf, Int)` discarding the unrestricted
+// `Result::Err(_)` payload — verified under `laminar verify --strict-i64`
+// (`BUG-012` / `DCE-LinSumUnpack`).
+ensures 0 <= result && result <= 1000000
+proc unwrap_or_zero(r: Result(Buf, Int)) -> Int {
+  match r {
+    Result::Ok(b) => clamp_metric(checksum_and_free(b)),
+    Result::Err(_) => 0,
+  }
+}
+
+// Exercises both arms of `Result(Buf, Int)` (`ok == true` consumes linear `Buf`;
+// `ok == false` discards `Err(404)` via wildcard `_`).
+requires 0 <= seed && seed <= 10000
+ensures  0 <= result && result <= 1000000
+proc exercise_result_dce(ok: Bool, seed: Int) -> Int {
+  if ok {
+    let b = alloc_buf(seed);
+    append_int(~b, 12);
+    unwrap_or_zero(Result(Buf, Int)::Ok(b))
+  } else {
+    unwrap_or_zero(Result(Buf, Int)::Err(404))
+  }
+}
+
+// Borrows a linear `Pair(Int, Buf)` in place (`~p.second` + partial `..`),
+// seals it into unrestricted `Pair(Int, !Bytes)`, and folds an `Option(Int)`.
+requires 0 <= val && val <= 255
+ensures  0 <= result && result <= 4000000
+proc exercise_pair_and_option(val: Int, tag: !Bytes) -> Int {
+  let b = alloc_buf(val);
+  let p = Pair(Int, Buf) { first: 7, second: b };
+  let first_copy = {
+    let Pair { first, .. } = ~p;
+    first
+  };
+  append_int(~p.second, 3);
+  let blen = clamp_metric(len_buf(~p.second));
+  let Pair(Int, Buf) { first, second } = p;
+  let sealed = Pair(Int, !Bytes) { first, second: freeze_buf(second) };
+  let opt = if len_bytes(tag) > 0 {
+    Option(Int)::Some(clamp_metric(len_bytes(tag)))
+  } else {
+    Option(Int)::None
+  };
+  let bonus = match opt {
+    Option::None => 0,
+    Option::Some(n) => clamp_metric(n),
+  };
+  clamp_metric(first_copy) + clamp_metric(sealed.first) + blen + bonus
+}
+
+reactor GenericSource {
+  state  sent : Int = 0;
+  output pkt  : Result(Buf, Int);
+  logical action next_pkt : 1 [min_delay: 1, min_spacing: 0, policy: Defer];
+
+  reaction boot priority 1 (
+    triggers: (startup),
+    actions:  (next_pkt : ActCap(1))
+  ) -> 1 {
+    schedule(~next_pkt, 0);
+  }
+
+  reaction emit_pkt priority 2 (
+    state:    sent : Int / Int,
+    triggers: (next_pkt),
+    effects:  (pkt : OutLin(Result(Buf, Int))),
+    actions:  (next_pkt : ActCap(1))
+  ) -> 1 {
+    if sent == 0 {
+      let b = alloc_buf(10);
+      append_int(~b, 32);
+      send(~pkt, Result(Buf, Int)::Ok(b));
+      ~sent := 1;
+      schedule(~next_pkt, 0);
+    } else {
+      send(~pkt, Result(Buf, Int)::Err(503));
+      ~sent := clamp_metric(sent) + 1;
+    }
+  }
+}
+
+reactor GenericRouter {
+  state  router_st : Pair(Option(Header), Int) = Pair(Option(Header), Int) {
+    first: Option(Header)::None,
+    second: 0,
+  };
+  input  pkt       : Result(Buf, Int);
+  output audit     : Result(Header, Int);
+
+  reaction route priority 1 (
+    state:    router_st : Pair(Option(Header), Int) / Pair(Option(Header), Int),
+    triggers: (r : pkt),
+    effects:  (audit : OutShare(Result(Header, Int)))
+  ) -> 1 {
+    let prev_total = {
+      let Pair { second, .. } = ~router_st;
+      second
+    };
+    match r {
+      Result::Ok(b) => {
+        let sum = clamp_metric(checksum_and_free(b));
+        let h = Header { version: sum, tag: b"OK" };
+        let next_total = clamp_metric(prev_total) + sum + clamp_metric(len_bytes(h.tag));
+        let _ = ~router_st := Pair(Option(Header), Int) {
+          first: Option(Header)::Some(h),
+          second: next_total,
+        };
+        set(~audit, Result(Header, Int)::Ok(h));
+      },
+      Result::Err(code) => {
+        let _ = ~router_st.second := clamp_metric(prev_total) + clamp_metric(code);
+        set(~audit, Result(Header, Int)::Err(code));
+      },
+    }
+  }
+}
+
+reactor GenericPipeline {
+  output last_audit : Result(Header, Int);
+  child src    = GenericSource;
+  child router = GenericRouter;
+  connect src.pkt      -> router.pkt;
+  connect router.audit -> last_audit;
+}

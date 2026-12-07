@@ -1,0 +1,15 @@
+// Broken: polymorphic-recursive generic enum `Nest(T)` forms a cycle in `G_adt`.
+struct Pair(A, B) {
+  first: A,
+  second: B,
+}
+
+enum Nest(T) {
+  Leaf(T),
+  Branch(Nest(Pair(T, T))),
+}
+
+proc score_pair(a: Int, b: Int) -> Int {
+  let p = Pair(Int, Int) { first: a, second: b };
+  p.first
+}

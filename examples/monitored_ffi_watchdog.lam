@@ -1,0 +1,91 @@
+// Monitored C99 FFI Contract Watchdog & OS Clock/Timer Driver Showcase
+// (`specs/018-bitwise-and-monitored-c99-ffi.md` §§2–3, `POS-02` & `POS-03`)
+//
+// Demonstrates:
+// - Contract-bearing `extern proc` declarations (`read_u16_be`, `append_u32_be`,
+//   and canonical OS drivers `host_clock_now_ns`, `host_timer_arm`,
+//   `host_timer_is_ready`, `host_timer_cancel`) verified under
+//   `laminar verify --strict-i64`.
+// - `laminar emit-c --strict-i64 --monitored-ffi` generating `lam_monitored_ext_*`
+//   wrappers enforcing Layer-2 linear capability conservation (`E-FFI-LINEAR-VIOLATION`,
+//   preceding Layer-3) and portable 65-bit `lam_i65_t` Layer-3 `ensures` checks
+//   (`E-FFI-CONTRACT-VIOLATION` with `(host)` blame; `(caller)` blame under
+//   `--no-verify --monitored-ffi`).
+// - Deterministic linear-`Handle` `DeadlineWatchdog` reactor running cleanly
+//   against both pure-`std` Rust `ClockDriver`/`TimerDriver` and ISO C99
+//   `MockDeterministic` drivers.
+
+extern proc read_u16_be(pkt: !Bytes, off: Int) -> Int
+  requires 0 <= off && off + 2 <= len(pkt)
+  ensures  0 <= result && result <= 65535;
+
+extern proc append_u32_be(b: Buf / Buf, x: Int) -> Int
+  requires 0 <= x
+  ensures  result == 4 && len(post(b)) == len(b) + 4;
+
+extern proc freeze_buf(b: Buf) -> !Bytes;
+
+extern proc host_clock_now_ns() -> Int
+  ensures 0 <= result;
+
+extern proc host_timer_arm(delay_ns: Int) -> Handle
+  requires 0 <= delay_ns;
+
+extern proc host_timer_is_ready(t: Handle / Handle) -> Bool;
+
+extern proc host_timer_cancel(t: Handle) -> 1;
+
+// Decodes a 16-bit big-endian port via `read_u16_be`, appends it via
+// `append_u32_be(~b, port)`, and freezes the updated linear `Buf` into `!Bytes`.
+requires 0 <= off && off + 2 <= len(pkt)
+ensures  len(result) == len(b) + 4
+proc reframe_port(b: Buf, pkt: !Bytes, off: Int) -> !Bytes {
+  let port = read_u16_be(pkt, off);
+  let written = append_u32_be(~b, port);
+  assert written == 4;
+  freeze_buf(b)
+}
+
+ensures 0 <= result
+proc sample_monotonic_ns() -> Int {
+  let now = host_clock_now_ns();
+  assert 0 <= now;
+  now
+}
+
+reactor DeadlineWatchdog {
+  state  timer       : Handle;
+  output fired_at_ns : Int;
+  logical action tick : 1 [min_delay: 1000, min_spacing: 0, policy: Defer];
+
+  reaction boot priority 1 (
+    state:    timer : 1 / Handle,
+    triggers: (startup),
+    actions:  (tick : ActCap(1))
+  ) -> 1 {
+    ~timer := host_timer_arm(5000);
+    schedule(~tick, 0);
+  }
+
+  reaction poll priority 2 (
+    state:    timer : Handle / Handle,
+    triggers: (tick),
+    effects:  (fired_at_ns : OutShare(Int)),
+    actions:  (tick : ActCap(1))
+  ) -> 1 {
+    let ready = host_timer_is_ready(~timer);
+    if ready {
+      let now = sample_monotonic_ns();
+      set(~fired_at_ns, now);
+    } else {
+      schedule(~tick, 0);
+    }
+  }
+
+  reaction teardown priority 3 (
+    state:    timer : Handle / 1,
+    triggers: (shutdown)
+  ) -> 1 {
+    host_timer_cancel(timer);
+  }
+}

@@ -1,7 +1,9 @@
 //! Command-line driver for the `laminar` compiler, verifier, `LPVM_L` / ISO C99
 //! emitters, and deterministic Flow / Reactor execution engine
 //! (`specs/004-surface-and-pipeline.md` §5, `specs/011-fixed-width-overflow.md` §1.2,
-//! `specs/012-c99-codegen.md` §5, and `specs/013-parallel-reactor-scheduler.md` §5.2).
+//! `specs/012-c99-codegen.md` §5, `specs/013-parallel-reactor-scheduler.md` §5.2,
+//! `specs/017-c99-parallel-and-slab-pools.md` §1.3, and
+//! `specs/018-bitwise-and-monitored-c99-ffi.md` §2.5).
 
 #![forbid(unsafe_code)]
 #![deny(missing_debug_implementations)]
@@ -12,17 +14,20 @@ use std::fmt;
 use std::path::Path;
 
 use laminar_codegen::{
-    emit_c_module, CInitVal, CSpacingPolicy, CodegenExtern, CodegenOptions, EntryMode,
-    LifecycleCallSpec, ReactorActionSpec, ReactorHarnessSpec, ReactorPortSpec,
-    ReactorStateSlotSpec, E_CODEGEN_UNSUPPORTED,
+    emit_c_module, C99FfiMonitorMode, CExternParallelAttr, CExternPurity, CInitVal,
+    CParallelEffectTarget, CParallelPortSpec, CParallelReactionSpec, CParallelReactorPlan,
+    CParallelTriggerSource, CSpacingPolicy, CodegenExtern, CodegenOptions, EntryMode,
+    LifecycleCallSpec, OverflowSafeSet, ReactorActionSpec, ReactorHarnessSpec, ReactorPortSpec,
+    ReactorStateSlotSpec, DEFAULT_CODEGEN_THREADS, E_CODEGEN_UNSUPPORTED,
 };
 use laminar_core::{format_byte_literal, Diagnostic, Span};
-use laminar_lpvm::{ContractBlame, EvalError, HostRegistry, RtVal};
+use laminar_lpvm::{ContractBlame, EvalError, HostPurity, HostRegistry, RtVal};
 use laminar_pipeline::{
-    bridge::lifecycle_proc_name, compile_and_verify, port_absent, render_diagnostics,
-    run_proc_with_host, validate_host_bindings, validate_parallel_host_bindings, CompileOptions,
-    CompiledArtifact, DiagnosticFormat, ReactorSim, ReactorSimError, DEFAULT_SCHEDULER_THREADS,
-    DEFAULT_STEP_BUDGET, MAX_SCHEDULER_THREADS,
+    bridge::{lifecycle_proc_name, DispatchTriggerSource, ParallelTagPlan},
+    compile_and_verify, port_absent, render_diagnostics, run_proc_with_host,
+    validate_host_bindings, validate_parallel_host_bindings, CompileOptions, CompiledArtifact,
+    DiagnosticFormat, ReactorSim, ReactorSimError, DEFAULT_SCHEDULER_THREADS, DEFAULT_STEP_BUDGET,
+    MAX_SCHEDULER_THREADS,
 };
 use laminar_reactor::{
     ActionNodeId, ActionOrigin, FlattenedHierarchy, PortNodeId, SpacingPolicy, Tag, TriggerRef,
@@ -135,6 +140,10 @@ enum ParsedCommand {
         file: String,
         package_root: Option<String>,
         mode: EmitCMode,
+        threads: usize,
+        slab_pool: bool,
+        monitored_ffi: bool,
+        no_verify: bool,
         strict_i64: bool,
         diag_fmt: DiagnosticFormat,
     },
@@ -183,7 +192,7 @@ impl ParsedCommand {
 }
 
 const USAGE_SUMMARY: &str =
-    "usage: laminar <check|verify|emit-lpvm|emit-c|run> <file.lam> [--package-root <dir>] [--strict-i64] [--threads <N>] [--diagnostics=text|json] [options]";
+    "usage: laminar <check|verify|emit-lpvm|emit-c|run> <file.lam> [--package-root <dir>] [--strict-i64] [--threads <N>] [--slab-pool] [--monitored-ffi] [--diagnostics=text|json] [options]";
 
 /// Executes `laminar` against the host filesystem for `args` (excluding `argv[0]`),
 /// enforcing `package_root` confinement (`specs/005-module-imports.md` §2.1).
@@ -421,10 +430,27 @@ fn execute_parsed_command(
 
         ParsedCommand::EmitC {
             mode,
+            threads,
+            slab_pool,
+            monitored_ffi,
+            no_verify,
             strict_i64,
             diag_fmt,
             ..
-        } => execute_emit_c(entry_id, loader, mode, strict_i64, diag_fmt),
+        } => execute_emit_c(
+            entry_id,
+            loader,
+            host,
+            mode,
+            EmitCOpts {
+                threads,
+                slab_pool,
+                monitored_ffi,
+                no_verify,
+                strict_i64,
+                diag_fmt,
+            },
+        ),
 
         ParsedCommand::RunProc {
             entry,
@@ -1011,14 +1037,173 @@ fn build_reactor_harness_spec(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EmitCOpts {
+    threads: usize,
+    slab_pool: bool,
+    monitored_ffi: bool,
+    no_verify: bool,
+    strict_i64: bool,
+    diag_fmt: DiagnosticFormat,
+}
+
+fn monitored_ffi_mode_for(monitored_ffi: bool, verify_horn: bool) -> C99FfiMonitorMode {
+    if !monitored_ffi {
+        C99FfiMonitorMode::Disabled
+    } else if verify_horn {
+        C99FfiMonitorMode::EnsuresOnly
+    } else {
+        C99FfiMonitorMode::RequiresAndEnsures
+    }
+}
+
+fn build_extern_parallel_attrs(host: &HostRegistry) -> BTreeMap<String, CExternParallelAttr> {
+    let mut attrs = BTreeMap::new();
+    for (name, _sig, purity) in host.iter_specs() {
+        let c_purity = match purity {
+            HostPurity::EffectRoot => CExternPurity::EffectRoot,
+            HostPurity::Pure => CExternPurity::Pure,
+            HostPurity::PureObserver { .. } => CExternPurity::PureObserver,
+        };
+        attrs.insert(
+            name.to_string(),
+            CExternParallelAttr {
+                thread_safe: host.is_sync(name),
+                purity: c_purity,
+            },
+        );
+    }
+    attrs
+}
+
+fn build_c_parallel_reactor_plan(
+    verified: &VerifiedReactorModule,
+    plan: &ParallelTagPlan,
+) -> CParallelReactorPlan {
+    let hierarchy = &verified.hierarchy;
+    let root_inst = &hierarchy.instances[hierarchy.root_id.0];
+    let root_input_ids: Vec<PortNodeId> = root_inst.inputs.values().copied().collect();
+    let root_output_ids: Vec<PortNodeId> = root_inst.outputs.values().copied().collect();
+
+    let mut canon_ports_set: BTreeSet<PortNodeId> = BTreeSet::new();
+    for &pid in &root_input_ids {
+        canon_ports_set.insert(plan.canonical_port[pid.0]);
+    }
+    for &pid in &root_output_ids {
+        canon_ports_set.insert(plan.canonical_port[pid.0]);
+    }
+    for rx in &plan.reactions {
+        for trig in &rx.triggers {
+            if let DispatchTriggerSource::Port { canon_port, .. } = trig {
+                canon_ports_set.insert(*canon_port);
+            }
+        }
+        for &src in &rx.sources {
+            canon_ports_set.insert(src);
+        }
+        for eff in &rx.effects {
+            canon_ports_set.insert(eff.canon_port);
+        }
+    }
+
+    let mut slot_of_canon: BTreeMap<PortNodeId, usize> = BTreeMap::new();
+    let mut ports = Vec::with_capacity(canon_ports_set.len());
+    for canon_pid in canon_ports_set {
+        let slot = ports.len();
+        slot_of_canon.insert(canon_pid, slot);
+        ports.push(CParallelPortSpec {
+            ty: hierarchy.ports[canon_pid.0].ty.clone(),
+        });
+    }
+
+    let root_input_port_slots = root_input_ids
+        .iter()
+        .map(|&pid| slot_of_canon[&plan.canonical_port[pid.0]])
+        .collect();
+    let root_output_port_slots = root_output_ids
+        .iter()
+        .map(|&pid| slot_of_canon[&plan.canonical_port[pid.0]])
+        .collect();
+
+    let reactions = plan
+        .reactions
+        .iter()
+        .map(|rx| CParallelReactionSpec {
+            topo_rank: rx.topo_rank,
+            reaction_id: rx.reaction_id.0,
+            qualified_name: rx.qualified_name.clone(),
+            proc_name: rx.proc_name.clone(),
+            level: rx.level,
+            chain_id: rx.chain_id,
+            anc_mask_strict: rx.anc_mask_strict,
+            chain_mask: rx.chain_mask,
+            state_slot: rx.state_slot,
+            triggers: rx
+                .triggers
+                .iter()
+                .map(|t| match t {
+                    DispatchTriggerSource::Startup => CParallelTriggerSource::Startup,
+                    DispatchTriggerSource::Shutdown => CParallelTriggerSource::Shutdown,
+                    DispatchTriggerSource::Port {
+                        canon_port,
+                        is_linear,
+                        is_unit_erased,
+                    } => CParallelTriggerSource::Port {
+                        port_slot: slot_of_canon[canon_port],
+                        is_linear: *is_linear,
+                        is_unit_erased: *is_unit_erased,
+                    },
+                    DispatchTriggerSource::Action {
+                        action_slot,
+                        is_linear,
+                        is_unit_erased,
+                    } => CParallelTriggerSource::Action {
+                        action_slot: *action_slot,
+                        is_linear: *is_linear,
+                        is_unit_erased: *is_unit_erased,
+                    },
+                })
+                .collect(),
+            sources: rx.sources.iter().map(|p| slot_of_canon[p]).collect(),
+            effects: rx
+                .effects
+                .iter()
+                .map(|e| CParallelEffectTarget {
+                    port_slot: slot_of_canon[&e.canon_port],
+                    is_multi_writer_shared: e.is_multi_writer_shared,
+                    is_linear: e.is_linear,
+                })
+                .collect(),
+            scheduled_action_slots: rx.scheduled_action_slots.clone(),
+            reachable_externs: rx.reachable_externs.clone(),
+        })
+        .collect();
+
+    CParallelReactorPlan {
+        ports,
+        root_input_port_slots,
+        root_output_port_slots,
+        reactions,
+        reactions_by_level: plan.reactions_by_level.clone(),
+        transitive_ancestors: plan.transitive_ancestors.clone(),
+        num_chains: plan.num_chains,
+        max_level: plan.max_level,
+    }
+}
+
 fn execute_emit_c(
     entry_id: &str,
     loader: &dyn SourceLoader,
+    host: &HostRegistry,
     mode: EmitCMode,
-    strict_i64: bool,
-    diag_fmt: DiagnosticFormat,
+    opts: EmitCOpts,
 ) -> CliOutcome {
-    let compile_opts = compile_options_for_strict_i64(strict_i64);
+    let compile_opts = if opts.no_verify {
+        CompileOptions::without_horn_verify()
+    } else {
+        compile_options_for_strict_i64(opts.strict_i64)
+    };
+    let diag_fmt = opts.diag_fmt;
 
     match mode {
         EmitCMode::Library => {
@@ -1027,10 +1212,20 @@ fn execute_emit_c(
                 Err(diags) => return CliOutcome::diagnostics(diags, diag_fmt),
             };
             let externs = build_codegen_externs(&artifact);
+            let monitored_ffi = monitored_ffi_mode_for(opts.monitored_ffi, artifact.verify_horn);
+            let extern_contracts = if opts.monitored_ffi {
+                artifact.extern_contracts
+            } else {
+                BTreeMap::new()
+            };
             let codegen_opts = CodegenOptions {
                 overflow_safe: artifact.overflow_safe,
                 entry_mode: EntryMode::Library,
-                ..CodegenOptions::default()
+                threads: DEFAULT_CODEGEN_THREADS,
+                slab_pool: opts.slab_pool,
+                extern_parallel_attrs: BTreeMap::new(),
+                monitored_ffi,
+                extern_contracts,
             };
             match emit_c_module(&artifact.lpvm, &externs, &codegen_opts) {
                 Ok(c_src) => CliOutcome::ok(c_src),
@@ -1084,13 +1279,23 @@ fn execute_emit_c(
             }
 
             let externs = build_codegen_externs(&artifact);
+            let monitored_ffi = monitored_ffi_mode_for(opts.monitored_ffi, artifact.verify_horn);
+            let extern_contracts = if opts.monitored_ffi {
+                artifact.extern_contracts
+            } else {
+                BTreeMap::new()
+            };
             let codegen_opts = CodegenOptions {
                 overflow_safe: artifact.overflow_safe,
                 entry_mode: EntryMode::ProcEntry {
                     entry: resolved_entry,
                     args: c_args,
                 },
-                ..CodegenOptions::default()
+                threads: DEFAULT_CODEGEN_THREADS,
+                slab_pool: opts.slab_pool,
+                extern_parallel_attrs: BTreeMap::new(),
+                monitored_ffi,
+                extern_contracts,
             };
             match emit_c_module(&artifact.lpvm, &externs, &codegen_opts) {
                 Ok(c_src) => CliOutcome::ok(c_src),
@@ -1165,25 +1370,65 @@ fn execute_emit_c(
                 ));
             };
 
-            let harness =
+            let mut harness =
                 match build_reactor_harness_spec(&parsed, verified, step_proc_name, &default_span) {
                     Ok(h) => h,
                     Err(diags) => return CliOutcome::diagnostics(diags, diag_fmt),
                 };
 
             let externs = build_codegen_externs(&artifact);
-            let codegen_opts = CodegenOptions {
-                overflow_safe: artifact.overflow_safe,
-                entry_mode: EntryMode::ReactorSteps {
-                    reactor,
-                    steps,
-                    harness: Box::new(harness),
-                },
-                ..CodegenOptions::default()
+            let monitored_ffi = monitored_ffi_mode_for(opts.monitored_ffi, artifact.verify_horn);
+            let extern_contracts = if opts.monitored_ffi {
+                artifact.extern_contracts.clone()
+            } else {
+                BTreeMap::new()
             };
-            match emit_c_module(&artifact.lpvm, &externs, &codegen_opts) {
-                Ok(c_src) => CliOutcome::ok(c_src),
-                Err(diags) => CliOutcome::diagnostics(diags, diag_fmt),
+
+            if opts.threads >= 2 {
+                let Some(parallel_plan) = artifact.parallel_plan.as_ref() else {
+                    return CliOutcome::cli_error(format!(
+                        "module `{entry_id}` does not expose a parallel tag plan for reactor `{reactor}`"
+                    ));
+                };
+                harness.parallel_plan = Some(build_c_parallel_reactor_plan(verified, parallel_plan));
+                let codegen_opts = CodegenOptions {
+                    // `Parallel-OverflowSafe-Reset` (`specs/017` §1.2): `parallel_plan.lpvm`
+                    // retains pre-DCE `react_*` bodies, so post-DCE `step_tag_*` goal
+                    // coordinates from `artifact.overflow_safe` must not be applied.
+                    overflow_safe: OverflowSafeSet::new(),
+                    entry_mode: EntryMode::ReactorSteps {
+                        reactor,
+                        steps,
+                        harness: Box::new(harness),
+                    },
+                    threads: opts.threads,
+                    slab_pool: opts.slab_pool,
+                    extern_parallel_attrs: build_extern_parallel_attrs(host),
+                    monitored_ffi,
+                    extern_contracts,
+                };
+                match emit_c_module(&parallel_plan.lpvm, &externs, &codegen_opts) {
+                    Ok(c_src) => CliOutcome::ok(c_src),
+                    Err(diags) => CliOutcome::diagnostics(diags, diag_fmt),
+                }
+            } else {
+                let codegen_opts = CodegenOptions {
+                    overflow_safe: artifact.overflow_safe,
+                    entry_mode: EntryMode::ReactorSteps {
+                        reactor,
+                        steps,
+                        harness: Box::new(harness),
+                    },
+                    threads: DEFAULT_CODEGEN_THREADS,
+                    slab_pool: opts.slab_pool,
+                    extern_parallel_attrs: BTreeMap::new(),
+                    monitored_ffi,
+                    extern_contracts,
+                };
+                match emit_c_module(&artifact.lpvm, &externs, &codegen_opts) {
+                    Ok(c_src) => CliOutcome::ok(c_src),
+                    Err(diags) => CliOutcome::diagnostics(diags, diag_fmt),
+                }
             }
         }
     }
@@ -1211,6 +1456,8 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCommand, String> {
                         );
                     }
                     strict_i64 = true;
+                } else if arg == "--slab-pool" {
+                    return Err("--slab-pool is only valid with laminar emit-c".to_string());
                 } else if let Some(fmt_str) = arg.strip_prefix("--diagnostics=") {
                     diag_fmt = parse_diag_format(fmt_str)?;
                 } else if arg == "--diagnostics" {
@@ -1271,6 +1518,8 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCommand, String> {
                     unoptimized = true;
                 } else if arg == "--strict-i64" {
                     strict_i64 = true;
+                } else if arg == "--slab-pool" {
+                    return Err("--slab-pool is only valid with laminar emit-c".to_string());
                 } else if let Some(fmt_str) = arg.strip_prefix("--diagnostics=") {
                     diag_fmt = parse_diag_format(fmt_str)?;
                 } else if arg == "--diagnostics" {
@@ -1325,6 +1574,9 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCommand, String> {
             let mut reactor: Option<String> = None;
             let mut steps: Option<usize> = None;
             let mut threads: Option<usize> = None;
+            let mut slab_pool = false;
+            let mut monitored_ffi = false;
+            let mut no_verify = false;
             let mut strict_i64 = false;
             let mut diag_fmt = DiagnosticFormat::Text;
             let mut idx = 1usize;
@@ -1333,6 +1585,21 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCommand, String> {
                 let arg = &args[idx];
                 if arg == "--strict-i64" {
                     strict_i64 = true;
+                } else if arg == "--slab-pool" {
+                    if subcmd != "emit-c" {
+                        return Err("--slab-pool is only valid with laminar emit-c".to_string());
+                    }
+                    slab_pool = true;
+                } else if arg == "--monitored-ffi" {
+                    if subcmd != "emit-c" {
+                        return Err(format!("unknown option `{arg}` for `laminar {subcmd}`"));
+                    }
+                    monitored_ffi = true;
+                } else if arg == "--no-verify" {
+                    if subcmd != "emit-c" {
+                        return Err(format!("unknown option `{arg}` for `laminar {subcmd}`"));
+                    }
+                    no_verify = true;
                 } else if let Some(fmt_str) = arg.strip_prefix("--diagnostics=") {
                     diag_fmt = parse_diag_format(fmt_str)?;
                 } else if arg == "--diagnostics" {
@@ -1385,21 +1652,11 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCommand, String> {
                         .ok_or_else(|| "missing step count after `--steps`".to_string())?;
                     steps = Some(parse_steps_usize(val)?);
                 } else if let Some(t_val) = arg.strip_prefix("--threads=") {
-                    if subcmd != "run" {
-                        return Err(
-                            "--threads is only valid with laminar run --reactor <Name>".to_string(),
-                        );
-                    }
                     if t_val.is_empty() {
                         return Err("missing thread count after --threads".to_string());
                     }
                     threads = Some(parse_threads_usize(t_val)?);
                 } else if arg == "--threads" {
-                    if subcmd != "run" {
-                        return Err(
-                            "--threads is only valid with laminar run --reactor <Name>".to_string(),
-                        );
-                    }
                     idx += 1;
                     let val = args
                         .get(idx)
@@ -1415,6 +1672,13 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCommand, String> {
                     ));
                 }
                 idx += 1;
+            }
+
+            if no_verify && strict_i64 {
+                return Err(
+                    "cannot combine `--strict-i64` with `--no-verify` on `laminar emit-c` (Stage-5 `Oct_≠` verification is disabled)"
+                        .to_string(),
+                );
             }
 
             let file = file.ok_or_else(|| format!("missing `<file.lam>` for `laminar {subcmd}`"))?;
@@ -1439,10 +1703,20 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCommand, String> {
                                 .to_string(),
                         );
                     }
+                    if threads.is_some() {
+                        return Err(
+                            "--threads is only valid with --reactor <Name>, not library mode"
+                                .to_string(),
+                        );
+                    }
                     Ok(ParsedCommand::EmitC {
                         file,
                         package_root,
                         mode: EmitCMode::Library,
+                        threads: DEFAULT_CODEGEN_THREADS,
+                        slab_pool,
+                        monitored_ffi,
+                        no_verify,
                         strict_i64,
                         diag_fmt,
                     })
@@ -1476,6 +1750,12 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCommand, String> {
                                 .to_string(),
                         );
                     }
+                    if threads.is_some() {
+                        return Err(
+                            "--threads is only valid with --reactor <Name>, not --entry <proc>"
+                                .to_string(),
+                        );
+                    }
                     Ok(ParsedCommand::EmitC {
                         file,
                         package_root,
@@ -1483,6 +1763,10 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCommand, String> {
                             entry: e_name,
                             raw_args,
                         },
+                        threads: DEFAULT_CODEGEN_THREADS,
+                        slab_pool,
+                        monitored_ffi,
+                        no_verify,
                         strict_i64,
                         diag_fmt,
                     })
@@ -1518,6 +1802,10 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCommand, String> {
                             reactor: r_name,
                             steps: steps.unwrap_or(DEFAULT_REACTOR_RUN_STEPS),
                         },
+                        threads: threads.unwrap_or(DEFAULT_CODEGEN_THREADS),
+                        slab_pool,
+                        monitored_ffi,
+                        no_verify,
                         strict_i64,
                         diag_fmt,
                     })
@@ -3039,12 +3327,12 @@ reactor RacyPair {
                 "CLI ERROR: --threads is only valid with --reactor <Name>, not --entry <proc>\n",
             ),
             (
-                &["emit-c", "multicast_router.lam", "--reactor", "Router", "--threads", "2"],
-                "CLI ERROR: --threads is only valid with laminar run --reactor <Name>\n",
+                &["emit-c", "math.lam", "--entry", "add_one", "--arg", "41", "--threads", "2"],
+                "CLI ERROR: --threads is only valid with --reactor <Name>, not --entry <proc>\n",
             ),
             (
                 &["emit-c", "multicast_router.lam", "--threads=2"],
-                "CLI ERROR: --threads is only valid with laminar run --reactor <Name>\n",
+                "CLI ERROR: --threads is only valid with --reactor <Name>, not library mode\n",
             ),
             (
                 &["check", "multicast_router.lam", "--threads", "2"],
@@ -3298,5 +3586,378 @@ OK: Router completed 1 tag step(s) through (0, 0)
         assert!(racy_t2_json
             .stdout
             .starts_with("{\"code\":\"E-FFI-PARALLEL-EFFECT-RACE\""));
+    }
+
+    #[test]
+    fn spec_017_018_horizon7_emit_c_threads_slab_pool_and_monitored_ffi_cli() {
+        use laminar_codegen::{
+            emit_c_module, CodegenOptions, E_SCHED_INVALID_THREADS as CODEGEN_INVALID_THREADS,
+        };
+        use laminar_core::LpvmModule;
+        use laminar_lpvm::{HostBuf, HostPurity, HostRegistry};
+
+        let virtual_fs = BTreeMap::from([
+            (
+                "multicast_router.lam",
+                "\
+extern proc alloc_buf(seed: Int) -> Buf;
+extern proc append_int(b: Buf / Buf, x: Int) -> 1;
+extern proc freeze_buf(b: Buf) -> !Bytes;
+extern proc len_bytes(s: !Bytes) -> Int;
+
+reactor Framer {
+  output frame : !Bytes;
+  reaction emit stateless (
+    triggers: (startup),
+    effects:  (frame : OutShare(!Bytes))
+  ) -> 1 {
+    let b = alloc_buf(7);
+    append_int(~b, 42);
+    set(~frame, freeze_buf(b));
+  }
+}
+
+reactor Hasher {
+  input  inp : !Bytes;
+  output out : Int;
+  reaction run stateless (
+    triggers: (p : inp),
+    effects:  (out : OutShare(Int))
+  ) -> 1 {
+    set(~out, len_bytes(p) * 10);
+  }
+}
+
+reactor Metrics {
+  input  inp : !Bytes;
+  output out : Int;
+  reaction run stateless (
+    triggers: (p : inp),
+    effects:  (out : OutShare(Int))
+  ) -> 1 {
+    set(~out, len_bytes(p) + 100);
+  }
+}
+
+reactor Router {
+  output a : Int;
+  output b : Int;
+  child framer  = Framer;
+  child hasher  = Hasher;
+  child metrics = Metrics;
+  connect framer.frame -> hasher.inp;
+  connect framer.frame -> metrics.inp;
+  connect hasher.out   -> a;
+  connect metrics.out  -> b;
+}
+",
+            ),
+            (
+                "monitored_ffi.lam",
+                "\
+extern proc read_u16_be(pkt: !Bytes, off: Int) -> Int
+  requires 0 <= off && off + 2 <= len(pkt)
+  ensures  0 <= result && result <= 65535;
+
+extern proc append_u32_be(b: Buf / Buf, x: Int) -> Int
+  requires 0 <= x
+  ensures  result == 4 && len(post(b)) == len(b) + 4;
+
+extern proc freeze_buf(b: Buf) -> !Bytes;
+
+requires 0 <= off && off + 2 <= len(pkt)
+ensures  len(result) == len(b) + 4
+proc reframe_port(b: Buf, pkt: !Bytes, off: Int) -> !Bytes {
+  let port = read_u16_be(pkt, off);
+  let _w = append_u32_be(~b, port);
+  freeze_buf(b)
+}
+",
+            ),
+            (
+                "parallel_host.lam",
+                "\
+extern proc alloc_buf(seed: Int) -> Buf;
+extern proc crc32_buf(b: Buf / Buf) -> Int
+  ensures 0 <= result && len(post(b)) == len(b);
+extern proc free_buf(b: Buf) -> 1;
+extern proc record_audit_seq(seq: Int) -> Int;
+
+reactor Left {
+  output out : Int;
+  reaction run stateless (
+    triggers: (startup),
+    effects:  (out : OutShare(Int))
+  ) -> 1 {
+    let b = alloc_buf(17);
+    let c = crc32_buf(~b);
+    free_buf(b);
+    set(~out, c);
+  }
+}
+
+reactor Right {
+  output seq : Int;
+  reaction run stateless (
+    triggers: (startup),
+    effects:  (seq : OutShare(Int))
+  ) -> 1 {
+    let v = record_audit_seq(1);
+    set(~seq, v);
+  }
+}
+
+reactor RacyRight {
+  output seq : Int;
+  reaction run stateless (
+    triggers: (startup),
+    effects:  (seq : OutShare(Int))
+  ) -> 1 {
+    let v = record_audit_seq(2);
+    set(~seq, v);
+  }
+}
+
+reactor HostNet {
+  output a : Int;
+  output b : Int;
+  child l = Left;
+  child r = Right;
+  connect l.out -> a;
+  connect r.seq -> b;
+}
+
+reactor RacyNet {
+  output a : Int;
+  output b : Int;
+  child l = Right;
+  child r = RacyRight;
+  connect l.seq -> a;
+  connect r.seq -> b;
+}
+",
+            ),
+        ]);
+
+        let load_v = |p: &str| {
+            virtual_fs
+                .get(p)
+                .map(|s| (*s).to_string())
+                .ok_or_else(|| format!("missing virtual file `{p}`"))
+        };
+
+        // 1. Exit code `2` flag validation across `emit-c` and non-`emit-c` subcommands.
+        let invalid_cases: &[(&[&str], &str)] = &[
+            (
+                &["emit-c", "multicast_router.lam", "--reactor", "Router", "--threads", "0"],
+                "CLI ERROR: invalid --threads 0 (expected positive integer in 1..=256)\n",
+            ),
+            (
+                &["emit-c", "multicast_router.lam", "--reactor", "Router", "--threads=257", "--diagnostics=json"],
+                "CLI ERROR: invalid --threads 257 (expected positive integer in 1..=256)\n",
+            ),
+            (
+                &["emit-c", "multicast_router.lam", "--reactor", "Router", "--threads"],
+                "CLI ERROR: missing thread count after --threads\n",
+            ),
+            (
+                &["emit-c", "multicast_router.lam", "--reactor", "Router", "--threads="],
+                "CLI ERROR: missing thread count after --threads\n",
+            ),
+            (
+                &["emit-c", "multicast_router.lam", "--threads", "2"],
+                "CLI ERROR: --threads is only valid with --reactor <Name>, not library mode\n",
+            ),
+            (
+                &["emit-c", "monitored_ffi.lam", "--entry", "reframe_port", "--threads", "2"],
+                "CLI ERROR: --threads is only valid with --reactor <Name>, not --entry <proc>\n",
+            ),
+            (
+                &["check", "multicast_router.lam", "--slab-pool"],
+                "CLI ERROR: --slab-pool is only valid with laminar emit-c\n",
+            ),
+            (
+                &["verify", "multicast_router.lam", "--slab-pool"],
+                "CLI ERROR: --slab-pool is only valid with laminar emit-c\n",
+            ),
+            (
+                &["emit-lpvm", "multicast_router.lam", "--slab-pool"],
+                "CLI ERROR: --slab-pool is only valid with laminar emit-c\n",
+            ),
+            (
+                &["run", "multicast_router.lam", "--reactor", "Router", "--slab-pool"],
+                "CLI ERROR: --slab-pool is only valid with laminar emit-c\n",
+            ),
+            (
+                &["check", "monitored_ffi.lam", "--monitored-ffi"],
+                "CLI ERROR: unknown option `--monitored-ffi` for `laminar check`\n",
+            ),
+            (
+                &["verify", "monitored_ffi.lam", "--monitored-ffi"],
+                "CLI ERROR: unknown option `--monitored-ffi` for `laminar verify`\n",
+            ),
+            (
+                &["emit-lpvm", "monitored_ffi.lam", "--monitored-ffi"],
+                "CLI ERROR: unknown option `--monitored-ffi` for `laminar emit-lpvm`\n",
+            ),
+            (
+                &["run", "monitored_ffi.lam", "--entry", "reframe_port", "--monitored-ffi"],
+                "CLI ERROR: unknown option `--monitored-ffi` for `laminar run`\n",
+            ),
+            (
+                &["emit-c", "monitored_ffi.lam", "--no-verify", "--strict-i64"],
+                "CLI ERROR: cannot combine `--strict-i64` with `--no-verify` on `laminar emit-c` (Stage-5 `Oct_≠` verification is disabled)\n",
+            ),
+        ];
+
+        for &(args, expected_stderr) in invalid_cases {
+            let out = run_cli(args, load_v);
+            assert_eq!(out.exit_code, 2, "expected exit 2 for {args:?}, got {out:?}");
+            assert!(out.stdout.is_empty());
+            assert_eq!(out.stderr, expected_stderr, "args={args:?}");
+        }
+
+        // Verify `emit_c_module` rejects out-of-range thread counts with `E-SCHED-INVALID-THREADS`.
+        for bad_t in [0usize, 257] {
+            let diags = emit_c_module(
+                &LpvmModule::default(),
+                &[],
+                &CodegenOptions::default().with_threads(bad_t),
+            )
+            .expect_err("invalid thread count must fail");
+            assert_eq!(diags[0].code, CODEGEN_INVALID_THREADS);
+        }
+
+        // 2. Single-thread zero-`pthread` invariant (`--threads 1`) vs parallel worker pool
+        //    (`--threads 4 --slab-pool`).
+        let c_t1 = run_cli(
+            [
+                "emit-c",
+                "multicast_router.lam",
+                "--reactor",
+                "Router",
+                "--steps",
+                "2",
+                "--threads",
+                "1",
+            ],
+            load_v,
+        );
+        assert_eq!(c_t1.exit_code, 0, "{c_t1:?}");
+        assert!(!c_t1.stdout.contains("<pthread.h>"));
+        assert!(!c_t1.stdout.contains("pthread_"));
+        assert!(!c_t1.stdout.contains("lam_slab_pool_t"));
+
+        let c_t4_pool = run_cli(
+            [
+                "emit-c",
+                "multicast_router.lam",
+                "--reactor",
+                "Router",
+                "--steps",
+                "2",
+                "--threads",
+                "4",
+                "--slab-pool",
+            ],
+            load_v,
+        );
+        assert_eq!(c_t4_pool.exit_code, 0, "{c_t4_pool:?}");
+        assert!(c_t4_pool.stdout.contains("#include <pthread.h>"));
+        assert!(c_t4_pool.stdout.contains("lam_slab_pool_t"));
+        assert!(c_t4_pool.stdout.contains("pool_hits="));
+
+        // 3. `emit-c --threads 2` enforces Stage-5.5 `E-FFI-NOT-THREAD-SAFE` and
+        //    `E-FFI-PARALLEL-EFFECT-RACE` from `HostRegistry` attributes.
+        let unreg_t2 = run_cli(
+            [
+                "emit-c",
+                "parallel_host.lam",
+                "--reactor",
+                "HostNet",
+                "--threads",
+                "2",
+            ],
+            load_v,
+        );
+        assert_eq!(unreg_t2.exit_code, 1, "{unreg_t2:?}");
+        assert!(unreg_t2.stdout.contains("FAIL [E-FFI-NOT-THREAD-SAFE]"));
+
+        let mut sync_host = HostRegistry::new();
+        sync_host
+            .register_sync_buf_lens_to_int(
+                "crc32_buf",
+                HostPurity::PureObserver {
+                    carrier_in: 0,
+                    carrier_out: 1,
+                },
+                |_ctx, buf: &mut HostBuf<'_>| Ok(buf.as_slice().iter().sum()),
+            )
+            .expect("register crc32_buf");
+        sync_host
+            .register_sync_int_to_int("record_audit_seq", HostPurity::EffectRoot, |_ctx, x| Ok(x))
+            .expect("register record_audit_seq");
+
+        let ok_host_t2 = super::run_cli_with_host(
+            [
+                "emit-c",
+                "parallel_host.lam",
+                "--reactor",
+                "HostNet",
+                "--threads",
+                "2",
+            ],
+            load_v,
+            &mut sync_host,
+        );
+        assert_eq!(ok_host_t2.exit_code, 0, "{ok_host_t2:?}");
+        assert!(ok_host_t2.stdout.contains("#include <pthread.h>"));
+
+        let race_t2 = super::run_cli_with_host(
+            [
+                "emit-c",
+                "parallel_host.lam",
+                "--reactor",
+                "RacyNet",
+                "--threads",
+                "2",
+                "--diagnostics=json",
+            ],
+            load_v,
+            &mut sync_host,
+        );
+        assert_eq!(race_t2.exit_code, 1, "{race_t2:?}");
+        assert!(
+            race_t2
+                .stdout
+                .starts_with("{\"code\":\"E-FFI-PARALLEL-EFFECT-RACE\""),
+            "got: {race_t2:?}"
+        );
+
+        // 4. `emit-c --monitored-ffi`: zero wrapper overhead when omitted; `EnsuresOnly`
+        //    under verified default; `RequiresAndEnsures` when `--no-verify` is active.
+        let unmon = run_cli(["emit-c", "monitored_ffi.lam", "--strict-i64"], load_v);
+        assert_eq!(unmon.exit_code, 0, "{unmon:?}");
+        assert!(!unmon.stdout.contains("lam_monitored_ext_"));
+        assert!(!unmon.stdout.contains("lam_i65_add_i64"));
+
+        let mon_ensures = run_cli(
+            ["emit-c", "monitored_ffi.lam", "--strict-i64", "--monitored-ffi"],
+            load_v,
+        );
+        assert_eq!(mon_ensures.exit_code, 0, "{mon_ensures:?}");
+        assert!(mon_ensures.stdout.contains("lam_monitored_ext_read_u16_be("));
+        assert!(mon_ensures.stdout.contains("lam_monitored_ext_append_u32_be("));
+        assert!(mon_ensures.stdout.contains("\"host\""));
+        assert!(!mon_ensures.stdout.contains("\"caller\""));
+
+        let mon_both = run_cli(
+            ["emit-c", "monitored_ffi.lam", "--no-verify", "--monitored-ffi"],
+            load_v,
+        );
+        assert_eq!(mon_both.exit_code, 0, "{mon_both:?}");
+        assert!(mon_both.stdout.contains("lam_monitored_ext_read_u16_be("));
+        assert!(mon_both.stdout.contains("\"caller\""));
+        assert!(mon_both.stdout.contains("\"host\""));
     }
 }

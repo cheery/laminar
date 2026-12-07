@@ -1,0 +1,128 @@
+// Parallel Multi-Core POSIX `pthread` + `--slab-pool` Bounded-Heap Reactor Showcase
+// (`specs/017-c99-parallel-and-slab-pools.md` §§2–3 & `POS-04`)
+//
+// Demonstrates:
+// - Four causally independent `!Bytes` + `compact_bytes` lanes (`a`, `b`, `c`, `d`)
+//   driven by a shared `TickClock` (`W = 4` parallel chains in `gamma_N`, yielding
+//   `effective_workers = 4` under `laminar emit-c --strict-i64 --threads 4 --slab-pool`).
+// - On every superdense tick, all four lanes concurrently build 1028-word (`8224`-byte)
+//   frozen frames, detach 4-word (`32`-byte) headers via `compact_bytes`, retain only
+//   the 4-word headers in persistent state/outputs, and recycle the 1028-word slabs back
+//   into worker-local power-of-two slab free-lists at the quiescent tag barrier.
+// - Byte-for-byte identical stdout across `laminar run --threads 1/4` and native
+//   ISO C99 (`--threads 1` zero-`pthread` and `--threads 4 --slab-pool` POSIX
+//   `pthread`), plus `LAMINAR_TRACE_EPOCHS=1` proving `O(1)` live slabs (`4` slabs,
+//   `128` bytes), bounded warmup `pool_misses`, and `> 10,000` `pool_hits`.
+
+extern proc alloc_buf() -> Buf;
+extern proc append_bytes(b: Buf / Buf, s: !Bytes) -> 1;
+extern proc freeze_buf(b: Buf) -> !Bytes;
+extern proc len_bytes(s: !Bytes) -> Int;
+extern proc slice_bytes(s: !Bytes, off: Int, n: Int) -> !Bytes;
+extern proc compact_bytes(s: !Bytes) -> !Bytes;
+
+requires  0 <= blocks && blocks <= 16
+decreases blocks
+ensures   len(post(b)) >= len(b)
+proc fill_blocks(b: Buf / Buf, blocks: Int) -> 1 {
+  if blocks == 0 {
+    ()
+  } else {
+    append_bytes(~b, b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    fill_blocks(~b, blocks - 1)
+  }
+}
+
+// Builds a 1028-word frozen frame (`4`-byte header + `1024`-byte payload) and
+// detaches its 4-word (`32`-byte) header via `compact_bytes`, verified under `--strict-i64`.
+ensures len(result) == 4
+proc build_and_compact_header() -> !Bytes {
+  let b = alloc_buf();
+  append_bytes(~b, b"LAM\x01");
+  fill_blocks(~b, 16);
+  let big = freeze_buf(b);
+  if len_bytes(big) >= 4 {
+    compact_bytes(slice_bytes(big, 0, 4))
+  } else {
+    b"LAM\x01"
+  }
+}
+
+reactor TickClock {
+  state  step     : Int = 0;
+  output tick_seq : Int;
+  logical action pulse : 1 [min_delay: 1, min_spacing: 0, policy: Defer];
+
+  reaction boot priority 1 (
+    triggers: (startup),
+    actions:  (pulse : ActCap(1))
+  ) -> 1 {
+    schedule(~pulse, 0);
+  }
+
+  reaction on_pulse priority 2 (
+    state:    step : Int / Int,
+    triggers: (pulse),
+    effects:  (tick_seq : OutShare(Int)),
+    actions:  (pulse : ActCap(1))
+  ) -> 1 {
+    if step < 498 {
+      let next = step + 1;
+      ~step := next;
+      set(~tick_seq, next);
+      schedule(~pulse, 0);
+    } else {
+      if step < 499 {
+        let next = step + 1;
+        ~step := next;
+        set(~tick_seq, next);
+      } else {
+        set(~tick_seq, step);
+      }
+    }
+  }
+}
+
+reactor CacheLane {
+  state  cached : Int * !Bytes;
+  input  seq    : Int;
+  output hdr    : !Bytes;
+
+  reaction boot priority 1 (
+    state:    cached : 1 / (Int * !Bytes),
+    triggers: (startup)
+  ) -> 1 {
+    ~cached := (0, b"");
+  }
+
+  reaction ingest priority 2 (
+    state:    cached : (Int * !Bytes) / (Int * !Bytes),
+    triggers: (n : seq),
+    effects:  (hdr : OutShare(!Bytes))
+  ) -> 1 {
+    let (_old_n, _prev) = cached;
+    let h = build_and_compact_header();
+    ~cached := (n, h);
+    set(~hdr, h);
+  }
+}
+
+reactor ParallelHeaderCache {
+  output hdr_a : !Bytes;
+  output hdr_b : !Bytes;
+  output hdr_c : !Bytes;
+  output hdr_d : !Bytes;
+  child clk = TickClock;
+  child a   = CacheLane;
+  child b   = CacheLane;
+  child c   = CacheLane;
+  child d   = CacheLane;
+  connect clk.tick_seq -> a.seq;
+  connect clk.tick_seq -> b.seq;
+  connect clk.tick_seq -> c.seq;
+  connect clk.tick_seq -> d.seq;
+  connect a.hdr -> hdr_a;
+  connect b.hdr -> hdr_b;
+  connect c.hdr -> hdr_c;
+  connect d.hdr -> hdr_d;
+}

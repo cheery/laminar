@@ -12,16 +12,11 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Ready
 
-### C-055: Wire Horizon-7 CLI flags, showcase examples, repair benchmarks, and full CLI/C99 differential e2e checks
-- **depends_on**: `C-051`, `C-052`, `C-054`
-- **owns**: `examples/`, `benchmarks/`, `crates/laminar-cli/src/`, `crates/laminar-cli/tests/cli_e2e.rs`, `crates/laminar-cli/tests/examples_gallery.rs`, `crates/laminar-cli/tests/repair_benchmarks.rs`
-- **effort**: `light`
-- **because**: Closing Horizon 7 exposes `emit-c --threads <N>`, `--slab-pool`, and `--monitored-ffi` in `laminar-cli`, expands `examples/` and `benchmarks/` with Horizon-7 generic-ADT, bitwise-crypto, parallel/pooled-C99, and monitored-FFI workloads, and locks full CLI/C99 differential equivalence across the workspace.
-- **postcondition**: `crates/laminar-cli/` supports `emit-c --threads <N>`, `--slab-pool`, and `--monitored-ffi` with deterministic exit codes and structured text/JSON diagnostics; `examples/` and `benchmarks/` include Horizon-7 showcase programs and broken/gold repair cases; and `crates/laminar-cli/tests/cli_e2e.rs`, `crates/laminar-cli/tests/examples_gallery.rs`, and `crates/laminar-cli/tests/repair_benchmarks.rs` pass end-to-end differential checks alongside the full workspace test and gate suites.
-- **verify**: `cargo test --offline && ./gate && ./gate --self-test`
+_Empty (Horizon 7 complete — scope Horizon 8 cards with the human auditor)._
 
 ## Done
 
+- `C-055`: Wire Horizon-7 CLI flags (`emit-c --threads <N>`, `--slab-pool`, `--monitored-ffi`), add 4 runnable showcase examples (`examples/generic_adts.lam`, `examples/siphash_bitwise_kernel.lam`, `examples/parallel_pooled_reactor.lam`, `examples/monitored_ffi_watchdog.lam`, `examples/README.md`), expand `benchmarks/` to 21 cases across 6 families (adding `E-ADT-*`), and lock full CLI/C99 differential e2e checks (`8` unit + `8` `cli_e2e` + `14` `examples_gallery` + `7` `repair_benchmarks`; `302/302` workspace tests, `2026-12-07`).
 - `C-054`: Implement UB-free `uint64_t` C99 lowering for 6 bitwise/shift/rotate `i64` builtins (`lam_rotr_i64`, `shift & 63`), optional 7-step Layer-2/Layer-3 `lam_monitored_ext_*` FFI contract wrappers (`C99FfiMonitorMode`, portable ISO C99 `lam_i65_t` math, zero `__int128`), and `C99DriverMode` (`MockDeterministic`/`PosixOs`) OS driver headers in `crates/laminar-codegen/` (`19` unit + `24` `codegen_oracle` + `7` `parallel_and_slab_pool_oracle` + `9` `spec_018_oracle` = `59/59` codegen tests, `2026-12-07`).
 - `C-053`: Implement POSIX/C99 `pthread` parallel reactor worker pool over stratified 64-bit `γ_N` chain masks (`W > 64` modulo-64 scaling, zero-pthread `effective_workers <= 1` fallback, worker-local `lam_freeze_buf` + quiescent canonical splicing, `earliest_fault_rank` traps) and deterministic 11-class slab free-list recycling (`--slab-pool`, `LAMINAR_TRACE_EPOCHS` pool telemetry) in `crates/laminar-codegen/` plus 6-line `crates/laminar-cli/src/lib.rs` Wave-Staging compat bridge (`13` unit + `24` `codegen_oracle` + `7` `parallel_and_slab_pool_oracle` = `44/44` codegen tests, `2026-12-07`).
 - `C-051`: Implement Stage-1 monomorphized generic/parametric `struct`/`enum` ADTs (`O(n)` `matching_rparen` parser, `ModuleResolver` shadowing & `extern proc` α-equivalence, acyclic `G_adt` DFS + `MonoKey` memoized monomorphization with `MAX_MONO_{DEPTH,INSTANCES,LAYOUT_NODES}` caps, compositional `!`-peeling, and 4 new `E-ADT-*` diagnostics) in `crates/laminar-syntax/` (`18` unit + `13` `adt_surface` + `8` `generic_adts` = `39/39` syntax tests, `2026-12-07`).

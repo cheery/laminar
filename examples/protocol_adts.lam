@@ -1,0 +1,241 @@
+// Named `struct` & `enum` Protocol ADT Showcase (`specs/015-surface-adts.md`)
+//
+// Demonstrates:
+// - Linear `struct Frame` with in-place field borrow lenses (`~f.body`,
+//   `~f.version := 2`) and partial `..` borrow destructuring (`let Frame { magic, .. } = ~f`)
+//   that preserves linear sibling fields untouched in place.
+// - Sealing a linear `struct` into an unrestricted `struct SealedFrame` via
+//   `freeze_buf` (zero GC, zero refcounting, unboxed `Tensor` lowering).
+// - Multi-variant linear `enum WireMsg` (unit `Ping`, tuple `Data(Int, Buf)`,
+//   named-field `Fault { code: Int, reason: !Bytes }`) lowered onto unboxed
+//   right-nested `Sum` with exhaustive owned (`match m`) and borrowed
+//   (`match ~m`) pattern matching (`T02`, `T05`).
+// - Reactor interoperability: constant `struct Header` state initialization,
+//   `OutLin(RouteCmd)` / `OutLin(Buf)` linear move channels, and `OutShare(Header)`
+//   multicast — all verified under `--strict-i64` and ISO C99.
+
+extern proc alloc_buf(seed: Int) -> Buf;
+extern proc len_buf(b: Buf / Buf) -> Int;
+extern proc append_int(b: Buf / Buf, x: Int) -> 1;
+extern proc freeze_buf(b: Buf) -> !Bytes;
+extern proc checksum_and_free(b: Buf) -> Int;
+extern proc len_bytes(s: !Bytes) -> Int;
+
+struct Header {
+  version: Int,
+  tag: !Bytes,
+}
+
+struct Frame {
+  magic: Int,
+  version: Int,
+  body: Buf,
+}
+
+struct SealedFrame {
+  magic: Int,
+  version: Int,
+  payload: !Bytes,
+}
+
+enum WireMsg {
+  Ping,
+  Data(Int, Buf),
+  Fault { code: Int, reason: !Bytes },
+}
+
+enum RouteCmd {
+  Forward(Header, Buf),
+  DropNotice(Int),
+}
+
+// Bounds arbitrary unpacked scalar metrics into `[0, 1000000]` so downstream
+// sums are statically proven overflow-free under `--strict-i64`.
+ensures 0 <= result && result <= 1000000
+proc clamp_metric(x: Int) -> Int {
+  if x < 0 {
+    0
+  } else {
+    if x > 1000000 {
+      1000000
+    } else {
+      x
+    }
+  }
+}
+
+// Borrows a linear `Frame` in place: reads `magic` via partial `..` borrow
+// destructuring (leaving `body: Buf` untouched), updates `version` via
+// `~f.version := 2`, appends `val` through `~f.body`, and measures the buffer.
+ensures 0 <= result && result <= 2000000
+proc bump_and_append(f: Frame / Frame, val: Int) -> Int {
+  let magic = {
+    let Frame { magic, .. } = ~f;
+    magic
+  };
+  let _ = ~f.version := 2;
+  append_int(~f.body, val);
+  clamp_metric(magic) + clamp_metric(len_buf(~f.body))
+}
+
+// Consumes linear `Frame`, freezes its `Buf` into `!Bytes`, and produces an
+// unrestricted `SealedFrame` supporting multi-read field projection.
+proc seal_frame(f: Frame) -> SealedFrame {
+  let Frame { magic, version, body } = f;
+  SealedFrame {
+    magic,
+    version,
+    payload: freeze_buf(body),
+  }
+}
+
+// End-to-end linear `struct` borrow, update, freeze, and projection showcase.
+requires 0 <= val && val <= 255
+ensures  0 <= result && result <= 4000000
+proc roundtrip_frame(val: Int) -> Int {
+  let b = alloc_buf(10);
+  let f = Frame { magic: 77, version: 1, body: b };
+  let n = bump_and_append(~f, val);
+  let sealed = seal_frame(f);
+  let ver = clamp_metric(sealed.version);
+  let plen = clamp_metric(len_bytes(sealed.payload));
+  n + ver + plen
+}
+
+// Exhaustive borrowed `match ~m` over a linear 3-variant `enum`: mutates the
+// `Buf` inside `WireMsg::Data` in place and leaves unit/omitted fields intact.
+ensures 0 <= result && result <= 1000000
+proc tag_and_measure(m: WireMsg / WireMsg) -> Int {
+  match ~m {
+    WireMsg::Ping => 0,
+    WireMsg::Data(seq, b) => {
+      append_int(~b, seq);
+      clamp_metric(len_buf(~b))
+    },
+    WireMsg::Fault { code, .. } => clamp_metric(code),
+  }
+}
+
+// Exhaustive owned `match m` consuming `WireMsg` linearly across all variants.
+ensures 0 <= result && result <= 2000000
+proc consume_msg(m: WireMsg) -> Int {
+  match m {
+    WireMsg::Ping => 0,
+    WireMsg::Data(seq, b) => clamp_metric(seq) + clamp_metric(checksum_and_free(b)),
+    WireMsg::Fault { code, reason } => clamp_metric(code) + clamp_metric(len_bytes(reason)),
+  }
+}
+
+// Constructs each `WireMsg` variant (`0` = Ping, `1` = Data, else = Fault),
+// runs borrowed `tag_and_measure(~m)` followed by owned `consume_msg(m)`.
+ensures 0 <= result && result <= 3000000
+proc exercise_wire_msg(kind: Int, payload: !Bytes) -> Int {
+  if kind == 0 {
+    let m = WireMsg::Ping;
+    let t = tag_and_measure(~m);
+    t + consume_msg(m)
+  } else {
+    if kind == 1 {
+      let b = alloc_buf(5);
+      let m = WireMsg::Data(40, b);
+      let t = tag_and_measure(~m);
+      t + consume_msg(m)
+    } else {
+      let m = WireMsg::Fault { code: 503, reason: payload };
+      let t = tag_and_measure(~m);
+      t + consume_msg(m)
+    }
+  }
+}
+
+reactor CommandSource {
+  state  sent : Int = 0;
+  output cmd  : RouteCmd;
+  logical action next_cmd : 1 [min_delay: 1, min_spacing: 0, policy: Defer];
+
+  reaction boot priority 1 (
+    triggers: (startup),
+    actions:  (next_cmd : ActCap(1))
+  ) -> 1 {
+    schedule(~next_cmd, 0);
+  }
+
+  reaction emit_cmd priority 2 (
+    state:    sent : Int / Int,
+    triggers: (next_cmd),
+    effects:  (cmd : OutLin(RouteCmd)),
+    actions:  (next_cmd : ActCap(1))
+  ) -> 1 {
+    if sent == 0 {
+      let hdr = Header { version: 2, tag: b"LAM\x02" };
+      let buf = alloc_buf(10);
+      append_int(~buf, 32);
+      send(~cmd, RouteCmd::Forward(hdr, buf));
+      ~sent := 1;
+      schedule(~next_cmd, 0);
+    } else {
+      send(~cmd, RouteCmd::DropNotice(404));
+      ~sent := clamp_metric(sent) + 1;
+    }
+  }
+}
+
+reactor RouteSwitch {
+  state  last_hdr : Header = Header { version: 1, tag: b"INIT" };
+  input  cmd      : RouteCmd;
+  output fwd      : Buf;
+  output audit    : Header;
+
+  reaction route priority 1 (
+    state:    last_hdr : Header / Header,
+    triggers: (c : cmd),
+    effects:  (fwd : OutLin(Buf), audit : OutShare(Header))
+  ) -> 1 {
+    match c {
+      RouteCmd::Forward(h, b) => {
+        let _ = ~last_hdr := h;
+        send(~fwd, b);
+        set(~audit, h);
+      },
+      RouteCmd::DropNotice(code) => {
+        omit(~fwd);
+        set(~audit, Header { version: code, tag: b"DROP" });
+      },
+    }
+  }
+}
+
+reactor PayloadSink {
+  state checksum : Int = 0;
+  input pkt      : Buf;
+
+  reaction ingest priority 1 (
+    state:    checksum : Int / Int,
+    triggers: (b : pkt)
+  ) -> 1 {
+    ~checksum := clamp_metric(checksum) + clamp_metric(checksum_and_free(b));
+  }
+}
+
+reactor AuditSink {
+  state last_ver : Int = 0;
+  input hdr      : Header;
+
+  reaction record priority 1 (
+    state:    last_ver : Int / Int,
+    triggers: (h : hdr)
+  ) -> 1 {
+    ~last_ver := clamp_metric(h.version) + clamp_metric(len_bytes(h.tag));
+  }
+}
+
+reactor ProtocolSwitch {
+  child src   = CommandSource;
+  child sw    = RouteSwitch;
+  child sink  = PayloadSink;
+  child audit = AuditSink;
+
+  connect src.cmd  -> sw.cmd;
+  connect sw.fwd   -> sink.pkt;
+  connect sw.audit -> audit.hdr;
+}

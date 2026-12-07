@@ -1,0 +1,71 @@
+// Deep Mutual-TCO State Machine Showcase (`specs/016-wrapping-compact-tco.md`)
+//
+// Demonstrates:
+// - Mutually tail-recursive 3-state FSM (`state_a -> state_b -> state_c -> state_a`,
+//   `|SCC| = 3`) verified terminating (`decreases n`) and overflow-free under
+//   `--strict-i64`, using `wrapping_add_i64` for modular state accumulation.
+// - Mutually tail-recursive linear `Buf`-threading ping-pong (`ping_buf <-> pong_buf`,
+//   `|SCC| = 2`, multi-output `(Int, Buf)`) proving zero-GC, zero-refcount linear
+//   capability transfer across mutual-TCO trampoline frames.
+// - Tarjan `G_tail` SCC fusion in `laminar-codegen` emitting `lam_tco_run_*`
+//   tagged `switch (_tag)` trampolines that execute `300,000+` mutual state
+//   hops in strictly `O(1)` C call-stack depth.
+
+extern proc wrapping_add_i64(a: Int, b: Int) -> Int;
+extern proc append_int(b: Buf / Buf, x: Int) -> 1;
+
+// 3-state mutually tail-recursive FSM (`|SCC| = 3`, single `Int` output):
+// each full 3-hop cycle adds `3 + 5 + 7 = 15`, so `state_a(3 * k, 0) == 15 * k`.
+requires  0 <= n && n <= 1000000
+decreases n
+proc state_a(n: Int, acc: Int) -> Int {
+  if n == 0 {
+    acc
+  } else {
+    state_b(n - 1, wrapping_add_i64(acc, 3))
+  }
+}
+
+requires  0 <= n && n <= 1000000
+decreases n
+proc state_b(n: Int, acc: Int) -> Int {
+  if n == 0 {
+    acc
+  } else {
+    state_c(n - 1, wrapping_add_i64(acc, 5))
+  }
+}
+
+requires  0 <= n && n <= 1000000
+decreases n
+proc state_c(n: Int, acc: Int) -> Int {
+  if n == 0 {
+    acc
+  } else {
+    state_a(n - 1, wrapping_add_i64(acc, 7))
+  }
+}
+
+// 2-state mutually tail-recursive linear `Buf` ping-pong (`|SCC| = 2`,
+// multi-output `(Int, Buf)` lowering to `lam_tco_ret_*_t` + `lam_tco_run_*`).
+requires  0 <= n && n <= 100000
+decreases n
+proc ping_buf(b: Buf / Buf, n: Int) -> Int {
+  if n == 0 {
+    0
+  } else {
+    append_int(~b, 1);
+    pong_buf(~b, n - 1)
+  }
+}
+
+requires  0 <= n && n <= 100000
+decreases n
+proc pong_buf(b: Buf / Buf, n: Int) -> Int {
+  if n == 0 {
+    1
+  } else {
+    append_int(~b, 2);
+    ping_buf(~b, n - 1)
+  }
+}

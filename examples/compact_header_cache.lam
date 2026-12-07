@@ -1,0 +1,112 @@
+// `compact_bytes` Bounded-Heap Header Caching Reactor Showcase
+// (`specs/016-wrapping-compact-tco.md` & `specs/014-c99-epoch-reclamation.md`)
+//
+// Demonstrates:
+// - First-class pure builtin `compact_bytes(s: !Bytes) -> !Bytes` lowering
+//   directly to `lam_bytes_compact` in C99 and `BytesView::compact` in LPVM.
+// - Stage-4 `Oct_!=` `len(out) == len(s)` transfer and `LinDef` preservation
+//   (`compact_then_slice_first`) proven under `--strict-i64`.
+// - Bounded-heap header caching reactor `CompactHeaderCache`: on every tick,
+//   builds a 1024-word (`8192`-byte) frozen frame, extracts its 4-word
+//   (`32`-byte) header sub-slice, and calls `compact_bytes` to detach it from
+//   the oversized parent slab. Across 2,000 superdense tag steps, C99
+//   `lam_rt_epoch_reclaim()` immediately frees each `8192`-byte frame and
+//   retains strictly `O(1)` (`1` live slab, `4` words = `32` bytes) in steady
+//   state — verified via `LAMINAR_TRACE_EPOCHS=1` and `laminar run` parity.
+
+extern proc alloc_buf() -> Buf;
+extern proc append_bytes(b: Buf / Buf, s: !Bytes) -> 1;
+extern proc freeze_buf(b: Buf) -> !Bytes;
+extern proc len_bytes(s: !Bytes) -> Int;
+extern proc slice_bytes(s: !Bytes, off: Int, n: Int) -> !Bytes;
+extern proc compact_bytes(s: !Bytes) -> !Bytes;
+extern proc get_byte(s: !Bytes, idx: Int) -> Int;
+
+// Verifies `LinDef` preservation (`end = off + pay_len`) and exact length
+// propagation (`len(detached) == len(frame)`) across `compact_bytes`.
+requires 0 <= off && off <= 4096 && 1 <= pay_len && pay_len <= 4096
+ensures  0 <= result && result <= 255
+proc compact_then_slice_first(frame: !Bytes, off: Int, pay_len: Int) -> Int {
+  let end = off + pay_len;
+  let detached = compact_bytes(frame);
+  if end <= len_bytes(frame) {
+    let body = slice_bytes(detached, off, pay_len);
+    assert len_bytes(body) == pay_len;
+    get_byte(body, 0)
+  } else {
+    0
+  }
+}
+
+// Detaches a 4-byte header sub-slice from a larger frame into an exact-fit
+// slab (`4` words = `32` bytes in C99), statically proving `len(result) == 4`.
+requires 4 <= len(frame)
+ensures  len(result) == 4
+proc detach_header_4(frame: !Bytes) -> !Bytes {
+  let hdr = slice_bytes(frame, 0, 4);
+  let compact = compact_bytes(hdr);
+  assert len_bytes(compact) == 4;
+  compact
+}
+
+// Appends `blocks` 64-byte payload chunks (`16 * 64 = 1024` words = `8192` bytes
+// in C99) into a linear `Buf`, proven terminating and overflow-free under `--strict-i64`.
+requires  0 <= blocks && blocks <= 64
+decreases blocks
+ensures   len(post(b)) >= len(b)
+proc fill_payload_blocks(b: Buf / Buf, blocks: Int) -> 1 {
+  if blocks == 0 {
+    ()
+  } else {
+    append_bytes(~b, b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    fill_payload_blocks(~b, blocks - 1)
+  }
+}
+
+reactor CompactHeaderCache {
+  state  cached   : Int * !Bytes;
+  output last_hdr : !Bytes;
+  logical action tick : 1 [min_delay: 1, min_spacing: 0, policy: Defer];
+
+  reaction boot priority 1 (
+    state:    cached : 1 / (Int * !Bytes),
+    triggers: (startup),
+    actions:  (tick : ActCap(1))
+  ) -> 1 {
+    ~cached := (0, b"");
+    schedule(~tick, 0);
+  }
+
+  // Executes 2,000 tag steps (`(0, 0)` boot + `1,999` ticks `(1, 0)..(1999, 0)`).
+  // Each tick builds a 1028-word frame (`4`-byte header + `1024`-byte payload),
+  // detaches the 4-word header via `compact_bytes`, and discards the 1028-word
+  // parent slab at the tag-end epoch barrier.
+  reaction ingest priority 2 (
+    state:    cached : (Int * !Bytes) / (Int * !Bytes),
+    triggers: (tick),
+    effects:  (last_hdr : OutShare(!Bytes)),
+    actions:  (tick : ActCap(1))
+  ) -> 1 {
+    let (n, _prev) = cached;
+    let b = alloc_buf();
+    append_bytes(~b, b"LAM\x01");
+    fill_payload_blocks(~b, 16);
+    let big = freeze_buf(b);
+    if len_bytes(big) >= 4 {
+      let compact = detach_header_4(big);
+      set(~last_hdr, compact);
+      if n < 1998 {
+        ~cached := (n + 1, compact);
+        schedule(~tick, 0);
+      } else {
+        if n < 1999 {
+          ~cached := (n + 1, compact);
+        } else {
+          ~cached := (n, compact);
+        }
+      }
+    } else {
+      ~cached := (n, b"");
+    }
+  }
+}

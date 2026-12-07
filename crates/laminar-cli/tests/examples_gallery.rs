@@ -7,7 +7,7 @@
 //! `laminar run`, and `laminar emit-c` -> `cc -std=c99 -Wall -Wextra -Werror -pedantic -O2`
 //! differential native execution.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -78,7 +78,11 @@ fn run_laminar(args: &[String]) -> (i32, String, String) {
     )
 }
 
-fn compile_and_run_c99(tag: &str, c_src: &str) -> (i32, String, String) {
+fn compile_and_run_c99_with_env(
+    tag: &str,
+    c_src: &str,
+    envs: &[(&str, Option<&str>)],
+) -> (i32, String, String) {
     let tmp = TempBuildDir::new(tag);
     let c_path = tmp.dir.join("main.c");
     let bin_path = tmp.dir.join("prog");
@@ -104,14 +108,82 @@ fn compile_and_run_c99(tag: &str, c_src: &str) -> (i32, String, String) {
         String::from_utf8_lossy(&cc_out.stderr),
     );
 
-    let run_out = Command::new(&bin_path)
-        .output()
-        .expect("execute compiled c99 binary");
+    let mut run_cmd = Command::new(&bin_path);
+    for &(k, v) in envs {
+        match v {
+            Some(val) => {
+                run_cmd.env(k, val);
+            }
+            None => {
+                run_cmd.env_remove(k);
+            }
+        }
+    }
+    let run_out = run_cmd.output().expect("execute compiled c99 binary");
     (
         run_out.status.code().unwrap_or(-1),
         String::from_utf8(run_out.stdout).expect("c99 stdout utf8"),
         String::from_utf8(run_out.stderr).expect("c99 stderr utf8"),
     )
+}
+
+fn compile_and_run_c99(tag: &str, c_src: &str) -> (i32, String, String) {
+    compile_and_run_c99_with_env(tag, c_src, &[("LAMINAR_TRACE_EPOCHS", None)])
+}
+
+#[derive(Debug)]
+struct ParsedEpochStats {
+    sweeps: u64,
+    live_slabs: usize,
+    peak_slabs: usize,
+    live_words: usize,
+    peak_words: usize,
+    live_bytes: usize,
+    peak_bytes: usize,
+    total_alloc: u64,
+    total_freed: u64,
+}
+
+fn parse_epoch_stats(stderr: &str) -> ParsedEpochStats {
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "expected exactly 1 LAMINAR EPOCH STATS line on stderr, got:\n{stderr}"
+    );
+    let body = lines[0]
+        .strip_prefix("LAMINAR EPOCH STATS: ")
+        .unwrap_or_else(|| panic!("unexpected epoch stats prefix: {}", lines[0]));
+    let mut kv = BTreeMap::new();
+    for tok in body.split_whitespace() {
+        let (k, v) = tok
+            .split_once('=')
+            .unwrap_or_else(|| panic!("malformed epoch stats token `{tok}` in `{body}`"));
+        kv.insert(k, v);
+    }
+    let get_u64 = |k: &str| -> u64 {
+        kv.get(k)
+            .unwrap_or_else(|| panic!("missing `{k}` in `{body}`"))
+            .parse::<u64>()
+            .unwrap_or_else(|e| panic!("bad u64 for `{k}`: {e}"))
+    };
+    let get_usize = |k: &str| -> usize {
+        kv.get(k)
+            .unwrap_or_else(|| panic!("missing `{k}` in `{body}`"))
+            .parse::<usize>()
+            .unwrap_or_else(|e| panic!("bad usize for `{k}`: {e}"))
+    };
+    ParsedEpochStats {
+        sweeps: get_u64("sweeps"),
+        live_slabs: get_usize("live_slabs"),
+        peak_slabs: get_usize("peak_slabs"),
+        live_words: get_usize("live_words"),
+        peak_words: get_usize("peak_words"),
+        live_bytes: get_usize("live_bytes"),
+        peak_bytes: get_usize("peak_bytes"),
+        total_alloc: get_u64("total_alloc"),
+        total_freed: get_u64("total_freed"),
+    }
 }
 
 fn compile_c99_library_object(tag: &str, c_src: &str) {
@@ -374,6 +446,177 @@ const GALLERY: &[GalleryExample<'static>] = &[
             },
         ],
     },
+    GalleryExample {
+        name: "protocol_adts",
+        entry_rel: "protocol_adts.lam",
+        package_root_rel: None,
+        member_files: &["protocol_adts.lam"],
+        strict_i64: true,
+        cases: &[
+            DifferentialCase {
+                tag: "protocol_adts_roundtrip_frame",
+                kind: InvocationKind::Proc {
+                    entry: "roundtrip_frame",
+                    args: &["99"],
+                },
+                expected_substrings: &[
+                    "outputs = [83]",
+                    "live_bufs = 0, frozen_bufs = 1, freed_bufs = 0",
+                ],
+                assert_no_checked_i64_ops: true,
+            },
+            DifferentialCase {
+                tag: "protocol_adts_wire_ping",
+                kind: InvocationKind::Proc {
+                    entry: "exercise_wire_msg",
+                    args: &["0", "b\"ok\""],
+                },
+                expected_substrings: &[
+                    "outputs = [0]",
+                    "live_bufs = 0, frozen_bufs = 0, freed_bufs = 0",
+                ],
+                assert_no_checked_i64_ops: true,
+            },
+            DifferentialCase {
+                tag: "protocol_adts_wire_data",
+                kind: InvocationKind::Proc {
+                    entry: "exercise_wire_msg",
+                    args: &["1", "b\"ok\""],
+                },
+                expected_substrings: &[
+                    "outputs = [87]",
+                    "live_bufs = 0, frozen_bufs = 0, freed_bufs = 1",
+                ],
+                assert_no_checked_i64_ops: true,
+            },
+            DifferentialCase {
+                tag: "protocol_adts_wire_fault",
+                kind: InvocationKind::Proc {
+                    entry: "exercise_wire_msg",
+                    args: &["2", "b\"timeout\""],
+                },
+                expected_substrings: &[
+                    "outputs = [1013]",
+                    "live_bufs = 0, frozen_bufs = 0, freed_bufs = 0",
+                ],
+                assert_no_checked_i64_ops: true,
+            },
+            DifferentialCase {
+                tag: "protocol_adts_reactor_switch",
+                kind: InvocationKind::Reactor {
+                    reactor: "ProtocolSwitch",
+                    steps: 5,
+                },
+                expected_substrings: &[
+                    "OK: ProtocolSwitch completed 3 tag step(s) through (2, 0)",
+                    "state src.sent = 2",
+                    "state sw.last_hdr = (2, b\"LAM\\x02\")",
+                    "state sink.checksum = 42",
+                    "state audit.last_ver = 408",
+                    "live_bufs = 0, leaked = 0",
+                ],
+                assert_no_checked_i64_ops: true,
+            },
+        ],
+    },
+    GalleryExample {
+        name: "wrapping_hash_kernel",
+        entry_rel: "wrapping_hash_kernel.lam",
+        package_root_rel: None,
+        member_files: &["wrapping_hash_kernel.lam"],
+        strict_i64: true,
+        cases: &[
+            DifferentialCase {
+                tag: "wrapping_hash_bytes",
+                kind: InvocationKind::Proc {
+                    entry: "hash_bytes",
+                    args: &["b\"LAM\""],
+                },
+                expected_substrings: &["outputs = [7815823541624378846]"],
+                assert_no_checked_i64_ops: true,
+            },
+            DifferentialCase {
+                tag: "wrapping_hash_boundaries",
+                kind: InvocationKind::Proc {
+                    entry: "wrap_max_plus_one",
+                    args: &[],
+                },
+                expected_substrings: &["outputs = [-9223372036854775808]"],
+                assert_no_checked_i64_ops: true,
+            },
+            DifferentialCase {
+                tag: "wrapping_hash_mix_pair",
+                kind: InvocationKind::Proc {
+                    entry: "mix_pair",
+                    args: &["9223372036854775807", "-9223372036854775808"],
+                },
+                expected_substrings: &["outputs = [-7376628929740290969]"],
+                assert_no_checked_i64_ops: true,
+            },
+        ],
+    },
+    GalleryExample {
+        name: "compact_header_cache",
+        entry_rel: "compact_header_cache.lam",
+        package_root_rel: None,
+        member_files: &["compact_header_cache.lam"],
+        strict_i64: true,
+        cases: &[
+            DifferentialCase {
+                tag: "compact_header_slice_first",
+                kind: InvocationKind::Proc {
+                    entry: "compact_then_slice_first",
+                    args: &["b\"LAM\\x01hello\"", "4", "5"],
+                },
+                expected_substrings: &["outputs = [104]"],
+                assert_no_checked_i64_ops: true,
+            },
+            DifferentialCase {
+                tag: "compact_header_cache_reactor_2000",
+                kind: InvocationKind::Reactor {
+                    reactor: "CompactHeaderCache",
+                    steps: 2000,
+                },
+                expected_substrings: &[
+                    "OK: CompactHeaderCache completed 2000 tag step(s) through (1999, 0)",
+                    "state cached = (1999, b\"LAM\\x01\")",
+                    "last output last_hdr = Present(b\"LAM\\x01\")",
+                    "live_bufs = 0, leaked = 0",
+                ],
+                assert_no_checked_i64_ops: true,
+            },
+        ],
+    },
+    GalleryExample {
+        name: "mutual_tco_fsm",
+        entry_rel: "mutual_tco_fsm.lam",
+        package_root_rel: None,
+        member_files: &["mutual_tco_fsm.lam"],
+        strict_i64: true,
+        cases: &[
+            DifferentialCase {
+                tag: "mutual_tco_state_a_300",
+                kind: InvocationKind::Proc {
+                    entry: "state_a",
+                    args: &["300", "0"],
+                },
+                expected_substrings: &["outputs = [1500]"],
+                assert_no_checked_i64_ops: true,
+            },
+            DifferentialCase {
+                tag: "mutual_tco_ping_buf",
+                kind: InvocationKind::Proc {
+                    entry: "ping_buf",
+                    args: &["buf[0]", "6"],
+                },
+                expected_substrings: &[
+                    "outputs = [0, buf#1[0, 1, 2, 1, 2, 1, 2]]",
+                    "live_bufs = 1, frozen_bufs = 0, freed_bufs = 0",
+                ],
+                assert_no_checked_i64_ops: true,
+            },
+        ],
+    },
 ];
 
 fn push_common_path_args(
@@ -418,6 +661,10 @@ const TESTED_EXAMPLE_NAMES: &[&str] = &[
     "bytes_router",
     "zeno_retry_reactor",
     "strict_i64_kernel",
+    "protocol_adts",
+    "wrapping_hash_kernel",
+    "compact_header_cache",
+    "mutual_tco_fsm",
 ];
 
 #[test]
@@ -672,4 +919,151 @@ fn example_zeno_retry_reactor() {
 #[test]
 fn example_strict_i64_kernel() {
     verify_gallery_example("strict_i64_kernel");
+}
+
+#[test]
+fn example_protocol_adts() {
+    verify_gallery_example("protocol_adts");
+}
+
+#[test]
+fn example_wrapping_hash_kernel() {
+    verify_gallery_example("wrapping_hash_kernel");
+
+    // Verify branch-free `uint64_t` lowering with zero checked-overflow helpers
+    // and zero foreign `lam_ext_wrapping_*` declarations.
+    let root = examples_root();
+    let emit_args = vec![
+        "emit-c".to_string(),
+        root.join("wrapping_hash_kernel.lam")
+            .to_string_lossy()
+            .into_owned(),
+        "--strict-i64".to_string(),
+    ];
+    let (rc, c_src, stderr) = run_laminar(&emit_args);
+    assert_eq!(rc, 0, "emit-c failed:\nstdout:\n{c_src}\nstderr:\n{stderr}");
+    assert!(stderr.is_empty());
+    assert_elided_checked_arithmetic("wrapping_hash_kernel_lib", &c_src);
+    assert!(
+        c_src.contains("(int64_t)((uint64_t)("),
+        "expected branch-free uint64_t wrapping arithmetic in C99:\n{c_src}"
+    );
+    for forbidden in [
+        "lam_ext_wrapping_add_i64",
+        "lam_ext_wrapping_sub_i64",
+        "lam_ext_wrapping_mul_i64",
+    ] {
+        assert!(
+            !c_src.contains(forbidden),
+            "unexpected foreign extern `{forbidden}` in wrapping_hash_kernel C99"
+        );
+    }
+}
+
+#[test]
+fn example_compact_header_cache() {
+    verify_gallery_example("compact_header_cache");
+
+    // Verify direct `lam_bytes_compact` lowering and O(1) bounded-slab epoch
+    // telemetry under `LAMINAR_TRACE_EPOCHS=1` across 2,000 superdense steps.
+    let root = examples_root();
+    let emit_args = vec![
+        "emit-c".to_string(),
+        root.join("compact_header_cache.lam")
+            .to_string_lossy()
+            .into_owned(),
+        "--reactor".to_string(),
+        "CompactHeaderCache".to_string(),
+        "--steps".to_string(),
+        "2000".to_string(),
+        "--strict-i64".to_string(),
+    ];
+    let (rc, c_src, stderr) = run_laminar(&emit_args);
+    assert_eq!(rc, 0, "emit-c failed:\nstdout:\n{c_src}\nstderr:\n{stderr}");
+    assert!(stderr.is_empty());
+    assert!(
+        c_src.contains("lam_bytes_compact("),
+        "expected direct `lam_bytes_compact(` lowering in compact_header_cache C99"
+    );
+    assert!(
+        !c_src.contains("lam_ext_compact_bytes"),
+        "unexpected foreign extern `lam_ext_compact_bytes` in compact_header_cache C99"
+    );
+
+    let (c_rc, c_out, c_err) = compile_and_run_c99_with_env(
+        "compact_header_cache_traced_2000",
+        &c_src,
+        &[("LAMINAR_TRACE_EPOCHS", Some("1"))],
+    );
+    assert_eq!(c_rc, 0, "traced C99 exited non-zero: stderr={c_err}");
+    assert!(c_out.contains("OK: CompactHeaderCache completed 2000 tag step(s) through (1999, 0)"));
+    assert!(c_out.contains("state cached = (1999, b\"LAM\\x01\")"));
+    assert!(c_out.contains("last output last_hdr = Present(b\"LAM\\x01\")"));
+    assert!(c_out.contains("live_bufs = 0, leaked = 0"));
+
+    let stats = parse_epoch_stats(&c_err);
+    assert_eq!(stats.sweeps, 2000);
+    assert_eq!(stats.live_slabs, 1);
+    assert!(
+        stats.peak_slabs <= 3,
+        "expected O(1) peak_slabs <= 3, got {:?}",
+        stats
+    );
+    assert_eq!(stats.live_words, 4);
+    assert_eq!(stats.live_bytes, 32);
+    assert!(
+        stats.peak_words >= 1028 && stats.peak_bytes < 32768,
+        "expected bounded peak across 1028-word ephemeral frames, got {:?}",
+        stats
+    );
+    assert_eq!(stats.total_alloc, 3998);
+    assert_eq!(stats.total_freed, 3997);
+    assert_eq!(stats.total_alloc - stats.total_freed, stats.live_slabs as u64);
+}
+
+#[test]
+fn example_mutual_tco_fsm() {
+    verify_gallery_example("mutual_tco_fsm");
+
+    // Verify Tarjan SCC tagged-switch trampoline emission (`lam_tco_run_0`,
+    // `lam_tco_run_1`) and 300,000-hop O(1)-stack native C99 execution.
+    let root = examples_root();
+    let emit_args = vec![
+        "emit-c".to_string(),
+        root.join("mutual_tco_fsm.lam")
+            .to_string_lossy()
+            .into_owned(),
+        "--entry".to_string(),
+        "state_a".to_string(),
+        "--arg".to_string(),
+        "300000".to_string(),
+        "--arg".to_string(),
+        "0".to_string(),
+        "--strict-i64".to_string(),
+    ];
+    let (rc, c_src, stderr) = run_laminar(&emit_args);
+    assert_eq!(rc, 0, "emit-c failed:\nstdout:\n{c_src}\nstderr:\n{stderr}");
+    assert!(stderr.is_empty());
+    assert_elided_checked_arithmetic("mutual_tco_fsm_300k", &c_src);
+    for expected_sym in [
+        "lam_tco_tag_0_t",
+        "lam_tco_frame_0_t",
+        "lam_tco_run_0(",
+        "switch (_tag)",
+        "lam_tco_ret_1_t",
+        "lam_tco_run_1(",
+    ] {
+        assert!(
+            c_src.contains(expected_sym),
+            "expected mutual-TCO symbol `{expected_sym}` in emitted C99"
+        );
+    }
+
+    let (c_rc, c_out, c_err) = compile_and_run_c99("mutual_tco_fsm_300k", &c_src);
+    assert_eq!(c_rc, 0, "300k-hop C99 binary failed: stderr={c_err}");
+    assert!(c_err.is_empty());
+    assert_eq!(
+        c_out,
+        "OK: state_a\n  outputs = [1500000]\n  live_bufs = 0, frozen_bufs = 0, freed_bufs = 0\n"
+    );
 }

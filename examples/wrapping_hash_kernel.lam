@@ -1,0 +1,63 @@
+// Wrapping `i64` Hash Kernel Showcase (`specs/016-wrapping-compact-tco.md`)
+//
+// Demonstrates:
+// - Explicit two's-complement 64-bit modular arithmetic builtins
+//   (`wrapping_add_i64`, `wrapping_sub_i64`, `wrapping_mul_i64`) coexisting
+//   cleanly with `--strict-i64` overflow verification on standard `+`/`-`/`*`.
+// - Tail-recursive byte-slice FNV-1a-style hash mixer (`mix_loop` /
+//   `hash_bytes`) verified terminating (`decreases len(pkt) - idx`) and
+//   overflow-free (`idx + 1`) under `--strict-i64`.
+// - `Oct_!=` singleton constant folding of exact two's-complement wraparound
+//   identities (`i64::MAX + 1 == i64::MIN`, `i64::MIN - 1 == i64::MAX`,
+//   `i64::MIN * -1 == i64::MIN`) erased statically by Stage-4 DCE.
+// - Unconditional branch-free ISO C99 `uint64_t` lowering with zero
+//   `lam_*_i64_checked` overflow traps and zero `lam_ext_wrapping_*` stubs.
+
+extern proc wrapping_add_i64(a: Int, b: Int) -> Int;
+extern proc wrapping_sub_i64(a: Int, b: Int) -> Int;
+extern proc wrapping_mul_i64(a: Int, b: Int) -> Int;
+extern proc len_bytes(s: !Bytes) -> Int;
+extern proc get_byte(s: !Bytes, idx: Int) -> Int;
+
+// Tail-recursive modular hash mixer over `!Bytes`.
+// Standard `idx + 1` is proven safe under `--strict-i64` via `idx < len(pkt)`;
+// modular accumulator updates use explicit `wrapping_*_i64` builtins.
+requires  0 <= idx && idx <= len(pkt)
+decreases len(pkt) - idx
+ensures   -9223372036854775808 <= result && result <= 9223372036854775807
+proc mix_loop(pkt: !Bytes, idx: Int, acc: Int) -> Int {
+  if idx >= len_bytes(pkt) {
+    acc
+  } else {
+    let byte = get_byte(pkt, idx);
+    let s1 = wrapping_add_i64(acc, byte);
+    let s2 = wrapping_mul_i64(s1, 1099511628211);
+    let s3 = wrapping_sub_i64(s2, 1);
+    mix_loop(pkt, idx + 1, s3)
+  }
+}
+
+// Computes the deterministic 64-bit modular digest of an immutable `!Bytes` slice.
+proc hash_bytes(pkt: !Bytes) -> Int {
+  mix_loop(pkt, 0, -3750763034362895579)
+}
+
+// Multi-round wrapping 64-bit mixer combining two arbitrary `Int` words
+// (including boundary values like `i64::MAX` and `i64::MIN`) without traps.
+proc mix_pair(a: Int, b: Int) -> Int {
+  let k1 = wrapping_mul_i64(wrapping_add_i64(a, 7046029254386353131), -7046029254386353131);
+  let k2 = wrapping_sub_i64(k1, b);
+  wrapping_mul_i64(wrapping_add_i64(k2, 1), 2862933555777941757)
+}
+
+// Statically verified two's-complement boundary identities folded by `Oct_!=`.
+ensures result == -9223372036854775808
+proc wrap_max_plus_one() -> Int {
+  let w_add = wrapping_add_i64(9223372036854775807, 1);
+  let w_sub = wrapping_sub_i64(-9223372036854775808, 1);
+  let w_mul = wrapping_mul_i64(-9223372036854775808, -1);
+  assert w_add == -9223372036854775808;
+  assert w_sub == 9223372036854775807;
+  assert w_mul == -9223372036854775808;
+  w_add
+}

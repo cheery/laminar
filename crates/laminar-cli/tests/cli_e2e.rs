@@ -1567,3 +1567,445 @@ fn laminar_emit_c_multi_thousand_step_epoch_reclamation_bounded_heap_e2e() {
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn laminar_horizon6_adt_diagnostics_text_and_json_e2e() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("laminar_h6_adt_diag_e2e_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+    let bin = env!("CARGO_BIN_EXE_laminar");
+
+    let cases: &[(&str, &str, &[&str])] = &[
+        (
+            "nonexhaustive.lam",
+            "\
+extern proc checksum_and_free(b: Buf) -> Int;
+enum WireMsg { Ping, Data(Int, Buf), Fault { code: Int, reason: !Bytes } }
+proc bad_consume(m: WireMsg) -> Int {
+  match m {
+    WireMsg::Ping => 0,
+    WireMsg::Data(seq, b) => seq + checksum_and_free(b),
+  }
+}
+",
+            &["E-ADT-NONEXHAUSTIVE-MATCH"],
+        ),
+        (
+            "redundant_arm.lam",
+            "\
+enum Color { Red, Green, Blue }
+proc score(c: Color) -> Int {
+  match c {
+    Color::Red => 1,
+    _ => 0,
+    Color::Blue => 2,
+  }
+}
+",
+            &["E-ADT-REDUNDANT-ARM"],
+        ),
+        (
+            "linear_field_drop.lam",
+            "\
+struct Frame { magic: Int, body: Buf }
+proc leak_body(f: Frame) -> Int {
+  f.magic
+}
+",
+            &["E-ADT-LINEAR-FIELD-DROP"],
+        ),
+        (
+            "linear_shared.lam",
+            "\
+struct Frame { magic: Int, body: Buf }
+proc bad_share(f: !Frame) -> Int {
+  0
+}
+",
+            &["E-ADT-LINEAR-SHARED"],
+        ),
+        (
+            "recursive_adt.lam",
+            "\
+struct Node { val: Int, next: Link }
+enum Link { End, Cons(Node) }
+proc id(x: Int) -> Int { x }
+",
+            &["E-ADT-RECURSIVE-TYPE"],
+        ),
+        (
+            "nominal_mismatch.lam",
+            "\
+struct Meters  { val: Int }
+struct Seconds { val: Int }
+proc wait(t: Seconds) -> Int { t.val }
+proc bad_call(d: Meters) -> Int {
+  wait(d)
+}
+",
+            &["E-ADT-TYPE-MISMATCH"],
+        ),
+        (
+            "field_and_arity.lam",
+            "\
+struct Point { x: Int, y: Int }
+enum PairMsg { Two(Int, Int) }
+proc wrong(p: Point, m: PairMsg) -> Int {
+  let a = p.z;
+  match m {
+    PairMsg::Two(only_one) => a + only_one,
+  }
+}
+",
+            &["E-ADT-UNKNOWN-FIELD", "E-ADT-ARITY-MISMATCH"],
+        ),
+    ];
+
+    for &(fname, src, expected_codes) in cases {
+        let path = tmp_dir.join(fname);
+        fs::write(&path, src).expect("write adt diag fixture");
+
+        // Text diagnostic mode
+        let text_out = Command::new(bin)
+            .args(["check", path.to_str().unwrap(), "--diagnostics=text"])
+            .output()
+            .expect("spawn laminar check text");
+        assert_eq!(
+            text_out.status.code(),
+            Some(1),
+            "expected exit 1 for {fname}, got: {text_out:?}"
+        );
+        assert!(text_out.stderr.is_empty(), "non-empty stderr for {fname}");
+        let text_s = String::from_utf8(text_out.stdout).expect("utf8 text");
+        assert!(
+            text_s.contains("repair:"),
+            "expected repair hint in text output for {fname}:\n{text_s}"
+        );
+        for &code in expected_codes {
+            assert!(
+                text_s.contains(&format!("FAIL [{code}]")),
+                "expected `FAIL [{code}]` in text output for {fname}:\n{text_s}"
+            );
+        }
+
+        // JSONL diagnostic mode
+        let json_out = Command::new(bin)
+            .args(["check", path.to_str().unwrap(), "--diagnostics=json"])
+            .output()
+            .expect("spawn laminar check json");
+        assert_eq!(
+            json_out.status.code(),
+            Some(1),
+            "expected exit 1 (json) for {fname}, got: {json_out:?}"
+        );
+        assert!(json_out.stderr.is_empty(), "non-empty stderr for {fname}");
+        let json_s = String::from_utf8(json_out.stdout).expect("utf8 json");
+        let lines: Vec<&str> = json_s.lines().collect();
+        assert_eq!(
+            lines.len(),
+            expected_codes.len(),
+            "unexpected JSONL count for {fname}:\n{json_s}"
+        );
+        for &code in expected_codes {
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.starts_with(&format!("{{\"code\":\"{code}\""))),
+                "expected JSONL diagnostic for `{code}` in {fname}:\n{json_s}"
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn laminar_horizon6_builtin_shadow_and_strict_i64_c99_differential_e2e() {
+    use laminar_core::PlainType;
+    use laminar_lpvm::{frozen_bytes_type, ExternSig, HostPurity, HostRegistry, E_FFI_BUILTIN_SHADOW};
+    use laminar_pipeline::{render_diagnostics, DiagnosticFormat};
+
+    // 1. `HostRegistry` rejects shadowing all four Horizon-6 pure builtins with
+    //    `E-FFI-BUILTIN-SHADOW` (rendering cleanly in text and JSONL).
+    let shadow_sigs = [
+        ExternSig::new(
+            "wrapping_add_i64",
+            vec![PlainType::int(), PlainType::int()],
+            vec![PlainType::int()],
+        ),
+        ExternSig::new(
+            "wrapping_sub_i64",
+            vec![PlainType::int(), PlainType::int()],
+            vec![PlainType::int()],
+        ),
+        ExternSig::new(
+            "wrapping_mul_i64",
+            vec![PlainType::int(), PlainType::int()],
+            vec![PlainType::int()],
+        ),
+        ExternSig::new(
+            "compact_bytes",
+            vec![frozen_bytes_type()],
+            vec![frozen_bytes_type()],
+        ),
+    ];
+
+    for sig in shadow_sigs {
+        let name = sig.name.clone();
+        let mut host = HostRegistry::new();
+        let diag = *host
+            .register_raw(sig, HostPurity::Pure, |_ctx, args| Ok(vec![args[0].clone()]))
+            .expect_err("builtin shadowing must be rejected");
+        assert_eq!(diag.code, E_FFI_BUILTIN_SHADOW, "builtin `{name}`");
+        let text = render_diagnostics(std::slice::from_ref(&diag), DiagnosticFormat::Text);
+        assert!(text.contains(&format!("FAIL [{E_FFI_BUILTIN_SHADOW}]")));
+        assert!(text.contains(&name));
+        let json = render_diagnostics(std::slice::from_ref(&diag), DiagnosticFormat::JsonLines);
+        assert!(json.starts_with(&format!("{{\"code\":\"{E_FFI_BUILTIN_SHADOW}\"")));
+        assert!(json.contains(&name));
+    }
+
+    // 2. All four Horizon-6 builtins run with an empty `HostRegistry` (zero
+    //    `E-FFI-UNBOUND-EXTERN`), including across `--threads 2` parallel reactors.
+    let builtin_reactor_src = "\
+extern proc wrapping_add_i64(a: Int, b: Int) -> Int;
+extern proc wrapping_sub_i64(a: Int, b: Int) -> Int;
+extern proc wrapping_mul_i64(a: Int, b: Int) -> Int;
+extern proc compact_bytes(s: !Bytes) -> !Bytes;
+extern proc slice_bytes(s: !Bytes, off: Int, n: Int) -> !Bytes;
+extern proc len_bytes(s: !Bytes) -> Int;
+
+reactor Worker {
+  state acc : Int = 0;
+  output digest : Int;
+  reaction boot priority 1 (
+    state:    acc : Int / Int,
+    triggers: (startup),
+    effects:  (digest : OutShare(Int))
+  ) -> 1 {
+    let sub = compact_bytes(slice_bytes(b\"LAM\\x01payload\", 0, 4));
+    let s1 = wrapping_add_i64(acc, len_bytes(sub));
+    let s2 = wrapping_mul_i64(s1, 31);
+    let s3 = wrapping_sub_i64(s2, 1);
+    ~acc := s3;
+    set(~digest, s3);
+  }
+}
+
+reactor DualBuiltin {
+  output a : Int;
+  output b : Int;
+  child w1 = Worker;
+  child w2 = Worker;
+  connect w1.digest -> a;
+  connect w2.digest -> b;
+}
+";
+    for threads in ["1", "2"] {
+        let mut empty_host = HostRegistry::empty();
+        let outcome = laminar_cli::run_cli_with_host(
+            [
+                "run",
+                "dual_builtin.lam",
+                "--reactor",
+                "DualBuiltin",
+                "--steps",
+                "2",
+                "--threads",
+                threads,
+                "--strict-i64",
+            ],
+            |_| Ok(builtin_reactor_src.to_string()),
+            &mut empty_host,
+        );
+        assert_eq!(outcome.exit_code, 0, "threads={threads}: {outcome:?}");
+        assert!(outcome.stderr.is_empty());
+        assert!(outcome.stdout.contains("last output a = Present(123)"));
+        assert!(outcome.stdout.contains("last output b = Present(123)"));
+    }
+
+    // 3. Multi-file ADT package (`--package-root`) + wrapping/compact/mutual-TCO
+    //    differential `--strict-i64` `laminar run` vs `laminar emit-c` C99 execution.
+    let tmp_dir =
+        std::env::temp_dir().join(format!("laminar_h6_c99_diff_e2e_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let pkg_dir = tmp_dir.join("pkg");
+    let cmd_dir = tmp_dir.join("cmd");
+    fs::create_dir_all(&pkg_dir).expect("create pkg dir");
+    fs::create_dir_all(&cmd_dir).expect("create cmd dir");
+
+    let bin = env!("CARGO_BIN_EXE_laminar");
+
+    fs::write(
+        pkg_dir.join("proto.lam"),
+        "\
+extern proc wrapping_add_i64(a: Int, b: Int) -> Int;
+extern proc wrapping_mul_i64(a: Int, b: Int) -> Int;
+extern proc compact_bytes(s: !Bytes) -> !Bytes;
+extern proc len_bytes(s: !Bytes) -> Int;
+extern proc get_byte(s: !Bytes, idx: Int) -> Int;
+
+struct Packet {
+  tag: Int,
+  body: !Bytes,
+}
+
+enum DecodeResult {
+  Empty,
+  Ready(Packet),
+}
+
+proc wrap_packet(tag: Int, body: !Bytes) -> DecodeResult {
+  if len_bytes(body) == 0 {
+    DecodeResult::Empty
+  } else {
+    let detached = compact_bytes(body);
+    DecodeResult::Ready(Packet { tag, body: detached })
+  }
+}
+
+proc score_packet(res: DecodeResult) -> Int {
+  match res {
+    DecodeResult::Empty => 0,
+    DecodeResult::Ready(pkt) => {
+      let Packet { tag, body } = pkt;
+      let n = len_bytes(body);
+      if n > 0 {
+        let first = get_byte(body, 0);
+        wrapping_add_i64(wrapping_mul_i64(tag, 1000), wrapping_add_i64(n, first))
+      } else {
+        wrapping_mul_i64(tag, 1000)
+      }
+    },
+  }
+}
+",
+    )
+    .expect("write proto.lam");
+
+    let app_path = cmd_dir.join("app.lam");
+    fs::write(
+        &app_path,
+        "\
+import \"../pkg/proto.lam\" exposing (DecodeResult, Packet, wrap_packet, score_packet);
+extern proc wrapping_add_i64(a: Int, b: Int) -> Int;
+
+requires  0 <= hops && hops <= 200000
+decreases hops
+proc hop_even(hops: Int, acc: Int) -> Int {
+  if hops == 0 {
+    acc
+  } else {
+    hop_odd(hops - 1, wrapping_add_i64(acc, 2))
+  }
+}
+
+requires  0 <= hops && hops <= 200000
+decreases hops
+proc hop_odd(hops: Int, acc: Int) -> Int {
+  if hops == 0 {
+    acc
+  } else {
+    hop_even(hops - 1, wrapping_add_i64(acc, 3))
+  }
+}
+
+requires 0 <= hops && hops <= 200000
+proc process_and_walk(tag: Int, body: !Bytes, hops: Int) -> Int {
+  let decoded = wrap_packet(tag, body);
+  let base = score_packet(decoded);
+  hop_even(hops, base)
+}
+",
+    )
+    .expect("write app.lam");
+
+    // Differential `run` vs `emit-c --strict-i64` at `hops = 100`
+    let run_out = Command::new(bin)
+        .args([
+            "run",
+            app_path.to_str().unwrap(),
+            "--package-root",
+            tmp_dir.to_str().unwrap(),
+            "--entry",
+            "process_and_walk",
+            "--arg",
+            "7",
+            "--arg",
+            "b\"LAM\"",
+            "--arg",
+            "100",
+            "--strict-i64",
+        ])
+        .output()
+        .expect("spawn h6 multi-file run");
+    assert_eq!(run_out.status.code(), Some(0), "{run_out:?}");
+    assert!(run_out.stderr.is_empty());
+    let run_s = String::from_utf8(run_out.stdout).expect("utf8 run stdout");
+    // base = 7*1000 + (3 + 'L'(76)) = 7079; 100 hops = 50*(2+3) = 250; total = 7329
+    assert!(run_s.contains("outputs = [7329]"), "run stdout:\n{run_s}");
+
+    let emit_out = Command::new(bin)
+        .args([
+            "emit-c",
+            app_path.to_str().unwrap(),
+            "--package-root",
+            tmp_dir.to_str().unwrap(),
+            "--entry",
+            "process_and_walk",
+            "--arg",
+            "7",
+            "--arg",
+            "b\"LAM\"",
+            "--arg",
+            "100",
+            "--strict-i64",
+        ])
+        .output()
+        .expect("spawn h6 multi-file emit-c");
+    assert_eq!(emit_out.status.code(), Some(0), "{emit_out:?}");
+    assert!(emit_out.stderr.is_empty());
+    let c_src = String::from_utf8(emit_out.stdout).expect("utf8 c99");
+    assert!(c_src.contains("lam_tco_run_0("));
+    assert!(c_src.contains("lam_bytes_compact("));
+
+    let (rc, c_out, c_err) =
+        compile_and_run_c99(&tmp_dir, "h6_multifile_diff", &[("main.c", &c_src)]);
+    assert_eq!(rc, 0, "stderr: {c_err}");
+    assert!(c_err.is_empty());
+    assert_eq!(
+        c_out.lines().skip(1).collect::<Vec<_>>(),
+        run_s.lines().skip(1).collect::<Vec<_>>()
+    );
+
+    // 4. Soundness check: assuming monotonicity `y > x` on `wrapping_add_i64(x, 1)`
+    //    is rejected statically with `E-VERIFY-UNPROVEN-ASSERT` under `--strict-i64`.
+    let bad_wrap_path = tmp_dir.join("bad_wrap_assert.lam");
+    fs::write(
+        &bad_wrap_path,
+        "\
+extern proc wrapping_add_i64(a: Int, b: Int) -> Int;
+proc bad_wrap_monotone(x: Int) -> Int {
+  let y = wrapping_add_i64(x, 1);
+  assert y > x;
+  y
+}
+",
+    )
+    .expect("write bad_wrap_assert.lam");
+    let bad_wrap = Command::new(bin)
+        .args(["verify", bad_wrap_path.to_str().unwrap(), "--strict-i64"])
+        .output()
+        .expect("spawn verify bad_wrap_assert");
+    assert_eq!(bad_wrap.status.code(), Some(1));
+    assert!(bad_wrap.stderr.is_empty());
+    let bad_wrap_s = String::from_utf8(bad_wrap.stdout).expect("utf8 stdout");
+    assert!(
+        bad_wrap_s.contains("E-VERIFY-UNPROVEN-ASSERT"),
+        "expected E-VERIFY-UNPROVEN-ASSERT:\n{bad_wrap_s}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}

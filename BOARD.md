@@ -12,16 +12,11 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Ready
 
-### C-047: Add Horizon-6 `.lam` showcase examples and CLI/C99 differential e2e checks
-- **depends_on**: `C-043`, `C-044`, `C-045`, `C-046`
-- **owns**: `examples/`, `crates/laminar-cli/src/`, `crates/laminar-cli/tests/cli_e2e.rs`, `crates/laminar-cli/tests/examples_gallery.rs`
-- **effort**: `light`
-- **because**: Integrating Horizon 6's named `struct`/`enum` ADTs (`C-044`), wrapping `i64` hashing and `compact_bytes` builtins (`C-045`), and mutual-TCO C99 trampolines (`C-046`) alongside the closed-loop repair corpus (`C-043`) into `examples/` and CLI/C99 e2e tests closes Horizon 6 end to end.
-- **postcondition**: `examples/` includes runnable Horizon-6 `.lam` showcase programs (named `struct`/`enum` protocol ADTs, wrapping `i64` hash kernels, `compact_bytes` bounded-heap header caching, and deep mutual-TCO state machines) verified identically across `laminar run` and `laminar emit-c --strict-i64` (`cc -std=c99 -Wall -Wextra -Werror -pedantic -O2`) in `crates/laminar-cli/tests/examples_gallery.rs` and `crates/laminar-cli/tests/cli_e2e.rs`.
-- **verify**: `cargo test --offline && ./gate && ./gate --self-test`
+_Empty — Horizon 6 complete; awaiting Horizon 7 scoping._
 
 ## Done
 
+- `C-047`: Add Horizon-6 runnable `.lam` showcase examples (`examples/protocol_adts.lam`, `examples/wrapping_hash_kernel.lam`, `examples/compact_header_cache.lam`, `examples/mutual_tco_fsm.lam`, `examples/README.md`) and CLI/C99 `--strict-i64` differential e2e checks (`10/10` gallery + `6/6` `cli_e2e` + `6/6` `repair_benchmarks` + `7/7` CLI unit; `255/255` workspace tests, `2026-12-07`).
 - `C-044`: Implement Stage-1 named `struct`/`enum` lexer, `LL(1)` parser (`allow_struct_lit`, `~u.field`, `..`), multi-file `TopDeclKind::{Struct, Enum}` linking, nominal type/linearity elaboration (`!`-peeling, `G_adt` DFS, unit-safe `Tensor`/right-associated `Sum`, all 15 `E-ADT-*` codes), `eval_const_state_init`, and exhaustive `match` lowering in `crates/laminar-syntax/` (`18/18` unit + `13/13` `adt_surface` integration tests, `2026-12-07`).
 - `C-046`: Implement branch-free `uint64_t` C99 lowering for `wrapping_{add,sub,mul}_i64`, direct `lam_bytes_compact` lowering for `compact_bytes`, and Tarjan SCC tagged `switch` mutual-TCO trampolines (`O(1)` C stack depth, coexisting with self-TCO `while (1)`) in `crates/laminar-codegen/` with `cc -std=c99 -Wall -Wextra -Werror -pedantic -O2` oracle tests (`10/10` unit + `24/24` oracle tests, `2026-12-07`).
 - `C-045`: Implement pure builtins `wrapping_{add,sub,mul}_i64` (exact two's-complement `i64` semantics, `Oct_≠` singleton folding + `[MIN_I64, MAX_I64]` bounds safe under `--strict-i64`) and `compact_bytes` (`BytesView::compact` slab detachment + `Oct_≠` forward/backward `len` transfer, `E-FFI-BUILTIN-SHADOW`) across `crates/laminar-{lpvm,verify,pipeline}/` (`21/21` lpvm + `42/42` verify + `30/30` pipeline tests, `2026-12-07`).

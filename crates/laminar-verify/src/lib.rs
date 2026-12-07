@@ -4685,4 +4685,542 @@ mod tests {
         )
         .expect("empty module");
     }
+
+    #[test]
+    fn spec016_wrapping_i64_strict_mode_folding_identities_dce_and_soundness() {
+        let int_ty = PlainType::int();
+        let bytes_ty = PlainType::shared(PlainType::resource("Bytes"));
+        let reg = PrimRegistry::with_builtins();
+
+        // 1. PrimRegistry registers all three wrapping ops as `Pure` with I64 ensures.
+        for op in ["wrapping_add_i64", "wrapping_sub_i64", "wrapping_mul_i64"] {
+            let spec = reg.get(op).expect("wrapping builtin must be registered");
+            assert_eq!(spec.effect_class, PrimEffectClass::Pure);
+            assert!(spec.requires.is_empty());
+            assert_eq!(spec.ensures.len(), 2);
+        }
+
+        // 2. POS-01: Symbolic wrapping ops + checked `idx + 1` under `--strict-i64`,
+        //    plus singleton constant folding (`MAX + 1 == MIN`, `MIN - 1 == MAX`, `MIN * -1 == MIN`)
+        //    and zero/self-cancellation identities (`x * 0 == 0`, `x - x == 0`),
+        //    plus dead wrapping goal removed by DCE.
+        let mix_and_identities = LpvmModule {
+            procs: vec![
+                LpvmProc::new(
+                    "mix_step",
+                    vec![
+                        TypedReg::new("acc_0", int_ty.clone()),
+                        TypedReg::new("byte_0", int_ty.clone()),
+                        TypedReg::new("idx_0", int_ty.clone()),
+                        TypedReg::new("n_0", int_ty.clone()),
+                    ],
+                    vec![
+                        TypedReg::new("s3_0", int_ty.clone()),
+                        TypedReg::new("next_idx", int_ty.clone()),
+                    ],
+                    LpvmBody::done(vec![
+                        LpvmGoal::Call {
+                            callee: "wrapping_add_i64".into(),
+                            inputs: vec![LpvmVal::reg("acc_0"), LpvmVal::reg("byte_0")],
+                            outputs: vec![TypedReg::new("s1_0", int_ty.clone())],
+                        },
+                        LpvmGoal::Call {
+                            callee: "wrapping_mul_i64".into(),
+                            inputs: vec![LpvmVal::reg("s1_0"), LpvmVal::IntLit(1_099_511_628_211)],
+                            outputs: vec![TypedReg::new("s2_0", int_ty.clone())],
+                        },
+                        LpvmGoal::Call {
+                            callee: "wrapping_sub_i64".into(),
+                            inputs: vec![LpvmVal::reg("s2_0"), LpvmVal::IntLit(1)],
+                            outputs: vec![TypedReg::new("s3_0", int_ty.clone())],
+                        },
+                        // Dead pure wrapping op — must be deleted by DCE.
+                        LpvmGoal::PrimOp {
+                            op: "wrapping_mul_i64".into(),
+                            inputs: vec![LpvmVal::reg("s3_0"), LpvmVal::IntLit(7)],
+                            outputs: vec![TypedReg::new("dead_w", int_ty.clone())],
+                        },
+                        // Checked `idx + 1` (safe because `idx_0 < n_0 <= MAX_I64`).
+                        LpvmGoal::PrimOp {
+                            op: "add_int".into(),
+                            inputs: vec![LpvmVal::reg("idx_0"), LpvmVal::IntLit(1)],
+                            outputs: vec![TypedReg::new("next_idx", int_ty.clone())],
+                        },
+                    ]),
+                )
+                .with_contracts(ProcContracts {
+                    requires: vec![
+                        atom(CmpOp::Le, cst(0), var("idx_0")),
+                        atom(CmpOp::Lt, var("idx_0"), var("n_0")),
+                    ],
+                    ensures: vec![
+                        atom(CmpOp::Le, cst(i64::MIN), var("s3_0")),
+                        atom(CmpOp::Le, var("s3_0"), cst(i64::MAX)),
+                    ],
+                    decreases: None,
+                }),
+                LpvmProc::new(
+                    "fold_and_identities",
+                    vec![TypedReg::new("x_0", int_ty.clone())],
+                    vec![TypedReg::new("w_add", int_ty.clone())],
+                    LpvmBody::done(vec![
+                        LpvmGoal::PrimOp {
+                            op: "const_int".into(),
+                            inputs: vec![LpvmVal::IntLit(i64::MAX)],
+                            outputs: vec![TypedReg::new("max_c", int_ty.clone())],
+                        },
+                        LpvmGoal::Call {
+                            callee: "wrapping_add_i64".into(),
+                            inputs: vec![LpvmVal::reg("max_c"), LpvmVal::IntLit(1)],
+                            outputs: vec![TypedReg::new("w_add", int_ty.clone())],
+                        },
+                        LpvmGoal::AssertCmp {
+                            op: CmpOp::Eq,
+                            lhs: LpvmVal::reg("w_add"),
+                            rhs: LpvmVal::IntLit(i64::MIN),
+                        },
+                        LpvmGoal::PrimOp {
+                            op: "wrapping_sub_i64".into(),
+                            inputs: vec![LpvmVal::IntLit(i64::MIN), LpvmVal::IntLit(1)],
+                            outputs: vec![TypedReg::new("w_sub", int_ty.clone())],
+                        },
+                        LpvmGoal::AssertCmp {
+                            op: CmpOp::Eq,
+                            lhs: LpvmVal::reg("w_sub"),
+                            rhs: LpvmVal::IntLit(i64::MAX),
+                        },
+                        LpvmGoal::PrimOp {
+                            op: "wrapping_mul_i64".into(),
+                            inputs: vec![LpvmVal::IntLit(i64::MIN), LpvmVal::IntLit(-1)],
+                            outputs: vec![TypedReg::new("w_mul", int_ty.clone())],
+                        },
+                        LpvmGoal::AssertCmp {
+                            op: CmpOp::Eq,
+                            lhs: LpvmVal::reg("w_mul"),
+                            rhs: LpvmVal::IntLit(i64::MIN),
+                        },
+                        LpvmGoal::PrimOp {
+                            op: "wrapping_mul_i64".into(),
+                            inputs: vec![LpvmVal::reg("x_0"), LpvmVal::IntLit(0)],
+                            outputs: vec![TypedReg::new("z_mul", int_ty.clone())],
+                        },
+                        LpvmGoal::AssertCmp {
+                            op: CmpOp::Eq,
+                            lhs: LpvmVal::reg("z_mul"),
+                            rhs: LpvmVal::IntLit(0),
+                        },
+                        LpvmGoal::PrimOp {
+                            op: "wrapping_sub_i64".into(),
+                            inputs: vec![LpvmVal::reg("x_0"), LpvmVal::reg("x_0")],
+                            outputs: vec![TypedReg::new("z_self", int_ty.clone())],
+                        },
+                        LpvmGoal::AssertCmp {
+                            op: CmpOp::Eq,
+                            lhs: LpvmVal::reg("z_self"),
+                            rhs: LpvmVal::IntLit(0),
+                        },
+                    ]),
+                )
+                .with_contracts(ProcContracts {
+                    requires: vec![],
+                    ensures: vec![atom(CmpOp::Eq, var("w_add"), cst(i64::MIN))],
+                    decreases: None,
+                }),
+            ],
+        };
+
+        // Must verify cleanly under BOTH `StrictI64` and `AllowMathematical`.
+        verify_module_with_config(&mix_and_identities, &reg, &VerifyConfig::new())
+            .expect("wrapping ops + ensures must pass under AllowMathematical");
+        let (opt_mod, report) = verify_and_optimize_with_config(
+            &mix_and_identities,
+            &["mix_step", "fold_and_identities"],
+            &reg,
+            &VerifyConfig::strict_i64(),
+        )
+        .expect("wrapping ops + checked idx+1 must pass under StrictI64");
+
+        // Dead `dead_w` goal must be removed; checked `add_int` is now at index 3 and IS in `overflow_safe`;
+        // none of indices 0, 1, 2 (`wrapping_*_i64`) may appear in `overflow_safe`.
+        let mix_proc = opt_mod
+            .procs
+            .iter()
+            .find(|p| p.name == "mix_step")
+            .expect("mix_step retained");
+        assert_eq!(mix_proc.body.goals.len(), 4);
+        assert!(!report
+            .overflow_safe
+            .contains(&("mix_step".to_string(), vec![], 0)));
+        assert!(!report
+            .overflow_safe
+            .contains(&("mix_step".to_string(), vec![], 1)));
+        assert!(!report
+            .overflow_safe
+            .contains(&("mix_step".to_string(), vec![], 2)));
+        assert!(report
+            .overflow_safe
+            .contains(&("mix_step".to_string(), vec![], 3)));
+
+        // All assertions in `fold_and_identities` were discharged and erased, and dead intermediates removed.
+        let fold_proc = opt_mod
+            .procs
+            .iter()
+            .find(|p| p.name == "fold_and_identities")
+            .expect("fold_and_identities retained");
+        assert!(fold_proc
+            .body
+            .goals
+            .iter()
+            .all(|g| !matches!(g, LpvmGoal::AssertCmp { .. })));
+
+        // 3. NEG-01 A: Symbolic `y = wrapping_add_i64(x, 1); assert y > x` must fail with `ERR_UNPROVEN_ASSERT`.
+        let neg_monotone = LpvmModule {
+            procs: vec![LpvmProc::new(
+                "bad_wrap_monotone",
+                vec![TypedReg::new("x_0", int_ty.clone())],
+                vec![TypedReg::new("y_0", int_ty.clone())],
+                LpvmBody::done(vec![
+                    LpvmGoal::Call {
+                        callee: "wrapping_add_i64".into(),
+                        inputs: vec![LpvmVal::reg("x_0"), LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("y_0", int_ty.clone())],
+                    },
+                    LpvmGoal::AssertCmp {
+                        op: CmpOp::Gt,
+                        lhs: LpvmVal::reg("y_0"),
+                        rhs: LpvmVal::reg("x_0"),
+                    },
+                ]),
+            )],
+        };
+        let mono_err = verify_module_with_config(&neg_monotone, &reg, &VerifyConfig::strict_i64())
+            .expect_err("symbolic wrapping monotonicity must fail");
+        assert_eq!(mono_err.len(), 1);
+        assert_eq!(mono_err[0].code, ERR_UNPROVEN_ASSERT);
+        assert!(mono_err[0].violation.contains("x_0 = 0"));
+
+        // 4. NEG-01 B: `wrapping_sub_i64` must NOT discharge `decreases n`.
+        let neg_countdown = LpvmModule {
+            procs: vec![LpvmProc::new(
+                "bad_wrap_countdown",
+                vec![TypedReg::new("n_0", int_ty.clone())],
+                vec![TypedReg::new("out_0", int_ty.clone())],
+                LpvmBody {
+                    goals: vec![],
+                    end: LpvmEnd::SwitchCmp {
+                        op: CmpOp::Eq,
+                        lhs: LpvmVal::reg("n_0"),
+                        rhs: LpvmVal::IntLit(0),
+                        on_true: Box::new(LpvmBody::done(vec![LpvmGoal::PrimOp {
+                            op: "const_int".into(),
+                            inputs: vec![LpvmVal::IntLit(0)],
+                            outputs: vec![TypedReg::new("out_0", int_ty.clone())],
+                        }])),
+                        on_false: Box::new(LpvmBody {
+                            goals: vec![LpvmGoal::Call {
+                                callee: "wrapping_sub_i64".into(),
+                                inputs: vec![LpvmVal::reg("n_0"), LpvmVal::IntLit(1)],
+                                outputs: vec![TypedReg::new("next_0", int_ty.clone())],
+                            }],
+                            end: LpvmEnd::SwitchCmp {
+                                op: CmpOp::Ge,
+                                lhs: LpvmVal::reg("next_0"),
+                                rhs: LpvmVal::IntLit(0),
+                                on_true: Box::new(LpvmBody::done(vec![LpvmGoal::Call {
+                                    callee: "bad_wrap_countdown".into(),
+                                    inputs: vec![LpvmVal::reg("next_0")],
+                                    outputs: vec![TypedReg::new("out_0", int_ty.clone())],
+                                }])),
+                                on_false: Box::new(LpvmBody::done(vec![LpvmGoal::PrimOp {
+                                    op: "const_int".into(),
+                                    inputs: vec![LpvmVal::IntLit(0)],
+                                    outputs: vec![TypedReg::new("out_0", int_ty.clone())],
+                                }])),
+                            },
+                        }),
+                    },
+                },
+            )
+            .with_contracts(ProcContracts {
+                requires: vec![atom(CmpOp::Le, cst(0), var("n_0"))],
+                ensures: vec![],
+                decreases: Some(VarExpr::Term(var("n_0"))),
+            })],
+        };
+        let dec_err = verify_module_with_config(&neg_countdown, &reg, &VerifyConfig::strict_i64())
+            .expect_err("wrapping_sub_i64 must not discharge decreases n");
+        assert!(dec_err
+            .iter()
+            .any(|d| d.code == ERR_NONTERMINATING_RECURSION));
+
+        // 5. Soundness: `wrapping_add_i64` must NOT insert `LinDef::Add` into `lin_defs`
+        //    to discharge `slice_bytes` Case 3a.
+        let neg_slice = LpvmModule {
+            procs: vec![LpvmProc::new(
+                "bad_wrap_slice_guard",
+                vec![
+                    TypedReg::new("pkt_0", bytes_ty.clone()),
+                    TypedReg::new("off_0", int_ty.clone()),
+                    TypedReg::new("n_0", int_ty.clone()),
+                ],
+                vec![TypedReg::new("out_0", bytes_ty.clone())],
+                LpvmBody {
+                    goals: vec![
+                        LpvmGoal::Call {
+                            callee: "wrapping_add_i64".into(),
+                            inputs: vec![LpvmVal::reg("off_0"), LpvmVal::reg("n_0")],
+                            outputs: vec![TypedReg::new("end_0", int_ty.clone())],
+                        },
+                        LpvmGoal::PrimOp {
+                            op: "len_bytes".into(),
+                            inputs: vec![LpvmVal::reg("pkt_0")],
+                            outputs: vec![TypedReg::new("plen_0", int_ty.clone())],
+                        },
+                    ],
+                    end: LpvmEnd::SwitchCmp {
+                        op: CmpOp::Le,
+                        lhs: LpvmVal::reg("end_0"),
+                        rhs: LpvmVal::reg("plen_0"),
+                        on_true: Box::new(LpvmBody::done(vec![LpvmGoal::PrimOp {
+                            op: "slice_bytes".into(),
+                            inputs: vec![
+                                LpvmVal::reg("pkt_0"),
+                                LpvmVal::reg("off_0"),
+                                LpvmVal::reg("n_0"),
+                            ],
+                            outputs: vec![TypedReg::new("out_0", bytes_ty.clone())],
+                        }])),
+                        on_false: Box::new(LpvmBody::done(vec![LpvmGoal::PrimOp {
+                            op: "const_bytes".into(),
+                            inputs: vec![LpvmVal::Bytes(vec![])],
+                            outputs: vec![TypedReg::new("out_0", bytes_ty)],
+                        }])),
+                    },
+                },
+            )
+            .with_contracts(ProcContracts {
+                requires: vec![
+                    atom(CmpOp::Le, cst(0), var("off_0")),
+                    atom(CmpOp::Le, cst(0), var("n_0")),
+                ],
+                ensures: vec![],
+                decreases: None,
+            })],
+        };
+        let slice_err = verify_module_with_config(&neg_slice, &reg, &VerifyConfig::strict_i64())
+            .expect_err("wrapping_add_i64 guard must NOT discharge slice_bytes bounds");
+        assert!(slice_err.iter().any(|d| d.code == ERR_PRECOND_UNMET));
+    }
+
+    #[test]
+    fn spec016_compact_bytes_length_transfer_lindef_eq_witness_dce_and_backward() {
+        let int_ty = PlainType::int();
+        let bool_ty = PlainType::bool_ty();
+        let bytes_ty = PlainType::shared(PlainType::resource("Bytes"));
+        let reg = PrimRegistry::with_builtins();
+
+        // 1. PrimRegistry registers `compact_bytes` as `Pure` with `len(out_0) == len(s_0)`.
+        let spec = reg
+            .get("compact_bytes")
+            .expect("compact_bytes must be registered");
+        assert_eq!(spec.effect_class, PrimEffectClass::Pure);
+        assert!(spec.requires.is_empty());
+
+        // 2. POS-02 (`compact_then_slice_first`), literal compaction, `EqBytesWitness`
+        //    propagation across `compact_bytes`, and dead `compact_bytes` DCE.
+        let pos_mod = LpvmModule {
+            procs: vec![
+                LpvmProc::new(
+                    "compact_then_slice_first",
+                    vec![
+                        TypedReg::new("frame_0", bytes_ty.clone()),
+                        TypedReg::new("off_0", int_ty.clone()),
+                        TypedReg::new("pay_len_0", int_ty.clone()),
+                    ],
+                    vec![TypedReg::new("res_0", int_ty.clone())],
+                    LpvmBody {
+                        goals: vec![
+                            LpvmGoal::PrimOp {
+                                op: "add_int".into(),
+                                inputs: vec![LpvmVal::reg("off_0"), LpvmVal::reg("pay_len_0")],
+                                outputs: vec![TypedReg::new("end_0", int_ty.clone())],
+                            },
+                            LpvmGoal::Call {
+                                callee: "compact_bytes".into(),
+                                inputs: vec![LpvmVal::reg("frame_0")],
+                                outputs: vec![TypedReg::new("detached_0", bytes_ty.clone())],
+                            },
+                            // Dead pure `compact_bytes` — must be removed by DCE.
+                            LpvmGoal::PrimOp {
+                                op: "compact_bytes".into(),
+                                inputs: vec![LpvmVal::reg("frame_0")],
+                                outputs: vec![TypedReg::new("dead_comp", bytes_ty.clone())],
+                            },
+                            LpvmGoal::PrimOp {
+                                op: "len_bytes".into(),
+                                inputs: vec![LpvmVal::reg("frame_0")],
+                                outputs: vec![TypedReg::new("flen_0", int_ty.clone())],
+                            },
+                        ],
+                        end: LpvmEnd::SwitchCmp {
+                            op: CmpOp::Le,
+                            lhs: LpvmVal::reg("end_0"),
+                            rhs: LpvmVal::reg("flen_0"),
+                            on_true: Box::new(LpvmBody::done(vec![
+                                LpvmGoal::PrimOp {
+                                    op: "slice_bytes".into(),
+                                    inputs: vec![
+                                        LpvmVal::reg("detached_0"),
+                                        LpvmVal::reg("off_0"),
+                                        LpvmVal::reg("pay_len_0"),
+                                    ],
+                                    outputs: vec![TypedReg::new("body_0", bytes_ty.clone())],
+                                },
+                                LpvmGoal::PrimOp {
+                                    op: "len_bytes".into(),
+                                    inputs: vec![LpvmVal::reg("body_0")],
+                                    outputs: vec![TypedReg::new("blen_0", int_ty.clone())],
+                                },
+                                LpvmGoal::AssertCmp {
+                                    op: CmpOp::Eq,
+                                    lhs: LpvmVal::reg("blen_0"),
+                                    rhs: LpvmVal::reg("pay_len_0"),
+                                },
+                                LpvmGoal::PrimOp {
+                                    op: "get_byte".into(),
+                                    inputs: vec![LpvmVal::reg("body_0"), LpvmVal::IntLit(0)],
+                                    outputs: vec![TypedReg::new("res_0", int_ty.clone())],
+                                },
+                            ])),
+                            on_false: Box::new(LpvmBody::done(vec![LpvmGoal::PrimOp {
+                                op: "const_int".into(),
+                                inputs: vec![LpvmVal::IntLit(0)],
+                                outputs: vec![TypedReg::new("res_0", int_ty.clone())],
+                            }])),
+                        },
+                    },
+                )
+                .with_contracts(ProcContracts {
+                    requires: vec![
+                        atom(CmpOp::Le, cst(0), var("off_0")),
+                        atom(CmpOp::Le, var("off_0"), cst(4096)),
+                        atom(CmpOp::Le, cst(1), var("pay_len_0")),
+                        atom(CmpOp::Le, var("pay_len_0"), cst(4096)),
+                    ],
+                    ensures: vec![
+                        atom(CmpOp::Le, cst(0), var("res_0")),
+                        atom(CmpOp::Le, var("res_0"), cst(255)),
+                    ],
+                    decreases: None,
+                }),
+                LpvmProc::new(
+                    "compact_lit_and_eq_witness",
+                    vec![TypedReg::new("pkt_0", bytes_ty.clone())],
+                    vec![TypedReg::new("b_out", int_ty.clone())],
+                    LpvmBody {
+                        goals: vec![
+                            LpvmGoal::PrimOp {
+                                op: "compact_bytes".into(),
+                                inputs: vec![LpvmVal::Bytes(b"LAM".to_vec())],
+                                outputs: vec![TypedReg::new("lit_c", bytes_ty.clone())],
+                            },
+                            LpvmGoal::PrimOp {
+                                op: "get_byte".into(),
+                                inputs: vec![LpvmVal::reg("lit_c"), LpvmVal::IntLit(2)],
+                                outputs: vec![TypedReg::new("lit_b", int_ty.clone())],
+                            },
+                            LpvmGoal::Call {
+                                callee: "compact_bytes".into(),
+                                inputs: vec![LpvmVal::reg("pkt_0")],
+                                outputs: vec![TypedReg::new("c_0", bytes_ty.clone())],
+                            },
+                            LpvmGoal::PrimOp {
+                                op: "eq_bytes".into(),
+                                inputs: vec![LpvmVal::reg("c_0"), LpvmVal::Bytes(b"LAM\x01".to_vec())],
+                                outputs: vec![TypedReg::new("is_hdr", bool_ty)],
+                            },
+                        ],
+                        end: LpvmEnd::SwitchCmp {
+                            op: CmpOp::Eq,
+                            lhs: LpvmVal::reg("is_hdr"),
+                            rhs: LpvmVal::BoolLit(true),
+                            on_true: Box::new(LpvmBody::done(vec![
+                                LpvmGoal::PrimOp {
+                                    op: "len_bytes".into(),
+                                    inputs: vec![LpvmVal::reg("pkt_0")],
+                                    outputs: vec![TypedReg::new("plen_0", int_ty.clone())],
+                                },
+                                LpvmGoal::AssertCmp {
+                                    op: CmpOp::Eq,
+                                    lhs: LpvmVal::reg("plen_0"),
+                                    rhs: LpvmVal::IntLit(4),
+                                },
+                                LpvmGoal::PrimOp {
+                                    op: "get_byte".into(),
+                                    inputs: vec![LpvmVal::reg("pkt_0"), LpvmVal::IntLit(3)],
+                                    outputs: vec![TypedReg::new("b_out", int_ty.clone())],
+                                },
+                            ])),
+                            on_false: Box::new(LpvmBody::done(vec![LpvmGoal::PrimOp {
+                                op: "copy_int".into(),
+                                inputs: vec![LpvmVal::reg("lit_b")],
+                                outputs: vec![TypedReg::new("b_out", int_ty.clone())],
+                            }])),
+                        },
+                    },
+                ),
+            ],
+        };
+
+        let (opt_pos, _) = verify_and_optimize_with_config(
+            &pos_mod,
+            &["compact_then_slice_first", "compact_lit_and_eq_witness"],
+            &reg,
+            &VerifyConfig::strict_i64(),
+        )
+        .expect("compact_bytes POS-02, literal length, and EqBytesWitness must verify");
+
+        // Dead `dead_comp` must be deleted by DCE.
+        let compact_proc = opt_pos
+            .procs
+            .iter()
+            .find(|p| p.name == "compact_then_slice_first")
+            .expect("compact_then_slice_first retained");
+        assert!(compact_proc
+            .body
+            .goals
+            .iter()
+            .all(|g| !g.defined_regs().iter().any(|r| r.name == "dead_comp")));
+
+        // 3. NEG-03 B: `c = compact_bytes(pkt); get_byte(c, 4)` fails with `ERR_PRECOND_UNMET`
+        //    and extracts exact minimal entry witness `len(pkt_0) = 0`.
+        let neg_oob = LpvmModule {
+            procs: vec![LpvmProc::new(
+                "bad_read_after_compact",
+                vec![TypedReg::new("pkt_0", bytes_ty.clone())],
+                vec![TypedReg::new("out_0", int_ty.clone())],
+                LpvmBody::done(vec![
+                    LpvmGoal::Call {
+                        callee: "compact_bytes".into(),
+                        inputs: vec![LpvmVal::reg("pkt_0")],
+                        outputs: vec![TypedReg::new("c_0", bytes_ty)],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "get_byte".into(),
+                        inputs: vec![LpvmVal::reg("c_0"), LpvmVal::IntLit(4)],
+                        outputs: vec![TypedReg::new("out_0", int_ty)],
+                    },
+                ]),
+            )],
+        };
+        let oob_err = verify_module_with_config(&neg_oob, &reg, &VerifyConfig::new())
+            .expect_err("out-of-bounds read after compact_bytes must fail");
+        assert_eq!(oob_err.len(), 1);
+        assert_eq!(oob_err[0].code, ERR_PRECOND_UNMET);
+        assert!(
+            oob_err[0].violation.contains("len(pkt_0) = 0"),
+            "expected backward-refined witness `len(pkt_0) = 0`, got: {}",
+            oob_err[0].violation
+        );
+    }
 }

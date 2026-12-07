@@ -115,6 +115,17 @@ impl BytesView {
     pub fn shares_storage(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.storage, &other.storage)
     }
+
+    /// Copies this logical slice into a fresh exact-fit `Arc<[i64]>` allocation (`offset == 0`),
+    /// detaching any retained oversized backing slab and normalizing empty slices to
+    /// [`BytesView::empty`] (`specs/016-wrapping-compact-tco.md` §2.2).
+    pub fn compact(&self) -> Self {
+        if self.len == 0 {
+            Self::empty()
+        } else {
+            Self::from_vec(self.as_slice().to_vec())
+        }
+    }
 }
 
 impl Default for BytesView {
@@ -1956,6 +1967,11 @@ fn exec_prim(
                 RtVal::shared_bytes_view(bytes.subslice(off as usize, n as usize)),
             )
         }
+        "compact_bytes" => {
+            require_arity(1, 1)?;
+            let bytes = eval_shared_bytes_view(frame, &inputs[0], op)?;
+            frame.bind(&outputs[0], RtVal::shared_bytes_view(bytes.compact()))
+        }
         "append_bytes" => {
             require_arity(2, 1)?;
             let (id, mut data) = eval_buf(frame, &inputs[0], op)?;
@@ -1992,6 +2008,18 @@ fn exec_prim(
                         op: op.to_string(),
                     })?
                 }
+                _ => unreachable!(),
+            };
+            frame.bind(&outputs[0], RtVal::Int(res))
+        }
+        "wrapping_add_i64" | "wrapping_sub_i64" | "wrapping_mul_i64" => {
+            require_arity(2, 1)?;
+            let lhs = eval_int(frame, &inputs[0], op)?;
+            let rhs = eval_int(frame, &inputs[1], op)?;
+            let res = match op {
+                "wrapping_add_i64" => lhs.wrapping_add(rhs),
+                "wrapping_sub_i64" => lhs.wrapping_sub(rhs),
+                "wrapping_mul_i64" => lhs.wrapping_mul(rhs),
                 _ => unreachable!(),
             };
             frame.bind(&outputs[0], RtVal::Int(res))

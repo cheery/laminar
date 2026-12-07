@@ -6941,4 +6941,757 @@ mod tests {
             assert!(sim.event_queue().is_empty());
         }
     }
+
+    #[test]
+    fn spec_016_wrapping_i64_and_compact_bytes_pipeline() {
+        use crate::{validate_host_bindings, validate_parallel_host_bindings};
+        use laminar_flow::E_FLOW_TYPE_MISMATCH;
+        use laminar_lpvm::{
+            frozen_bytes_type, BytesView, ExternSig, HostPurity, HostRegistry,
+            E_FFI_BUILTIN_SHADOW,
+        };
+        use laminar_verify::{
+            ERR_NONTERMINATING_RECURSION, ERR_PRECOND_UNMET, ERR_UNPROVEN_ASSERT,
+        };
+
+        let int_ty = PlainType::int();
+        let buf_ty = PlainType::resource("Buf");
+        let bytes_ty = frozen_bytes_type();
+        let f = "spec_016_pipeline.lam";
+
+        let common_externs = vec![
+            ExternProcDecl::plain(
+                "wrapping_add_i64",
+                vec![
+                    ProcParam::value("a", int_ty.clone(), pt(f, 1, 30)),
+                    ProcParam::value("b", int_ty.clone(), pt(f, 1, 38)),
+                ],
+                int_ty.clone(),
+                pt(f, 1, 1),
+            ),
+            ExternProcDecl::plain(
+                "wrapping_sub_i64",
+                vec![
+                    ProcParam::value("a", int_ty.clone(), pt(f, 2, 30)),
+                    ProcParam::value("b", int_ty.clone(), pt(f, 2, 38)),
+                ],
+                int_ty.clone(),
+                pt(f, 2, 1),
+            ),
+            ExternProcDecl::plain(
+                "wrapping_mul_i64",
+                vec![
+                    ProcParam::value("a", int_ty.clone(), pt(f, 3, 30)),
+                    ProcParam::value("b", int_ty.clone(), pt(f, 3, 38)),
+                ],
+                int_ty.clone(),
+                pt(f, 3, 1),
+            ),
+            ExternProcDecl::plain(
+                "len_bytes",
+                vec![ProcParam::value("s", bytes_ty.clone(), pt(f, 4, 23))],
+                int_ty.clone(),
+                pt(f, 4, 1),
+            ),
+            ExternProcDecl::plain(
+                "get_byte",
+                vec![
+                    ProcParam::value("s", bytes_ty.clone(), pt(f, 5, 22)),
+                    ProcParam::value("idx", int_ty.clone(), pt(f, 5, 35)),
+                ],
+                int_ty.clone(),
+                pt(f, 5, 1),
+            ),
+            ExternProcDecl::plain(
+                "slice_bytes",
+                vec![
+                    ProcParam::value("s", bytes_ty.clone(), pt(f, 6, 25)),
+                    ProcParam::value("off", int_ty.clone(), pt(f, 6, 38)),
+                    ProcParam::value("n", int_ty.clone(), pt(f, 6, 49)),
+                ],
+                bytes_ty.clone(),
+                pt(f, 6, 1),
+            ),
+            ExternProcDecl::plain(
+                "compact_bytes",
+                vec![ProcParam::value("s", bytes_ty.clone(), pt(f, 7, 27))],
+                bytes_ty.clone(),
+                pt(f, 7, 1),
+            ),
+            ExternProcDecl::plain(
+                "assert_eq",
+                vec![
+                    ProcParam::value("a", int_ty.clone(), pt(f, 8, 23)),
+                    ProcParam::value("b", int_ty.clone(), pt(f, 8, 31)),
+                ],
+                PlainType::unit(),
+                pt(f, 8, 1),
+            ),
+            ExternProcDecl::plain(
+                "assert_gt",
+                vec![
+                    ProcParam::value("a", int_ty.clone(), pt(f, 9, 23)),
+                    ProcParam::value("b", int_ty.clone(), pt(f, 9, 31)),
+                ],
+                PlainType::unit(),
+                pt(f, 9, 1),
+            ),
+        ];
+
+        // ------------------------------------------------------------------
+        // 1. POS-01: `--strict-i64` wrapping hash mixer + MAX+1 constant fold
+        //    + POS-02: `compact_then_slice_first` (LinDef preservation).
+        // ------------------------------------------------------------------
+        let mix_loop = FlowProcDecl::plain(
+            "mix_loop",
+            vec![
+                ProcParam::value("pkt", bytes_ty.clone(), pt(f, 12, 15)),
+                ProcParam::value("idx", int_ty.clone(), pt(f, 12, 28)),
+                ProcParam::value("acc", int_ty.clone(), pt(f, 12, 38)),
+            ],
+            int_ty.clone(),
+            Expr::if_expr(
+                Expr::bin_op(
+                    BinOp::Ge,
+                    Expr::var("idx", pt(f, 13, 6)),
+                    Expr::call(
+                        "len_bytes",
+                        vec![CallArg::Val(Expr::var("pkt", pt(f, 13, 23)))],
+                        pt(f, 13, 13),
+                    ),
+                    pt(f, 13, 6),
+                ),
+                Expr::var("acc", pt(f, 14, 5)),
+                Expr::let_in(
+                    "byte",
+                    Expr::call(
+                        "get_byte",
+                        vec![
+                            CallArg::Val(Expr::var("pkt", pt(f, 16, 25))),
+                            CallArg::Val(Expr::var("idx", pt(f, 16, 30))),
+                        ],
+                        pt(f, 16, 16),
+                    ),
+                    Expr::let_in(
+                        "s1",
+                        Expr::call(
+                            "wrapping_add_i64",
+                            vec![
+                                CallArg::Val(Expr::var("acc", pt(f, 17, 31))),
+                                CallArg::Val(Expr::var("byte", pt(f, 17, 36))),
+                            ],
+                            pt(f, 17, 14),
+                        ),
+                        Expr::let_in(
+                            "s2",
+                            Expr::call(
+                                "wrapping_mul_i64",
+                                vec![
+                                    CallArg::Val(Expr::var("s1", pt(f, 18, 31))),
+                                    CallArg::Val(Expr::int(1_099_511_628_211, pt(f, 18, 35))),
+                                ],
+                                pt(f, 18, 14),
+                            ),
+                            Expr::let_in(
+                                "s3",
+                                Expr::call(
+                                    "wrapping_sub_i64",
+                                    vec![
+                                        CallArg::Val(Expr::var("s2", pt(f, 19, 31))),
+                                        CallArg::Val(Expr::int(1, pt(f, 19, 35))),
+                                    ],
+                                    pt(f, 19, 14),
+                                ),
+                                Expr::call(
+                                    "mix_loop",
+                                    vec![
+                                        CallArg::Val(Expr::var("pkt", pt(f, 20, 14))),
+                                        CallArg::Val(Expr::bin_op(
+                                            BinOp::Add,
+                                            Expr::var("idx", pt(f, 20, 19)),
+                                            Expr::int(1, pt(f, 20, 25)),
+                                            pt(f, 20, 19),
+                                        )),
+                                        CallArg::Val(Expr::var("s3", pt(f, 20, 28))),
+                                    ],
+                                    pt(f, 20, 5),
+                                ),
+                                pt(f, 19, 5),
+                            ),
+                            pt(f, 18, 5),
+                        ),
+                        pt(f, 17, 5),
+                    ),
+                    pt(f, 16, 5),
+                ),
+                pt(f, 13, 3),
+            ),
+            pt(f, 12, 1),
+        );
+
+        let hash_bytes = FlowProcDecl::plain(
+            "hash_bytes",
+            vec![ProcParam::value("pkt", bytes_ty.clone(), pt(f, 24, 17))],
+            int_ty.clone(),
+            Expr::call(
+                "mix_loop",
+                vec![
+                    CallArg::Val(Expr::var("pkt", pt(f, 25, 12))),
+                    CallArg::Val(Expr::int(0, pt(f, 25, 17))),
+                    CallArg::Val(Expr::int(-3_750_763_034_362_895_579, pt(f, 25, 20))),
+                ],
+                pt(f, 25, 3),
+            ),
+            pt(f, 24, 1),
+        );
+
+        let wrap_max_plus_one = FlowProcDecl::plain(
+            "wrap_max_plus_one",
+            vec![],
+            int_ty.clone(),
+            Expr::let_in(
+                "w",
+                Expr::call(
+                    "wrapping_add_i64",
+                    vec![
+                        CallArg::Val(Expr::int(i64::MAX, pt(f, 29, 28))),
+                        CallArg::Val(Expr::int(1, pt(f, 29, 49))),
+                    ],
+                    pt(f, 29, 11),
+                ),
+                Expr::let_in(
+                    "_",
+                    Expr::call(
+                        "assert_eq",
+                        vec![
+                            CallArg::Val(Expr::var("w", pt(f, 30, 13))),
+                            CallArg::Val(Expr::int(i64::MIN, pt(f, 30, 16))),
+                        ],
+                        pt(f, 30, 3),
+                    ),
+                    Expr::var("w", pt(f, 31, 3)),
+                    pt(f, 30, 3),
+                ),
+                pt(f, 29, 3),
+            ),
+            pt(f, 28, 1),
+        );
+
+        let compact_then_slice_first = FlowProcDecl::plain(
+            "compact_then_slice_first",
+            vec![
+                ProcParam::value("frame", bytes_ty.clone(), pt(f, 35, 31)),
+                ProcParam::value("off", int_ty.clone(), pt(f, 35, 46)),
+                ProcParam::value("pay_len", int_ty.clone(), pt(f, 35, 56)),
+            ],
+            int_ty.clone(),
+            Expr::let_in(
+                "end",
+                Expr::bin_op(
+                    BinOp::Add,
+                    Expr::var("off", pt(f, 36, 13)),
+                    Expr::var("pay_len", pt(f, 36, 19)),
+                    pt(f, 36, 13),
+                ),
+                Expr::let_in(
+                    "detached",
+                    Expr::call(
+                        "compact_bytes",
+                        vec![CallArg::Val(Expr::var("frame", pt(f, 37, 32)))],
+                        pt(f, 37, 18),
+                    ),
+                    Expr::if_expr(
+                        Expr::bin_op(
+                            BinOp::Le,
+                            Expr::var("end", pt(f, 38, 6)),
+                            Expr::call(
+                                "len_bytes",
+                                vec![CallArg::Val(Expr::var("frame", pt(f, 38, 23)))],
+                                pt(f, 38, 13),
+                            ),
+                            pt(f, 38, 6),
+                        ),
+                        Expr::let_in(
+                            "body",
+                            Expr::call(
+                                "slice_bytes",
+                                vec![
+                                    CallArg::Val(Expr::var("detached", pt(f, 39, 28))),
+                                    CallArg::Val(Expr::var("off", pt(f, 39, 38))),
+                                    CallArg::Val(Expr::var("pay_len", pt(f, 39, 43))),
+                                ],
+                                pt(f, 39, 16),
+                            ),
+                            Expr::let_in(
+                                "_",
+                                Expr::call(
+                                    "assert_eq",
+                                    vec![
+                                        CallArg::Val(Expr::call(
+                                            "len_bytes",
+                                            vec![CallArg::Val(Expr::var("body", pt(f, 40, 25)))],
+                                            pt(f, 40, 15),
+                                        )),
+                                        CallArg::Val(Expr::var("pay_len", pt(f, 40, 32))),
+                                    ],
+                                    pt(f, 40, 5),
+                                ),
+                                Expr::call(
+                                    "get_byte",
+                                    vec![
+                                        CallArg::Val(Expr::var("body", pt(f, 41, 14))),
+                                        CallArg::Val(Expr::int(0, pt(f, 41, 20))),
+                                    ],
+                                    pt(f, 41, 5),
+                                ),
+                                pt(f, 40, 5),
+                            ),
+                            pt(f, 39, 5),
+                        ),
+                        Expr::int(0, pt(f, 43, 5)),
+                        pt(f, 38, 3),
+                    ),
+                    pt(f, 37, 3),
+                ),
+                pt(f, 36, 3),
+            ),
+            pt(f, 35, 1),
+        );
+
+        let mut pos_unit = ProgramUnit::from_flow(FlowModule {
+            externs: common_externs.clone(),
+            procs: vec![
+                mix_loop,
+                hash_bytes,
+                wrap_max_plus_one,
+                compact_then_slice_first,
+            ],
+        })
+        .with_contract(
+            "mix_loop",
+            ProcContracts {
+                requires: vec![
+                    atom(CmpOp::Le, cst(0), var("idx")),
+                    atom(CmpOp::Le, var("idx"), meas("len", "pkt")),
+                ],
+                ensures: vec![
+                    atom(CmpOp::Le, cst(i64::MIN), var("result")),
+                    atom(CmpOp::Le, var("result"), cst(i64::MAX)),
+                ],
+                decreases: Some(VarExpr::Diff(
+                    PosTerm::Measure {
+                        measure: "len".into(),
+                        reg: "pkt".into(),
+                    },
+                    PosTerm::Var("idx".into()),
+                )),
+            },
+        )
+        .with_contract(
+            "wrap_max_plus_one",
+            ProcContracts {
+                requires: vec![],
+                ensures: vec![atom(CmpOp::Eq, var("result"), cst(i64::MIN))],
+                decreases: None,
+            },
+        )
+        .with_contract(
+            "compact_then_slice_first",
+            ProcContracts {
+                requires: vec![
+                    atom(CmpOp::Le, cst(0), var("off")),
+                    atom(CmpOp::Le, var("off"), cst(4096)),
+                    atom(CmpOp::Le, cst(1), var("pay_len")),
+                    atom(CmpOp::Le, var("pay_len"), cst(4096)),
+                ],
+                ensures: vec![
+                    atom(CmpOp::Le, cst(0), var("result")),
+                    atom(CmpOp::Le, var("result"), cst(255)),
+                ],
+                decreases: None,
+            },
+        )
+        .with_public_roots([
+            "mix_loop",
+            "hash_bytes",
+            "wrap_max_plus_one",
+            "compact_then_slice_first",
+            "step_tag_BuiltinParallel",
+        ]);
+
+        // Also attach a parallel-capable reactor using BOTH `wrapping_add_i64` and `compact_bytes`
+        // to verify zero host registration needed under both `--threads 1` and `--threads 2`.
+        let mut r_left = ReactorDecl::new("HashLane", pt(f, 50, 1));
+        r_left.state = Some(StateDecl::with_init("acc", int_ty.clone(), pt(f, 51, 3)));
+        r_left.reactions.push(ReactionDecl {
+            name: "step".into(),
+            priority: Priority::Ordered(1),
+            state_flow: Some(FlowType::invariant(int_ty.clone())),
+            triggers: vec![TriggerBinding::startup(pt(f, 52, 10))],
+            sources: vec![],
+            effects: vec![],
+            actions: vec![],
+            body: ReactionBody::with_state_in(
+                "acc_0",
+                ReactionBlock::done(vec![
+                    ReactionOp::PrimOp {
+                        op: "wrapping_add_i64".into(),
+                        inputs: vec![LpvmVal::reg("acc_0"), LpvmVal::IntLit(i64::MAX)],
+                        outputs: vec![TypedReg::new("a1_0", int_ty.clone())],
+                        span: pt(f, 53, 5),
+                    },
+                    ReactionOp::PrimOp {
+                        op: "wrapping_add_i64".into(),
+                        inputs: vec![LpvmVal::reg("a1_0"), LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("a2_0", int_ty.clone())],
+                        span: pt(f, 54, 5),
+                    },
+                    ReactionOp::WriteState {
+                        val: LpvmVal::reg("a2_0"),
+                        span: pt(f, 55, 5),
+                    },
+                ]),
+            ),
+            span: pt(f, 52, 3),
+        });
+
+        let mut r_right = ReactorDecl::new("CompactLane", pt(f, 60, 1));
+        r_right.state = Some(StateDecl::with_init("hdr", bytes_ty.clone(), pt(f, 61, 3)));
+        r_right.reactions.push(ReactionDecl {
+            name: "step".into(),
+            priority: Priority::Ordered(1),
+            state_flow: Some(FlowType::invariant(bytes_ty.clone())),
+            triggers: vec![TriggerBinding::startup(pt(f, 62, 10))],
+            sources: vec![],
+            effects: vec![],
+            actions: vec![],
+            body: ReactionBody::with_state_in(
+                "hdr_0",
+                ReactionBlock::done(vec![
+                    ReactionOp::PrimOp {
+                        op: "alloc_buf".into(),
+                        inputs: vec![],
+                        outputs: vec![TypedReg::new("b_0", buf_ty.clone())],
+                        span: pt(f, 63, 5),
+                    },
+                    ReactionOp::PrimOp {
+                        op: "append_int".into(),
+                        inputs: vec![LpvmVal::reg("b_0"), LpvmVal::IntLit(65)],
+                        outputs: vec![TypedReg::new("b_1", buf_ty.clone())],
+                        span: pt(f, 64, 5),
+                    },
+                    ReactionOp::PrimOp {
+                        op: "append_int".into(),
+                        inputs: vec![LpvmVal::reg("b_1"), LpvmVal::IntLit(66)],
+                        outputs: vec![TypedReg::new("b_2", buf_ty.clone())],
+                        span: pt(f, 65, 5),
+                    },
+                    ReactionOp::PrimOp {
+                        op: "append_int".into(),
+                        inputs: vec![LpvmVal::reg("b_2"), LpvmVal::IntLit(67)],
+                        outputs: vec![TypedReg::new("b_3", buf_ty.clone())],
+                        span: pt(f, 66, 5),
+                    },
+                    ReactionOp::PrimOp {
+                        op: "freeze_buf".into(),
+                        inputs: vec![LpvmVal::reg("b_3")],
+                        outputs: vec![TypedReg::new("big_0", bytes_ty.clone())],
+                        span: pt(f, 67, 5),
+                    },
+                    ReactionOp::PrimOp {
+                        op: "slice_bytes".into(),
+                        inputs: vec![LpvmVal::reg("big_0"), LpvmVal::IntLit(1), LpvmVal::IntLit(2)],
+                        outputs: vec![TypedReg::new("sub_0", bytes_ty.clone())],
+                        span: pt(f, 68, 5),
+                    },
+                    ReactionOp::PrimOp {
+                        op: "compact_bytes".into(),
+                        inputs: vec![LpvmVal::reg("sub_0")],
+                        outputs: vec![TypedReg::new("comp_0", bytes_ty.clone())],
+                        span: pt(f, 69, 5),
+                    },
+                    ReactionOp::WriteState {
+                        val: LpvmVal::reg("comp_0"),
+                        span: pt(f, 70, 5),
+                    },
+                ]),
+            ),
+            span: pt(f, 62, 3),
+        });
+
+        let mut root_r = ReactorDecl::new("BuiltinParallel", pt(f, 75, 1));
+        root_r
+            .children
+            .push(ChildDecl::new("hash_lane", "HashLane", pt(f, 76, 3)));
+        root_r
+            .children
+            .push(ChildDecl::new("compact_lane", "CompactLane", pt(f, 77, 3)));
+        pos_unit = pos_unit.with_reactors(ReactorModule::new(
+            vec![r_left, r_right, root_r],
+            "BuiltinParallel",
+        ));
+
+        let artifact = compile_and_verify(&pos_unit, &CompileOptions::with_strict_i64())
+            .expect("POS-01 & POS-02 pipeline with StrictI64 must compile and verify");
+
+        // Builtins require zero entries in HostRegistry (both sequential and parallel).
+        let empty_host = HostRegistry::new();
+        validate_host_bindings(&artifact, &empty_host)
+            .expect("pure Spec-016 builtins require zero host registrations");
+        validate_parallel_host_bindings(&artifact, &empty_host)
+            .expect("pure Spec-016 builtins are lock-free in parallel reactors");
+
+        // Assertions were erased and `mix_loop`'s checked `idx + 1` is in `overflow_safe`.
+        assert!(artifact
+            .overflow_safe
+            .iter()
+            .any(|(p, _, _)| p == "mix_loop"));
+        let wrap_proc = artifact
+            .lpvm
+            .procs
+            .iter()
+            .find(|p| p.name == "wrap_max_plus_one")
+            .unwrap();
+        assert!(wrap_proc
+            .body
+            .goals
+            .iter()
+            .all(|g| !matches!(g, LpvmGoal::AssertCmp { .. })));
+
+        // Execute `wrap_max_plus_one` and `hash_bytes(b"LAM")` and compare against exact Rust i64 math.
+        let (w_outs, _) = run_proc(&artifact, "wrap_max_plus_one", vec![], DEFAULT_STEP_BUDGET)
+            .expect("wrap_max_plus_one executes");
+        assert_eq!(w_outs, vec![RtVal::Int(i64::MIN)]);
+
+        let mut expected_hash: i64 = -3_750_763_034_362_895_579;
+        for &b in b"LAM" {
+            expected_hash = expected_hash
+                .wrapping_add(i64::from(b))
+                .wrapping_mul(1_099_511_628_211)
+                .wrapping_sub(1);
+        }
+        let (h_outs, _) = run_proc(
+            &artifact,
+            "hash_bytes",
+            vec![RtVal::shared_bytes_view(BytesView::from_bytes(b"LAM"))],
+            DEFAULT_STEP_BUDGET,
+        )
+        .expect("hash_bytes executes");
+        assert_eq!(h_outs, vec![RtVal::Int(expected_hash)]);
+
+        // Execute `compact_then_slice_first(b"HEADER_PAYLOAD", 7, 7)` -> b'P' (80).
+        let (c_outs, _) = run_proc(
+            &artifact,
+            "compact_then_slice_first",
+            vec![
+                RtVal::shared_bytes_view(BytesView::from_bytes(b"HEADER_PAYLOAD")),
+                RtVal::Int(7),
+                RtVal::Int(7),
+            ],
+            DEFAULT_STEP_BUDGET,
+        )
+        .expect("compact_then_slice_first executes");
+        assert_eq!(c_outs, vec![RtVal::Int(i64::from(b'P'))]);
+
+        // Execute the parallel reactor under 1 and 2 threads -> identical state & ledger!
+        let mut states = Vec::new();
+        for threads in [1, 2] {
+            let mut sim = ReactorSim::with_default_states(&artifact, DEFAULT_STEP_BUDGET)
+                .unwrap()
+                .with_threads(threads)
+                .unwrap();
+            let log = sim.run_timed(vec![(Tag::ORIGIN, vec![])]).unwrap();
+            assert_eq!(log.steps.len(), 1);
+            assert_eq!(sim.state()[0], RtVal::Int(i64::MIN));
+            assert_eq!(sim.state()[1].as_frozen_bytes(), Some(&[66, 67][..]));
+            states.push(sim.state().to_vec());
+        }
+        assert_eq!(states[0], states[1]);
+
+        // ------------------------------------------------------------------
+        // 2. NEG-01: Symbolic wrapping monotonicity & countdown fail Stage 5.
+        // ------------------------------------------------------------------
+        let neg_mono_unit = ProgramUnit::from_flow(FlowModule {
+            externs: common_externs.clone(),
+            procs: vec![FlowProcDecl::plain(
+                "bad_wrap_monotone",
+                vec![ProcParam::value("x", int_ty.clone(), pt(f, 80, 24))],
+                int_ty.clone(),
+                Expr::let_in(
+                    "y",
+                    Expr::call(
+                        "wrapping_add_i64",
+                        vec![
+                            CallArg::Val(Expr::var("x", pt(f, 81, 28))),
+                            CallArg::Val(Expr::int(1, pt(f, 81, 31))),
+                        ],
+                        pt(f, 81, 11),
+                    ),
+                    Expr::let_in(
+                        "_",
+                        Expr::call(
+                            "assert_gt",
+                            vec![
+                                CallArg::Val(Expr::var("y", pt(f, 82, 13))),
+                                CallArg::Val(Expr::var("x", pt(f, 82, 16))),
+                            ],
+                            pt(f, 82, 3),
+                        ),
+                        Expr::var("y", pt(f, 83, 3)),
+                        pt(f, 82, 3),
+                    ),
+                    pt(f, 81, 3),
+                ),
+                pt(f, 80, 1),
+            )],
+        });
+        let neg_mono_diags = compile_and_verify(&neg_mono_unit, &CompileOptions::with_strict_i64())
+            .expect_err("NEG-01 bad_wrap_monotone must fail Stage 5");
+        assert!(neg_mono_diags
+            .iter()
+            .any(|d| d.code == ERR_UNPROVEN_ASSERT));
+
+        let neg_countdown_unit = ProgramUnit::from_flow(FlowModule {
+            externs: common_externs.clone(),
+            procs: vec![FlowProcDecl::plain(
+                "bad_wrap_countdown",
+                vec![ProcParam::value("n", int_ty.clone(), pt(f, 85, 25))],
+                int_ty.clone(),
+                Expr::if_expr(
+                    Expr::bin_op(
+                        BinOp::Eq,
+                        Expr::var("n", pt(f, 86, 6)),
+                        Expr::int(0, pt(f, 86, 11)),
+                        pt(f, 86, 6),
+                    ),
+                    Expr::int(0, pt(f, 87, 5)),
+                    Expr::let_in(
+                        "next",
+                        Expr::call(
+                            "wrapping_sub_i64",
+                            vec![
+                                CallArg::Val(Expr::var("n", pt(f, 89, 31))),
+                                CallArg::Val(Expr::int(1, pt(f, 89, 34))),
+                            ],
+                            pt(f, 89, 14),
+                        ),
+                        Expr::call(
+                            "bad_wrap_countdown",
+                            vec![CallArg::Val(Expr::var("next", pt(f, 90, 24)))],
+                            pt(f, 90, 5),
+                        ),
+                        pt(f, 89, 5),
+                    ),
+                    pt(f, 86, 3),
+                ),
+                pt(f, 85, 1),
+            )],
+        })
+        .with_contract(
+            "bad_wrap_countdown",
+            ProcContracts {
+                requires: vec![atom(CmpOp::Le, cst(0), var("n"))],
+                ensures: vec![],
+                decreases: Some(VarExpr::Term(var("n"))),
+            },
+        );
+        let neg_cd_diags =
+            compile_and_verify(&neg_countdown_unit, &CompileOptions::with_strict_i64())
+                .expect_err("NEG-01 bad_wrap_countdown must fail Stage 5");
+        assert!(neg_cd_diags
+            .iter()
+            .any(|d| d.code == ERR_NONTERMINATING_RECURSION));
+
+        // ------------------------------------------------------------------
+        // 3. NEG-02: Shadowing all 4 builtins in HostRegistry -> E-FFI-BUILTIN-SHADOW.
+        // ------------------------------------------------------------------
+        for op in ["wrapping_add_i64", "wrapping_sub_i64", "wrapping_mul_i64"] {
+            let mut host = HostRegistry::new();
+            let diag = host
+                .register_raw(
+                    ExternSig::new(op, vec![int_ty.clone(), int_ty.clone()], vec![int_ty.clone()]),
+                    HostPurity::Pure,
+                    |_ctx, args| Ok(vec![args[0].clone()]),
+                )
+                .expect_err("shadowing wrapping builtin must fail");
+            assert_eq!(diag.code, E_FFI_BUILTIN_SHADOW);
+        }
+        {
+            let mut host = HostRegistry::new();
+            let diag = host
+                .register_raw(
+                    ExternSig::new(
+                        "compact_bytes",
+                        vec![bytes_ty.clone()],
+                        vec![bytes_ty.clone()],
+                    ),
+                    HostPurity::Pure,
+                    |_ctx, args| Ok(vec![args[0].clone()]),
+                )
+                .expect_err("shadowing compact_bytes must fail");
+            assert_eq!(diag.code, E_FFI_BUILTIN_SHADOW);
+        }
+
+        // ------------------------------------------------------------------
+        // 4. NEG-03 A: Passing linear `Buf` to `compact_bytes` -> E-FLOW-TYPE-MISMATCH.
+        // ------------------------------------------------------------------
+        let neg_buf_unit = ProgramUnit::from_flow(FlowModule {
+            externs: common_externs.clone(),
+            procs: vec![FlowProcDecl::plain(
+                "bad_compact_buf",
+                vec![ProcParam::value("b", buf_ty, pt(f, 95, 22))],
+                bytes_ty.clone(),
+                Expr::call(
+                    "compact_bytes",
+                    vec![CallArg::Val(Expr::var("b", pt(f, 96, 17)))],
+                    pt(f, 96, 3),
+                ),
+                pt(f, 95, 1),
+            )],
+        });
+        let neg_buf_diags = compile_and_verify(&neg_buf_unit, &CompileOptions::new())
+            .expect_err("passing linear Buf to compact_bytes must fail Flow check");
+        assert!(neg_buf_diags
+            .iter()
+            .any(|d| d.code == E_FLOW_TYPE_MISMATCH));
+
+        // ------------------------------------------------------------------
+        // 5. NEG-03 B: `bad_read_after_compact` -> E-VERIFY-PRECOND-UNMET (`len(pkt_0) = 0`).
+        // ------------------------------------------------------------------
+        let neg_oob_unit = ProgramUnit::from_flow(FlowModule {
+            externs: common_externs,
+            procs: vec![FlowProcDecl::plain(
+                "bad_read_after_compact",
+                vec![ProcParam::value("pkt", bytes_ty, pt(f, 100, 29))],
+                int_ty,
+                Expr::let_in(
+                    "c",
+                    Expr::call(
+                        "compact_bytes",
+                        vec![CallArg::Val(Expr::var("pkt", pt(f, 101, 25)))],
+                        pt(f, 101, 11),
+                    ),
+                    Expr::call(
+                        "get_byte",
+                        vec![
+                            CallArg::Val(Expr::var("c", pt(f, 102, 12))),
+                            CallArg::Val(Expr::int(4, pt(f, 102, 15))),
+                        ],
+                        pt(f, 102, 3),
+                    ),
+                    pt(f, 101, 3),
+                ),
+                pt(f, 100, 1),
+            )],
+        });
+        let neg_oob_diags = compile_and_verify(&neg_oob_unit, &CompileOptions::new())
+            .expect_err("bad_read_after_compact must fail Stage 5");
+        assert_eq!(neg_oob_diags.len(), 1);
+        assert_eq!(neg_oob_diags[0].code, ERR_PRECOND_UNMET);
+        assert!(
+            neg_oob_diags[0].violation.contains("len(pkt_0) = 0"),
+            "expected witness `len(pkt_0) = 0`, got: {}",
+            neg_oob_diags[0].violation
+        );
+    }
 }

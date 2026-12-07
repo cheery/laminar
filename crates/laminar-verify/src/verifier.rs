@@ -433,6 +433,19 @@ impl PrimRegistry {
             ensures: vec![],
             effect_class: PrimEffectClass::Pure,
         });
+        for wrap_op in ["wrapping_add_i64", "wrapping_sub_i64", "wrapping_mul_i64"] {
+            self.register(PrimSpec {
+                name: wrap_op.into(),
+                inputs: vec!["x_0".into(), "y_0".into()],
+                outputs: vec!["z_0".into()],
+                requires: vec![],
+                ensures: vec![
+                    atom(CmpOp::Le, cst(i64::MIN), var("z_0")),
+                    atom(CmpOp::Le, var("z_0"), cst(i64::MAX)),
+                ],
+                effect_class: PrimEffectClass::Pure,
+            });
+        }
 
         // Linear capability-threading observers (`T05`)
         self.register(PrimSpec {
@@ -623,6 +636,18 @@ impl PrimRegistry {
                 atom(CmpOp::Le, cst(0), meas("len", "out_0")),
                 atom(CmpOp::Le, cst(0), meas("len", "s_0")),
                 atom(CmpOp::Le, meas("len", "out_0"), meas("len", "s_0")),
+            ],
+            effect_class: PrimEffectClass::Pure,
+        });
+        self.register(PrimSpec {
+            name: "compact_bytes".into(),
+            inputs: vec!["s_0".into()],
+            outputs: vec!["out_0".into()],
+            requires: vec![],
+            ensures: vec![
+                atom(CmpOp::Eq, meas("len", "out_0"), meas("len", "s_0")),
+                atom(CmpOp::Le, cst(0), meas("len", "s_0")),
+                atom(CmpOp::Le, cst(0), meas("len", "out_0")),
             ],
             effect_class: PrimEffectClass::Pure,
         });
@@ -2902,6 +2927,61 @@ impl ProcVerifyWalker<'_, '_> {
                 );
                 return;
             }
+            "compact_bytes" if inputs.len() == 1 && outputs.len() == 1 => {
+                let len_out = format!("len({})", outputs[0].name);
+                psi.forget_var(&len_out);
+                psi.add_var_ge(&len_out, 0);
+                if mw {
+                    psi.add_var_le(&len_out, MAX_I64);
+                }
+                match &inputs[0] {
+                    LpvmVal::Reg(s_reg) => {
+                        let len_s = format!("len({})", s_reg);
+                        psi.add_var_ge(&len_s, 0);
+                        if mw {
+                            psi.add_var_le(&len_s, MAX_I64);
+                        }
+                        psi.add_diff_eq(&len_out, &len_s, 0);
+                    }
+                    LpvmVal::Bytes(lit) => {
+                        let k = i128::try_from(lit.len()).unwrap_or(MAX_I64);
+                        psi.add_var_eq(&len_out, k);
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            "wrapping_add_i64" | "wrapping_sub_i64" | "wrapping_mul_i64"
+                if inputs.len() == 2 && outputs.len() == 1 =>
+            {
+                let z = &outputs[0].name;
+                psi.add_var_ge(z, MIN_I64);
+                psi.add_var_le(z, MAX_I64);
+                let sx = self.singleton_val(&inputs[0], psi);
+                let sy = self.singleton_val(&inputs[1], psi);
+                if let (Some(a), Some(b)) = (sx, sy) {
+                    if (MIN_I64..=MAX_I64).contains(&a) && (MIN_I64..=MAX_I64).contains(&b) {
+                        let res = match op {
+                            "wrapping_add_i64" => (a as i64).wrapping_add(b as i64),
+                            "wrapping_sub_i64" => (a as i64).wrapping_sub(b as i64),
+                            "wrapping_mul_i64" => (a as i64).wrapping_mul(b as i64),
+                            _ => unreachable!(),
+                        };
+                        psi.add_var_eq(z, i128::from(res));
+                        return;
+                    }
+                }
+                if op == "wrapping_mul_i64" && (sx == Some(0) || sy == Some(0)) {
+                    psi.add_var_eq(z, 0);
+                } else if op == "wrapping_sub_i64" {
+                    if let (LpvmVal::Reg(r1), LpvmVal::Reg(r2)) = (&inputs[0], &inputs[1]) {
+                        if r1 == r2 {
+                            psi.add_var_eq(z, 0);
+                        }
+                    }
+                }
+                return;
+            }
             "_id_Int" | "_id_Bool" if inputs.len() == 1 && outputs.len() == 1 => {
                 let dst = &outputs[0].name;
                 match &inputs[0] {
@@ -3258,6 +3338,16 @@ impl ProcVerifyWalker<'_, '_> {
                     let len_s0 = format!("len({})", s_reg);
                     err.add_var_ge(&len_s0, 0);
                     err.add_diff_le(&len_out, &len_s0, 0);
+                }
+            }
+        } else if op == "compact_bytes" && inputs.len() == 1 && outputs.len() == 1 {
+            if let LpvmVal::Reg(s_reg) = &inputs[0] {
+                let len_out = format!("len({})", outputs[0].name);
+                let (lo, hi) = err.var_bounds(&len_out);
+                if lo.is_some() || hi.is_some() || err.has_var(&len_out) {
+                    let len_s = format!("len({})", s_reg);
+                    err.add_var_ge(&len_s, 0);
+                    err.add_diff_eq(&len_out, &len_s, 0);
                 }
             }
         } else if op == "append_bytes" && inputs.len() == 2 && outputs.len() == 1 {
@@ -4584,7 +4674,8 @@ fn collect_body_measure_uses(body: &LpvmBody, set: &mut BTreeSet<String>) {
             LpvmGoal::PrimOp { op, inputs, .. } | LpvmGoal::Call { callee: op, inputs, .. } => {
                 match op.as_str() {
                     "len_buf" | "len_list" | "get_buf" | "set_buf" | "append_int"
-                    | "unpack_cons" | "len_bytes" | "get_byte" | "freeze_buf" | "slice_bytes" => {
+                    | "unpack_cons" | "len_bytes" | "get_byte" | "freeze_buf" | "slice_bytes"
+                    | "compact_bytes" => {
                         if let Some(LpvmVal::Reg(r)) = inputs.first() {
                             set.insert(format!("len({})", r));
                         }
@@ -4598,7 +4689,8 @@ fn collect_body_measure_uses(body: &LpvmBody, set: &mut BTreeSet<String>) {
                     }
                     "const_int" | "const_bool" | "const_bytes" | "copy_int" | "copy_bool"
                     | "mov" | "add_int" | "sub_int" | "mul_int" | "neg_int" | "div_int"
-                    | "mod_int" | "alloc_buf" | "close_handle" | "touch_handle" => {}
+                    | "mod_int" | "wrapping_add_i64" | "wrapping_sub_i64" | "wrapping_mul_i64"
+                    | "alloc_buf" | "close_handle" | "touch_handle" => {}
                     _ if !inputs.is_empty() => {
                         // Calls to procedures may inspect `len` or `depth` on resource arguments.
                         for inp in inputs {

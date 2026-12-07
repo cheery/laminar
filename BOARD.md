@@ -20,14 +20,6 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 - **postcondition**: `crates/laminar-syntax/` parses, type/linearity-elaborates, and links named `struct` and `enum` definitions (including multi-file imports) and exhaustive `match` expressions directly onto `Tensor`/`Sum` IR per `C-041`, emitting exact structured diagnostics for unknown types/fields/variants, non-exhaustive matches, and linear ADT misuse, with full unit and elaboration tests passing.
 - **verify**: `cargo test --offline -p laminar-syntax`
 
-### C-045: Implement `wrapping_{add,sub,mul}_i64` and `compact_bytes` pure builtins across `laminar-{lpvm,verify,pipeline}`
-- **depends_on**: `C-042`
-- **owns**: `crates/laminar-lpvm/`, `crates/laminar-verify/`, `crates/laminar-pipeline/`
-- **effort**: `standard`
-- **because**: Implementing the interpreter, `Oct_≠` verification, and pipeline builtin contracts from `C-042` unlocks intentional two's-complement wrapping arithmetic (`OQ-011-1`) and first-class `!Bytes` slice compaction (`OQ-014-1` / `OQ-009-2`) across verified `.lam` programs (`docs/roadmap.md` Bridges 2 & 4).
-- **postcondition**: `crates/laminar-lpvm/`, `crates/laminar-verify/`, and `crates/laminar-pipeline/` implement pure builtins `wrapping_add_i64`, `wrapping_sub_i64`, `wrapping_mul_i64` (exact two's-complement `i64` semantics + `Oct_≠` `[MIN_I64, MAX_I64]` bounds safe under `--strict-i64`) and `compact_bytes` (`BytesView::from_vec` detaching backing slabs + `Oct_≠` `len(out) == len(in)`), enforcing `E-FFI-BUILTIN-SHADOW` with full unit and pipeline tests.
-- **verify**: `cargo test --offline -p laminar-lpvm && cargo test --offline -p laminar-verify && cargo test --offline -p laminar-pipeline`
-
 ### C-046: Implement C99 `uint64_t` wrapping `i64` ops, `compact_bytes`, and mutual-TCO SCC trampolines in `crates/laminar-codegen/`
 - **depends_on**: `C-042`
 - **owns**: `crates/laminar-codegen/`
@@ -46,6 +38,7 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Done
 
+- `C-045`: Implement pure builtins `wrapping_{add,sub,mul}_i64` (exact two's-complement `i64` semantics, `Oct_≠` singleton folding + `[MIN_I64, MAX_I64]` bounds safe under `--strict-i64`) and `compact_bytes` (`BytesView::compact` slab detachment + `Oct_≠` forward/backward `len` transfer, `E-FFI-BUILTIN-SHADOW`) across `crates/laminar-{lpvm,verify,pipeline}/` (`21/21` lpvm + `42/42` verify + `30/30` pipeline tests, `2026-12-07`).
 - `C-041`: Specify Stage-1 surface named `struct`/`enum` ADTs, `LL(1)` syntax, linear vs unrestricted `!`-peeling rules, exhaustive `match` lowering onto unboxed `Tensor`/`Sum` with zero kernel growth, module visibility, and 15 `E-ADT-*` diagnostics in `specs/015-surface-adts.md` (`2026-12-07`).
 - `C-042`: Specify pure builtins `wrapping_{add,sub,mul}_i64` (`uint64_t` branch-free C99 lowering, `--strict-i64` safe), `compact_bytes(s: !Bytes) -> !Bytes` (`BytesView::compact`, `lam_bytes_compact`, `E-FFI-BUILTIN-SHADOW`), and mutual-TCO Tarjan SCC tagged `switch` trampolines (`O(1)` C stack depth) in `specs/016-wrapping-compact-tco.md` (`2026-12-07`).
 - `C-043`: Build closed-loop agent repair benchmark corpus (`benchmarks/`, 15 broken/gold `.lam` pairs spanning `E-FLOW-*`, `E-REACTOR-*`, `E-VERIFY-*`, `E-FFI-*`, and `E-CODEGEN-*`) and automated text/JSONL diagnostic & C99/1-2-4-thread gold-repair harness in `crates/laminar-cli/tests/repair_benchmarks.rs` (`6/6` benchmark tests; `222/222` workspace tests, `2026-12-07`).

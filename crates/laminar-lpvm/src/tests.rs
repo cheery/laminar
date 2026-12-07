@@ -3055,3 +3055,276 @@ fn test_parallel_host_view_send_sync_contracts_and_linearity() {
     let overflow_err = ExecState::new_for_lane(100, MAX_LANE_ID + 1).unwrap_err();
     assert_eq!(overflow_err, EvalError::StepBudgetExceeded { budget: 100 });
 }
+
+#[test]
+fn spec016_wrapping_i64_and_compact_bytes_lpvm() {
+    use crate::{
+        frozen_bytes_type, is_builtin_prim, is_reserved_ffi_name, BytesView, ExternSig,
+        HostPurity, HostRegistry, E_FFI_BUILTIN_SHADOW, E_LPVM_ARITY_MISMATCH,
+        E_LPVM_TYPE_MISMATCH,
+    };
+
+    let int_ty = PlainType::int();
+    let bool_ty = PlainType::bool_ty();
+    let buf_ty = PlainType::resource("Buf");
+    let bytes_ty = frozen_bytes_type();
+
+    // 1. All four Spec-016 builtins are recognized as builtins & reserved FFI names,
+    //    and HostRegistry rejects shadowing every one of them with `E-FFI-BUILTIN-SHADOW`.
+    for op in ["wrapping_add_i64", "wrapping_sub_i64", "wrapping_mul_i64"] {
+        assert!(is_builtin_prim(op));
+        assert!(is_reserved_ffi_name(op));
+        let mut host = HostRegistry::new();
+        let diag = host
+            .register_raw(
+                ExternSig::new(op, vec![int_ty.clone(), int_ty.clone()], vec![int_ty.clone()]),
+                HostPurity::Pure,
+                |_ctx, args| Ok(vec![args[0].clone()]),
+            )
+            .expect_err("HostRegistry must reject shadowing wrapping_*_i64");
+        assert_eq!(diag.code, E_FFI_BUILTIN_SHADOW);
+    }
+    assert!(is_builtin_prim("compact_bytes"));
+    assert!(is_reserved_ffi_name("compact_bytes"));
+    {
+        let mut host = HostRegistry::new();
+        let diag = host
+            .register_raw(
+                ExternSig::new("compact_bytes", vec![bytes_ty.clone()], vec![bytes_ty.clone()]),
+                HostPurity::Pure,
+                |_ctx, args| Ok(vec![args[0].clone()]),
+            )
+            .expect_err("HostRegistry must reject shadowing compact_bytes");
+        assert_eq!(diag.code, E_FFI_BUILTIN_SHADOW);
+    }
+
+    // 2. Stage-5 kernel `verify_module` accepts both `PrimOp` and non-shadowed `Call` forms,
+    //    and rejects wrong arity or mismatched operand/output types.
+    let valid_mod = LpvmModule {
+        procs: vec![
+            LpvmProc::new(
+                "wrap_ops",
+                vec![
+                    TypedReg::new("a_0", int_ty.clone()),
+                    TypedReg::new("b_0", int_ty.clone()),
+                ],
+                vec![
+                    TypedReg::new("s_0", int_ty.clone()),
+                    TypedReg::new("d_0", int_ty.clone()),
+                    TypedReg::new("p_0", int_ty.clone()),
+                ],
+                LpvmBody::done(vec![
+                    LpvmGoal::PrimOp {
+                        op: "wrapping_add_i64".into(),
+                        inputs: vec![LpvmVal::reg("a_0"), LpvmVal::reg("b_0")],
+                        outputs: vec![TypedReg::new("s_0", int_ty.clone())],
+                    },
+                    LpvmGoal::Call {
+                        callee: "wrapping_sub_i64".into(),
+                        inputs: vec![LpvmVal::reg("a_0"), LpvmVal::reg("b_0")],
+                        outputs: vec![TypedReg::new("d_0", int_ty.clone())],
+                    },
+                    LpvmGoal::Call {
+                        callee: "wrapping_mul_i64".into(),
+                        inputs: vec![LpvmVal::reg("a_0"), LpvmVal::reg("b_0")],
+                        outputs: vec![TypedReg::new("p_0", int_ty.clone())],
+                    },
+                ]),
+            ),
+            LpvmProc::new(
+                "compact_slice_from_buf",
+                vec![],
+                vec![
+                    TypedReg::new("big_0", bytes_ty.clone()),
+                    TypedReg::new("sub_0", bytes_ty.clone()),
+                    TypedReg::new("comp_0", bytes_ty.clone()),
+                    TypedReg::new("empty_c", bytes_ty.clone()),
+                ],
+                LpvmBody::done(vec![
+                    LpvmGoal::PrimOp {
+                        op: "alloc_buf".into(),
+                        inputs: vec![],
+                        outputs: vec![TypedReg::new("b_0", buf_ty.clone())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "append_int".into(),
+                        inputs: vec![LpvmVal::reg("b_0"), LpvmVal::IntLit(10)],
+                        outputs: vec![TypedReg::new("b_1", buf_ty.clone())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "append_int".into(),
+                        inputs: vec![LpvmVal::reg("b_1"), LpvmVal::IntLit(20)],
+                        outputs: vec![TypedReg::new("b_2", buf_ty.clone())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "append_int".into(),
+                        inputs: vec![LpvmVal::reg("b_2"), LpvmVal::IntLit(30)],
+                        outputs: vec![TypedReg::new("b_3", buf_ty.clone())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "append_int".into(),
+                        inputs: vec![LpvmVal::reg("b_3"), LpvmVal::IntLit(40)],
+                        outputs: vec![TypedReg::new("b_4", buf_ty.clone())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "freeze_buf".into(),
+                        inputs: vec![LpvmVal::reg("b_4")],
+                        outputs: vec![TypedReg::new("big_0", bytes_ty.clone())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "slice_bytes".into(),
+                        inputs: vec![LpvmVal::reg("big_0"), LpvmVal::IntLit(1), LpvmVal::IntLit(2)],
+                        outputs: vec![TypedReg::new("sub_0", bytes_ty.clone())],
+                    },
+                    LpvmGoal::Call {
+                        callee: "compact_bytes".into(),
+                        inputs: vec![LpvmVal::reg("sub_0")],
+                        outputs: vec![TypedReg::new("comp_0", bytes_ty.clone())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "compact_bytes".into(),
+                        inputs: vec![LpvmVal::Bytes(vec![])],
+                        outputs: vec![TypedReg::new("empty_c", bytes_ty.clone())],
+                    },
+                ]),
+            ),
+        ],
+    };
+    verify_module(&valid_mod, &[]).expect("valid Spec-016 builtins module must verify");
+
+    // Negative LPVM kernel checks: bad types and bad arity.
+    let bad_mod = LpvmModule {
+        procs: vec![
+            LpvmProc::new(
+                "bad_wrap_types",
+                vec![
+                    TypedReg::new("x_0", bool_ty),
+                    TypedReg::new("y_0", int_ty.clone()),
+                ],
+                vec![TypedReg::new("z_0", int_ty.clone())],
+                LpvmBody::done(vec![LpvmGoal::PrimOp {
+                    op: "wrapping_add_i64".into(),
+                    inputs: vec![LpvmVal::reg("x_0"), LpvmVal::reg("y_0")],
+                    outputs: vec![TypedReg::new("z_0", int_ty.clone())],
+                }]),
+            ),
+            LpvmProc::new(
+                "bad_wrap_arity",
+                vec![TypedReg::new("x_0", int_ty.clone())],
+                vec![TypedReg::new("z_0", int_ty.clone())],
+                LpvmBody::done(vec![LpvmGoal::PrimOp {
+                    op: "wrapping_mul_i64".into(),
+                    inputs: vec![LpvmVal::reg("x_0")],
+                    outputs: vec![TypedReg::new("z_0", int_ty)],
+                }]),
+            ),
+            LpvmProc::new(
+                "bad_compact_buf",
+                vec![TypedReg::new("b_0", buf_ty)],
+                vec![TypedReg::new("out_0", bytes_ty.clone())],
+                LpvmBody::done(vec![LpvmGoal::PrimOp {
+                    op: "compact_bytes".into(),
+                    inputs: vec![LpvmVal::reg("b_0")],
+                    outputs: vec![TypedReg::new("out_0", bytes_ty)],
+                }]),
+            ),
+        ],
+    };
+    let bad_diags = verify_module(&bad_mod, &[]).expect_err("invalid builtin calls must fail");
+    assert!(bad_diags.iter().any(|d| d.code == E_LPVM_TYPE_MISMATCH));
+    assert!(bad_diags.iter().any(|d| d.code == E_LPVM_ARITY_MISMATCH));
+
+    // 3. Exact two's-complement boundary identities (zero ArithmeticOverflow traps).
+    let (outs_max, trace_max) = eval_proc(
+        &valid_mod,
+        "wrap_ops",
+        vec![RtVal::Int(i64::MAX), RtVal::Int(1)],
+        64,
+    )
+    .expect("wrapping ops at (MAX, 1) must succeed");
+    assert_eq!(
+        outs_max,
+        vec![
+            RtVal::Int(i64::MIN),
+            RtVal::Int(i64::MAX - 1),
+            RtVal::Int(i64::MAX),
+        ]
+    );
+    assert!(trace_max.live_bufs.is_empty());
+    assert!(trace_max.frozen_bufs.is_empty());
+
+    let (outs_min, _) = eval_proc(
+        &valid_mod,
+        "wrap_ops",
+        vec![RtVal::Int(i64::MIN), RtVal::Int(-1)],
+        64,
+    )
+    .expect("wrapping ops at (MIN, -1) must succeed");
+    assert_eq!(
+        outs_min,
+        vec![
+            RtVal::Int(i64::MAX),
+            RtVal::Int(i64::MIN + 1),
+            RtVal::Int(i64::MIN),
+        ]
+    );
+
+    let (outs_zero_min, _) = eval_proc(
+        &valid_mod,
+        "wrap_ops",
+        vec![RtVal::Int(0), RtVal::Int(i64::MIN)],
+        64,
+    )
+    .expect("wrapping ops at (0, MIN) must succeed");
+    assert_eq!(
+        outs_zero_min,
+        vec![RtVal::Int(i64::MIN), RtVal::Int(i64::MIN), RtVal::Int(0)]
+    );
+
+    let (outs_pow2, _) = eval_proc(
+        &valid_mod,
+        "wrap_ops",
+        vec![RtVal::Int(1i64 << 62), RtVal::Int(2)],
+        64,
+    )
+    .expect("wrapping ops at (2^62, 2) must succeed");
+    assert_eq!(outs_pow2[2], RtVal::Int(i64::MIN));
+
+    // 4. `BytesView::compact()` direct invariants + `compact_bytes` evaluator invariants.
+    let big_view = BytesView::from_vec((0..64).collect());
+    let sub_view = big_view.subslice(10, 4);
+    assert!(sub_view.shares_storage(&big_view));
+    let comp_view = sub_view.compact();
+    assert_eq!(comp_view, sub_view);
+    assert_eq!(comp_view.as_slice(), &[10, 11, 12, 13]);
+    assert_eq!(comp_view.len(), 4);
+    assert!(!comp_view.shares_storage(&big_view));
+    assert!(!comp_view.shares_storage(&sub_view));
+
+    let empty_sub = big_view.subslice(5, 0);
+    let comp_empty = empty_sub.compact();
+    assert!(comp_empty.is_empty());
+    assert!(comp_empty.shares_storage(&BytesView::empty()));
+
+    let (c_outs, c_trace) = eval_proc(&valid_mod, "compact_slice_from_buf", vec![], 64)
+        .expect("compact_slice_from_buf must evaluate cleanly");
+    let big_rt = c_outs[0].as_bytes_view().expect("big_0 is !Bytes");
+    let sub_rt = c_outs[1].as_bytes_view().expect("sub_0 is !Bytes");
+    let comp_rt = c_outs[2].as_bytes_view().expect("comp_0 is !Bytes");
+    let empty_rt = c_outs[3].as_bytes_view().expect("empty_c is !Bytes");
+
+    assert!(sub_rt.shares_storage(big_rt));
+    assert_eq!(comp_rt, sub_rt);
+    assert_eq!(comp_rt.as_slice(), &[20, 30]);
+    assert_eq!(comp_rt.len(), 2);
+    assert!(
+        !comp_rt.shares_storage(big_rt),
+        "compact_bytes must detach backing Arc<[i64]> slab"
+    );
+    assert!(empty_rt.is_empty());
+    assert!(empty_rt.shares_storage(&BytesView::empty()));
+    // Zero resource-ledger distortion: only the single `freeze_buf` is recorded!
+    assert_eq!(c_trace.frozen_bufs, vec![1]);
+    assert!(c_trace.live_bufs.is_empty());
+    assert!(c_trace.freed_bufs.is_empty());
+}

@@ -1109,7 +1109,7 @@ fn check_builtin_prim(
             };
             check_fixed_sig(ctx, op, inputs, outputs, &sig, defs, env, site, path_str);
         }
-        "const_bytes" => {
+        "const_bytes" | "compact_bytes" => {
             let sig = ProcSig {
                 inputs: vec![bytes_ty.clone()],
                 outputs: vec![bytes_ty],
@@ -1151,7 +1151,13 @@ fn check_builtin_prim(
             };
             check_fixed_sig(ctx, op, inputs, outputs, &sig, defs, env, site, path_str);
         }
-        "add_int" | "sub_int" | "mul_int" | "div_int" => {
+        "add_int"
+        | "sub_int"
+        | "mul_int"
+        | "div_int"
+        | "wrapping_add_i64"
+        | "wrapping_sub_i64"
+        | "wrapping_mul_i64" => {
             let sig = ProcSig {
                 inputs: vec![int_ty.clone(), int_ty.clone()],
                 outputs: vec![int_ty],

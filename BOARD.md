@@ -12,7 +12,61 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Ready
 
-_Empty — Horizon 5 complete (`C-035`–`C-040`); consult `docs/roadmap.md` to stage Horizon-6 cards._
+### C-041: Specify surface named `struct` & `enum` ADTs elaborated onto unboxed `Tensor`/`Sum`
+- **depends_on**: `C-040`
+- **owns**: `specs/015-surface-adts.md`
+- **effort**: `deep`
+- **because**: Domain records and tagged protocol variants currently desugar manually into anonymous binary tuples (`A * B`) and sums (`A + B`); specifying named `struct`/`enum` syntax, linearity/unrestrictedness rules, exhaustive `match` lowering, and module-import/linking elaboration directly onto existing `LPVM_L` `Tensor`/`Sum` representations ensures zero kernel growth (`DEC-004`, `docs/roadmap.md` Bridge 4).
+- **postcondition**: Specification 015 conforms to `G06` (all 5 canonical sections), formalizing `LL(1)` `struct`/`enum` declarations, construction, field/destructuring access, exhaustive `match` lowering onto unboxed `Tensor`/`Sum` (`specs/012-c99-codegen.md` §2.2), linear vs `!`-unrestricted ADT rules, module-import visibility (`specs/005-module-imports.md`), zero changes to `crates/laminar-lpvm/` and `crates/laminar-verify/`, and worked `POS-01`..`04` & `NEG-01`..`04` repair diagnostics.
+- **verify**: `./gate && ./gate --self-test`
+
+### C-042: Specify explicit wrapping `i64` ops, `.lam` `compact_bytes` builtin, and mutual-TCO SCC trampolines
+- **depends_on**: `C-040`
+- **owns**: `specs/016-wrapping-compact-tco.md`
+- **effort**: `deep`
+- **because**: Cryptographic/hashing kernels lack intentional two's-complement wrapping arithmetic (`OQ-011-1`), `.lam` programs lack a first-class `compact_bytes` builtin for detaching retained sub-slices (`OQ-014-1` / `OQ-009-2`), and mutually tail-recursive SCCs consume `O(depth)` C stack frames (`OQ-012-1`); locking all three semantics and diagnostic contracts in one specification before parallel implementation prevents cross-crate drift (`DEC-004`, `docs/roadmap.md` Bridges 2 & 4).
+- **postcondition**: Specification 016 conforms to `G06` (all 5 canonical sections), formalizing pure builtins `wrapping_{add,sub,mul}_i64` (`ensures MIN_I64 <= out <= MAX_I64`, branch-free `uint64_t` C99 lowering, `--strict-i64` compatibility), `compact_bytes(s: !Bytes) -> !Bytes` (`ensures len(result) == len(s)`, `E-FFI-BUILTIN-SHADOW`, `BytesView::from_vec`, C99 `lam_bytes_compact`), mutual-TCO SCC detection and tagged `switch` trampoline emission (`O(1)` C stack depth), and worked `POS-01`..`04` & `NEG-01`..`04` repair diagnostics.
+- **verify**: `./gate && ./gate --self-test`
+
+### C-043: Build closed-loop agent repair benchmark corpus and automated diagnostic/gold-repair harness
+- **depends_on**: `C-040`
+- **owns**: `benchmarks/`, `crates/laminar-cli/tests/repair_benchmarks.rs`
+- **effort**: `light`
+- **because**: `CHARTER.md` hypothesizes that structured `FAIL [E-*]` repair blocks accelerate autonomous agent convergence, yet the repository has no reproducible broken-vs-gold `.lam` repair corpus or automated harness verifying diagnostic codes, structured JSONL repair blocks, and clean compilation of every gold repair (`docs/roadmap.md` Bridge 3).
+- **postcondition**: A curated corpus under `benchmarks` covers representative faulty `.lam` programs paired with deterministic gold repairs spanning `E-FLOW-*`, `E-REACTOR-*`, `E-VERIFY-*`, `E-FFI-*`, and `E-CODEGEN-*`, and an automated harness in `crates/laminar-cli/` verifies that every faulty case emits the expected structured repair block (`text` and `--diagnostics=json`) and every gold repair passes `check`/`verify` (and `emit-c` where applicable).
+- **verify**: `cargo test --offline -p laminar-cli --test repair_benchmarks && ./gate`
+
+### C-044: Implement named `struct`/`enum` parser, type/linearity elaboration, and exhaustive `match` lowering in `crates/laminar-syntax/`
+- **depends_on**: `C-041`
+- **owns**: `crates/laminar-syntax/`
+- **effort**: `standard`
+- **because**: Realizing `C-041` brings ergonomic named records, tagged algebraic enums, and exhaustive `match` pattern matching to `.lam` while keeping `crates/laminar-lpvm/` and `crates/laminar-verify/` untouched (`docs/roadmap.md` Bridge 4).
+- **postcondition**: `crates/laminar-syntax/` parses, type/linearity-elaborates, and links named `struct` and `enum` definitions (including multi-file imports) and exhaustive `match` expressions directly onto `Tensor`/`Sum` IR per `C-041`, emitting exact structured diagnostics for unknown types/fields/variants, non-exhaustive matches, and linear ADT misuse, with full unit and elaboration tests passing.
+- **verify**: `cargo test --offline -p laminar-syntax`
+
+### C-045: Implement `wrapping_{add,sub,mul}_i64` and `compact_bytes` pure builtins across `laminar-{lpvm,verify,pipeline}`
+- **depends_on**: `C-042`
+- **owns**: `crates/laminar-lpvm/`, `crates/laminar-verify/`, `crates/laminar-pipeline/`
+- **effort**: `standard`
+- **because**: Implementing the interpreter, `Oct_≠` verification, and pipeline builtin contracts from `C-042` unlocks intentional two's-complement wrapping arithmetic (`OQ-011-1`) and first-class `!Bytes` slice compaction (`OQ-014-1` / `OQ-009-2`) across verified `.lam` programs (`docs/roadmap.md` Bridges 2 & 4).
+- **postcondition**: `crates/laminar-lpvm/`, `crates/laminar-verify/`, and `crates/laminar-pipeline/` implement pure builtins `wrapping_add_i64`, `wrapping_sub_i64`, `wrapping_mul_i64` (exact two's-complement `i64` semantics + `Oct_≠` `[MIN_I64, MAX_I64]` bounds safe under `--strict-i64`) and `compact_bytes` (`BytesView::from_vec` detaching backing slabs + `Oct_≠` `len(out) == len(in)`), enforcing `E-FFI-BUILTIN-SHADOW` with full unit and pipeline tests.
+- **verify**: `cargo test --offline -p laminar-lpvm && cargo test --offline -p laminar-verify && cargo test --offline -p laminar-pipeline`
+
+### C-046: Implement C99 `uint64_t` wrapping `i64` ops, `compact_bytes`, and mutual-TCO SCC trampolines in `crates/laminar-codegen/`
+- **depends_on**: `C-042`
+- **owns**: `crates/laminar-codegen/`
+- **effort**: `standard`
+- **because**: Implementing the C99 lowering half of `C-042` discharges `OQ-011-1`, `OQ-014-1`, and `OQ-012-1` in native binaries with zero C undefined behavior and `O(1)` C stack depth for mutually tail-recursive state machines (`docs/roadmap.md` Bridges 2 & 4).
+- **postcondition**: `crates/laminar-codegen/` lowers `wrapping_{add,sub,mul}_i64` to branch-free `uint64_t` arithmetic, lowers `compact_bytes` directly to `lam_bytes_compact`, fuses mutually tail-recursive multi-procedure SCCs into tagged `switch` trampolines achieving `O(1)` C stack depth, and locks all three features with `cc -std=c99 -Wall -Wextra -Werror -pedantic -O2` differential oracle tests.
+- **verify**: `cargo test --offline -p laminar-codegen`
+
+### C-047: Add Horizon-6 `.lam` showcase examples and CLI/C99 differential e2e checks
+- **depends_on**: `C-043`, `C-044`, `C-045`, `C-046`
+- **owns**: `examples/`, `crates/laminar-cli/src/`, `crates/laminar-cli/tests/cli_e2e.rs`, `crates/laminar-cli/tests/examples_gallery.rs`
+- **effort**: `light`
+- **because**: Integrating Horizon 6's named `struct`/`enum` ADTs (`C-044`), wrapping `i64` hashing and `compact_bytes` builtins (`C-045`), and mutual-TCO C99 trampolines (`C-046`) alongside the closed-loop repair corpus (`C-043`) into `examples/` and CLI/C99 e2e tests closes Horizon 6 end to end.
+- **postcondition**: `examples/` includes runnable Horizon-6 `.lam` showcase programs (named `struct`/`enum` protocol ADTs, wrapping `i64` hash kernels, `compact_bytes` bounded-heap header caching, and deep mutual-TCO state machines) verified identically across `laminar run` and `laminar emit-c --strict-i64` (`cc -std=c99 -Wall -Wextra -Werror -pedantic -O2`) in `crates/laminar-cli/tests/examples_gallery.rs` and `crates/laminar-cli/tests/cli_e2e.rs`.
+- **verify**: `cargo test --offline && ./gate && ./gate --self-test`
 
 ## Done
 

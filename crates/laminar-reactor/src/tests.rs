@@ -3380,3 +3380,275 @@ fn spec_010_sink_cone_closes_indirect_chains_and_shared_state_sccs() {
     assert!(cone.contains(&aid_other));
 }
 
+#[test]
+fn test_stratified_pending_masks_k22_and_non_barrier_pos01() {
+    let f = "parallel_stratified.lam";
+    let int_ty = PlainType::int();
+
+    // 1. K_{2,2} complete bipartite DAG: (A, D) -> (B, C).
+    // Naive unstratified M_pending deadlocks B & C; StratifiedPendingMasks must NOT!
+    let mut src_r = ReactorDecl::new("Src", Span::point(f, 1, 1));
+    src_r.outputs.push(PortDecl::new("o", int_ty.clone(), Span::point(f, 2, 3)));
+    src_r.reactions.push(ReactionDecl {
+        name: "emit".into(),
+        priority: Priority::Stateless,
+        state_flow: None,
+        triggers: vec![TriggerBinding::startup(Span::point(f, 3, 10))],
+        sources: vec![],
+        effects: vec![EffectBinding::new(PortRef::local("o"), Span::point(f, 3, 25))],
+        actions: vec![],
+        body: ReactionBody::new(ReactionBlock::done(vec![ReactionOp::SetSharedPort {
+            port: PortRef::local("o"),
+            val: Some(LpvmVal::IntLit(1)),
+            span: Span::point(f, 4, 5),
+        }])),
+        span: Span::point(f, 3, 3),
+    });
+
+    let mut sink_r = ReactorDecl::new("Sink", Span::point(f, 6, 1));
+    sink_r.inputs.push(PortDecl::new("x", int_ty.clone(), Span::point(f, 7, 3)));
+    sink_r.inputs.push(PortDecl::new("y", int_ty.clone(), Span::point(f, 8, 3)));
+    sink_r.outputs.push(PortDecl::new("out", int_ty.clone(), Span::point(f, 9, 3)));
+    sink_r.reactions.push(ReactionDecl {
+        name: "join".into(),
+        priority: Priority::Stateless,
+        state_flow: None,
+        triggers: vec![
+            TriggerBinding::port("px", PortRef::local("x"), Span::point(f, 10, 10)),
+            TriggerBinding::port("py", PortRef::local("y"), Span::point(f, 10, 20)),
+        ],
+        sources: vec![],
+        effects: vec![EffectBinding::new(PortRef::local("out"), Span::point(f, 10, 35))],
+        actions: vec![],
+        body: ReactionBody::new(ReactionBlock::done(vec![ReactionOp::SetSharedPort {
+            port: PortRef::local("out"),
+            val: Some(LpvmVal::IntLit(2)),
+            span: Span::point(f, 11, 5),
+        }])),
+        span: Span::point(f, 10, 3),
+    });
+
+    let mut k22_root = ReactorDecl::new("K22", Span::point(f, 13, 1));
+    k22_root.children.push(ChildDecl::new("a", "Src", Span::point(f, 14, 3)));
+    k22_root.children.push(ChildDecl::new("d", "Src", Span::point(f, 15, 3)));
+    k22_root.children.push(ChildDecl::new("b", "Sink", Span::point(f, 16, 3)));
+    k22_root.children.push(ChildDecl::new("c", "Sink", Span::point(f, 17, 3)));
+    k22_root.connections.push(Connection::new(
+        PortRef::child("a", "o"),
+        PortRef::child("b", "x"),
+        Span::point(f, 18, 3),
+    ));
+    k22_root.connections.push(Connection::new(
+        PortRef::child("a", "o"),
+        PortRef::child("c", "x"),
+        Span::point(f, 19, 3),
+    ));
+    k22_root.connections.push(Connection::new(
+        PortRef::child("d", "o"),
+        PortRef::child("b", "y"),
+        Span::point(f, 20, 3),
+    ));
+    k22_root.connections.push(Connection::new(
+        PortRef::child("d", "o"),
+        PortRef::child("c", "y"),
+        Span::point(f, 21, 3),
+    ));
+
+    let v_k22 = verify_module(&ReactorModule::new(vec![src_r.clone(), sink_r.clone(), k22_root], "K22"))
+        .expect("K22 verifies");
+    let sched = &v_k22.schedule;
+    let ra = sched.reaction_by_name("a.emit").unwrap();
+    let rd = sched.reaction_by_name("d.emit").unwrap();
+    let rb = sched.reaction_by_name("b.join").unwrap();
+    let rc = sched.reaction_by_name("c.join").unwrap();
+    assert_eq!((ra.level, rd.level, rb.level, rc.level), (0, 0, 1, 1));
+
+    let mut masks = sched.stratified_pending_masks();
+    assert!(masks.can_run_reaction(ra));
+    assert!(masks.can_run_reaction(rd));
+    assert!(!masks.can_run_reaction(rb));
+    assert!(!masks.can_run_reaction(rc));
+
+    assert!(masks.mark_completed(ra.level, ra.chain_id));
+    // Still blocked on `d.emit`.
+    assert!(!masks.can_run_reaction(rb));
+    assert!(!masks.can_run_reaction(rc));
+
+    assert!(masks.mark_completed(rd.level, rd.chain_id));
+    // Both B and C must now be ready simultaneously despite both being unfinished at level 1!
+    assert_eq!(masks.prefix_mask_for_level(1), 0);
+    assert!(masks.can_run_reaction(rb));
+    assert!(masks.can_run_reaction(rc));
+
+    // Verify transitive_ancestors().
+    let anc = sched.transitive_ancestors();
+    assert!(anc[ra.id.0].is_empty());
+    assert!(anc[rd.id.0].is_empty());
+    assert!(anc[rb.id.0].contains(&ra.id) && anc[rb.id.0].contains(&rd.id));
+    assert!(anc[rc.id.0].contains(&ra.id) && anc[rc.id.0].contains(&rd.id));
+
+    // 2. Non-barrier dispatch (`POS-01` shape): `framer` -> (`hasher`, `metrics`) -> `agg`
+    // alongside slow level-0 sibling `slow`.
+    let mut mid_r = ReactorDecl::new("Mid", Span::point(f, 30, 1));
+    mid_r.inputs.push(PortDecl::new("inp", int_ty.clone(), Span::point(f, 31, 3)));
+    mid_r.outputs.push(PortDecl::new("out", int_ty.clone(), Span::point(f, 32, 3)));
+    mid_r.reactions.push(ReactionDecl {
+        name: "run".into(),
+        priority: Priority::Stateless,
+        state_flow: None,
+        triggers: vec![TriggerBinding::port("p", PortRef::local("inp"), Span::point(f, 33, 10))],
+        sources: vec![],
+        effects: vec![EffectBinding::new(PortRef::local("out"), Span::point(f, 33, 25))],
+        actions: vec![],
+        body: ReactionBody::new(ReactionBlock::done(vec![ReactionOp::SetSharedPort {
+            port: PortRef::local("out"),
+            val: Some(LpvmVal::reg("p")),
+            span: Span::point(f, 34, 5),
+        }])),
+        span: Span::point(f, 33, 3),
+    });
+
+    let mut router = ReactorDecl::new("Router", Span::point(f, 40, 1));
+    router.children.push(ChildDecl::new("framer", "Src", Span::point(f, 41, 3)));
+    router.children.push(ChildDecl::new("slow", "Src", Span::point(f, 42, 3)));
+    router.children.push(ChildDecl::new("hasher", "Mid", Span::point(f, 43, 3)));
+    router.children.push(ChildDecl::new("metrics", "Mid", Span::point(f, 44, 3)));
+    router.children.push(ChildDecl::new("agg", "Sink", Span::point(f, 45, 3)));
+    router.connections.push(Connection::new(
+        PortRef::child("framer", "o"),
+        PortRef::child("hasher", "inp"),
+        Span::point(f, 46, 3),
+    ));
+    router.connections.push(Connection::new(
+        PortRef::child("framer", "o"),
+        PortRef::child("metrics", "inp"),
+        Span::point(f, 47, 3),
+    ));
+    router.connections.push(Connection::new(
+        PortRef::child("hasher", "out"),
+        PortRef::child("agg", "x"),
+        Span::point(f, 48, 3),
+    ));
+    router.connections.push(Connection::new(
+        PortRef::child("metrics", "out"),
+        PortRef::child("agg", "y"),
+        Span::point(f, 49, 3),
+    ));
+
+    let v_router = verify_module(&ReactorModule::new(vec![src_r, mid_r, sink_r, router], "Router"))
+        .expect("Router verifies");
+    let rs = &v_router.schedule;
+    let r_framer = rs.reaction_by_name("framer.emit").unwrap();
+    let r_slow = rs.reaction_by_name("slow.emit").unwrap();
+    let r_hasher = rs.reaction_by_name("hasher.run").unwrap();
+    let r_metrics = rs.reaction_by_name("metrics.run").unwrap();
+    let r_agg = rs.reaction_by_name("agg.join").unwrap();
+
+    let mut r_masks = rs.stratified_pending_masks();
+    assert!(r_masks.mark_completed(r_framer.level, r_framer.chain_id));
+    // Even while `slow.emit` at level 0 is STILL unfinished, both level-1 branches are ready!
+    assert_eq!(r_masks.pending_count(r_slow.level, r_slow.chain_id), 1);
+    assert!(r_masks.can_run_reaction(r_hasher));
+    assert!(r_masks.can_run_reaction(r_metrics));
+    assert!(!r_masks.can_run_reaction(r_agg));
+
+    assert!(r_masks.mark_completed(r_hasher.level, r_hasher.chain_id));
+    assert!(!r_masks.can_run_reaction(r_agg));
+    assert!(r_masks.mark_completed(r_metrics.level, r_metrics.chain_id));
+    // `agg.join` (level 2) is ready even while `slow.emit` (level 0) is STILL running!
+    assert!(r_masks.can_run_reaction(r_agg));
+}
+
+#[test]
+fn test_stratified_pending_masks_wide_w70_n140_modulo64_refcounts_pos04() {
+    let f = "wide70.lam";
+    let int_ty = PlainType::int();
+
+    let mut stage0 = ReactorDecl::new("Stage0", Span::point(f, 1, 1));
+    stage0.outputs.push(PortDecl::new("out", int_ty.clone(), Span::point(f, 2, 3)));
+    stage0.reactions.push(ReactionDecl {
+        name: "s0".into(),
+        priority: Priority::Stateless,
+        state_flow: None,
+        triggers: vec![TriggerBinding::startup(Span::point(f, 3, 10))],
+        sources: vec![],
+        effects: vec![EffectBinding::new(PortRef::local("out"), Span::point(f, 3, 25))],
+        actions: vec![],
+        body: ReactionBody::new(ReactionBlock::done(vec![ReactionOp::SetSharedPort {
+            port: PortRef::local("out"),
+            val: Some(LpvmVal::IntLit(1)),
+            span: Span::point(f, 4, 5),
+        }])),
+        span: Span::point(f, 3, 3),
+    });
+
+    let mut stage1 = ReactorDecl::new("Stage1", Span::point(f, 6, 1));
+    stage1.inputs.push(PortDecl::new("inp", int_ty.clone(), Span::point(f, 7, 3)));
+    stage1.outputs.push(PortDecl::new("out", int_ty, Span::point(f, 8, 3)));
+    stage1.reactions.push(ReactionDecl {
+        name: "s1".into(),
+        priority: Priority::Stateless,
+        state_flow: None,
+        triggers: vec![TriggerBinding::port("x", PortRef::local("inp"), Span::point(f, 9, 10))],
+        sources: vec![],
+        effects: vec![EffectBinding::new(PortRef::local("out"), Span::point(f, 9, 25))],
+        actions: vec![],
+        body: ReactionBody::new(ReactionBlock::done(vec![ReactionOp::SetSharedPort {
+            port: PortRef::local("out"),
+            val: Some(LpvmVal::reg("x")),
+            span: Span::point(f, 10, 5),
+        }])),
+        span: Span::point(f, 9, 3),
+    });
+
+    let mut wide = ReactorDecl::new("Wide70", Span::point(f, 12, 1));
+    for i in 0..70 {
+        let a = format!("a_{i}");
+        let b = format!("b_{i}");
+        wide.children.push(ChildDecl::new(a.clone(), "Stage0", Span::point(f, 13, 3)));
+        wide.children.push(ChildDecl::new(b.clone(), "Stage1", Span::point(f, 14, 3)));
+        wide.connections.push(Connection::new(
+            PortRef::child(a, "out"),
+            PortRef::child(b, "inp"),
+            Span::point(f, 15, 3),
+        ));
+    }
+
+    let v = verify_module(&ReactorModule::new(vec![stage0, stage1, wide], "Wide70"))
+        .expect("Wide70 verifies");
+    let sched = &v.schedule;
+    assert_eq!(sched.reactions.len(), 140);
+    assert_eq!(sched.num_chains, 70);
+    assert_eq!(sched.max_level, 1);
+
+    let r0_s0 = sched.reaction_by_name("a_0.s0").unwrap();
+    let r0_s1 = sched.reaction_by_name("b_0.s1").unwrap();
+    let r64_s0 = sched.reaction_by_name("a_64.s0").unwrap();
+    let r64_s1 = sched.reaction_by_name("b_64.s1").unwrap();
+    let r10_s0 = sched.reaction_by_name("a_10.s0").unwrap();
+    let r10_s1 = sched.reaction_by_name("b_10.s1").unwrap();
+
+    // Chains 0 and 64 map to the same bit (0 % 64 == 64 % 64 == 0).
+    assert_eq!(r0_s0.chain_id % 64, r64_s0.chain_id % 64);
+
+    let mut masks = sched.stratified_pending_masks();
+    assert_eq!(masks.pending_count(0, r0_s0.chain_id), 2);
+    assert_eq!(masks.pending_count(0, r10_s0.chain_id), 1);
+
+    // Completing a_0.s0 decrements bucket 2 -> 1; must NOT clear bit 0 or prematurely unblock b_64.s1!
+    assert!(!masks.mark_completed(r0_s0.level, r0_s0.chain_id));
+    assert_eq!(masks.pending_count(0, r0_s0.chain_id), 1);
+    assert!(!masks.can_run_reaction(r64_s1));
+    assert!(!masks.can_run_reaction(r0_s1));
+
+    // Meanwhile non-colliding chain 10 clears immediately on a_10.s0 completion!
+    assert!(masks.mark_completed(r10_s0.level, r10_s0.chain_id));
+    assert!(masks.can_run_reaction(r10_s1));
+
+    // Completing a_64.s0 drops bucket 1 -> 0 and immediately unblocks both b_0.s1 and b_64.s1!
+    assert!(masks.mark_completed(r64_s0.level, r64_s0.chain_id));
+    assert_eq!(masks.pending_count(0, r0_s0.chain_id), 0);
+    assert!(masks.can_run_reaction(r0_s1));
+    assert!(masks.can_run_reaction(r64_s1));
+}
+

@@ -2768,3 +2768,290 @@ fn spec008_layer3_host_contract_monitors_pos_and_neg_with_blame_and_precedence()
     .expect("Disabled mode skips both requires and ensures");
     assert_eq!(disabled_outs, vec![RtVal::Int(-1)]);
 }
+
+#[test]
+fn test_parallel_host_view_send_sync_contracts_and_linearity() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use laminar_core::{LinTerm, PosTerm, ProcContracts, RelAtom, Span};
+
+    use crate::{
+        eval_proc_in_state_with_parallel_host, frozen_bytes_type, remap_rtval_ids, ContractBlame,
+        ContractCheckMode, ExecState, HostLinearityViolation, HostPurity, HostRegistry,
+        ParallelHostView, ResTag, SharedBytes, E_FFI_NOT_THREAD_SAFE, LANE_ID_FLAG, MAX_LANE_ID,
+    };
+
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<ParallelHostView>();
+
+    let int_ty = PlainType::int();
+    let buf_ty = PlainType::resource("Buf");
+    let bytes_ty = frozen_bytes_type();
+
+    let call_counter = Arc::new(AtomicUsize::new(0));
+    let mut host = HostRegistry::new();
+
+    // Register a `!Sync` Local handler (`FnMut` with `Rc<Cell<...>>`).
+    let local_counter = std::rc::Rc::new(std::cell::Cell::new(0i64));
+    let local_cl = std::rc::Rc::clone(&local_counter);
+    host.register_int_to_int("local_inc", move |_ctx, x| {
+        local_cl.set(local_cl.get() + 1);
+        Ok(x + local_cl.get())
+    })
+    .unwrap();
+    assert!(!host.is_sync("local_inc"));
+
+    // Register `Send + Sync` typed handlers.
+    let cc1 = Arc::clone(&call_counter);
+    host.register_sync_buf_lens_to_int(
+        "crc_buf",
+        HostPurity::PureObserver {
+            carrier_in: 0,
+            carrier_out: 1,
+        },
+        move |_ctx, buf| {
+            cc1.fetch_add(1, Ordering::Relaxed);
+            Ok(buf.as_slice().iter().sum())
+        },
+    )
+    .unwrap();
+    assert!(host.is_sync("crc_buf"));
+
+    host.register_sync_shared_bytes_to_int("score_bytes", HostPurity::Pure, |_ctx, sb: SharedBytes| {
+        Ok((sb.len() as i64) * 10)
+    })
+    .unwrap();
+
+    host.register_sync_int_to_int("bad_contract_fn", HostPurity::Pure, |_ctx, _x| Ok(-99))
+        .unwrap();
+
+    host.register_sync_owned_buf_to_int("leaky_sync", HostPurity::Pure, |_ctx, _b| Ok(7))
+        .unwrap();
+
+    // `build_parallel_view` must reject `!Sync` local handler with `E-FFI-NOT-THREAD-SAFE`.
+    let bad_req = BTreeSet::from(["local_inc".to_string()]);
+    let err_diags = host
+        .build_parallel_view(&bad_req, |n| Span::synthetic(n.to_string()))
+        .expect_err("Local FnMut handler must be rejected by build_parallel_view");
+    assert_eq!(err_diags.len(), 1);
+    assert_eq!(err_diags[0].code, E_FFI_NOT_THREAD_SAFE);
+
+    // Build valid `ParallelHostView` for the sync handlers.
+    let mut req = BTreeSet::new();
+    req.insert("crc_buf".to_string());
+    req.insert("score_bytes".to_string());
+    req.insert("bad_contract_fn".to_string());
+    req.insert("leaky_sync".to_string());
+    let view = host
+        .build_parallel_view(&req, |n| Span::synthetic(n.to_string()))
+        .expect("all required handlers are Sync");
+    assert_eq!(view.len(), 4);
+
+    // Module exercising `crc_buf`, `score_bytes`, `bad_contract_fn`, and `leaky_sync`.
+    let module = LpvmModule {
+        procs: vec![
+            LpvmProc::new(
+                "worker_crc",
+                vec![TypedReg::new("seed_0", int_ty.clone())],
+                vec![
+                    TypedReg::new("sum_0", int_ty.clone()),
+                    TypedReg::new("out_b", buf_ty.clone()),
+                ],
+                LpvmBody::done(vec![
+                    LpvmGoal::PrimOp {
+                        op: "alloc_buf".into(),
+                        inputs: vec![LpvmVal::reg("seed_0")],
+                        outputs: vec![TypedReg::new("b_0", buf_ty.clone())],
+                    },
+                    LpvmGoal::Call {
+                        callee: "crc_buf".into(),
+                        inputs: vec![LpvmVal::reg("b_0")],
+                        outputs: vec![
+                            TypedReg::new("sum_0", int_ty.clone()),
+                            TypedReg::new("out_b", buf_ty.clone()),
+                        ],
+                    },
+                ]),
+            ),
+            LpvmProc::new(
+                "worker_bad_contract",
+                vec![TypedReg::new("x_0", int_ty.clone())],
+                vec![TypedReg::new("r_0", int_ty.clone())],
+                LpvmBody::done(vec![LpvmGoal::Call {
+                    callee: "bad_contract_fn".into(),
+                    inputs: vec![LpvmVal::reg("x_0")],
+                    outputs: vec![TypedReg::new("r_0", int_ty.clone())],
+                }]),
+            ),
+            LpvmProc::new(
+                "worker_leak",
+                vec![TypedReg::new("b_0", buf_ty.clone())],
+                vec![TypedReg::new("r_0", int_ty.clone())],
+                LpvmBody::done(vec![LpvmGoal::Call {
+                    callee: "leaky_sync".into(),
+                    inputs: vec![LpvmVal::reg("b_0")],
+                    outputs: vec![TypedReg::new("r_0", int_ty.clone())],
+                }]),
+            ),
+            LpvmProc::new(
+                "worker_score",
+                vec![TypedReg::new("pkt_0", bytes_ty)],
+                vec![TypedReg::new("r_0", int_ty.clone())],
+                LpvmBody::done(vec![LpvmGoal::Call {
+                    callee: "score_bytes".into(),
+                    inputs: vec![LpvmVal::reg("pkt_0")],
+                    outputs: vec![TypedReg::new("r_0", int_ty)],
+                }]),
+            ),
+        ],
+    };
+
+    let mut contracts = BTreeMap::new();
+    contracts.insert(
+        "bad_contract_fn".to_string(),
+        ProcContracts {
+            requires: vec![],
+            ensures: vec![RelAtom {
+                op: CmpOp::Le,
+                lhs: LinTerm::Base(PosTerm::Const(0)),
+                rhs: LinTerm::Base(PosTerm::Var("out_0".into())),
+            }],
+            decreases: None,
+        },
+    );
+
+    // Concurrent execution inside `std::thread::scope`: lane ID disjointness,
+    // Layer-2 linearity enforcement, and Layer-3 `i128` contract enforcement.
+    let (res0, res1, res_bad, res_leak) = std::thread::scope(|s| {
+        let t0 = s.spawn(|| {
+            let mut st = ExecState::new_for_lane(100, 0).unwrap();
+            let outs = eval_proc_in_state_with_parallel_host(
+                &module,
+                "worker_crc",
+                vec![RtVal::Int(11)],
+                &mut st,
+                Some(&view),
+                &contracts,
+                ContractCheckMode::EnsuresOnly,
+            )
+            .unwrap();
+            (outs, st.take_lane_delta())
+        });
+        let t1 = s.spawn(|| {
+            let mut st = ExecState::new_for_lane(100, 1).unwrap();
+            let outs = eval_proc_in_state_with_parallel_host(
+                &module,
+                "worker_crc",
+                vec![RtVal::Int(22)],
+                &mut st,
+                Some(&view),
+                &contracts,
+                ContractCheckMode::EnsuresOnly,
+            )
+            .unwrap();
+            (outs, st.take_lane_delta())
+        });
+        let t_bad = s.spawn(|| {
+            let mut st = ExecState::new_for_lane(100, 2).unwrap();
+            eval_proc_in_state_with_parallel_host(
+                &module,
+                "worker_bad_contract",
+                vec![RtVal::Int(5)],
+                &mut st,
+                Some(&view),
+                &contracts,
+                ContractCheckMode::EnsuresOnly,
+            )
+            .unwrap_err()
+        });
+        let t_leak = s.spawn(|| {
+            let mut st = ExecState::new_for_lane(100, 3).unwrap();
+            let b = RtVal::buf(77, vec![1, 2]);
+            st.seed_entry_val(&b).unwrap();
+            eval_proc_in_state_with_parallel_host(
+                &module,
+                "worker_leak",
+                vec![b],
+                &mut st,
+                Some(&view),
+                &contracts,
+                ContractCheckMode::EnsuresOnly,
+            )
+            .unwrap_err()
+        });
+        (
+            t0.join().unwrap(),
+            t1.join().unwrap(),
+            t_bad.join().unwrap(),
+            t_leak.join().unwrap(),
+        )
+    });
+
+    assert_eq!(call_counter.load(Ordering::Relaxed), 2);
+    assert_eq!(res0.0[0], RtVal::Int(11));
+    assert_eq!(res1.0[0], RtVal::Int(22));
+    assert_eq!(res0.1.minted_order, vec![(ResTag::Buf, LANE_ID_FLAG | 1)]);
+    assert_eq!(
+        res1.1.minted_order,
+        vec![(ResTag::Buf, LANE_ID_FLAG | (1u64 << 32) | 1)]
+    );
+
+    // Layer-3 contract violation on worker thread.
+    match res_bad {
+        EvalError::HostContractViolation(v) => {
+            assert_eq!(v.extern_name, "bad_contract_fn");
+            assert_eq!(v.blame, ContractBlame::Host);
+            assert_eq!((v.lhs_val, v.rhs_val), (0, -99));
+        }
+        other => panic!("expected HostContractViolation, got {other:?}"),
+    }
+
+    // Layer-2 linear violation on worker thread.
+    match res_leak {
+        EvalError::HostLinearityViolation {
+            extern_name,
+            violation: HostLinearityViolation::LeakedInput { res: ResTag::Buf, id: 77 },
+            ..
+        } => {
+            assert_eq!(extern_name, "leaky_sync");
+        }
+        other => panic!("expected HostLinearityViolation::LeakedInput, got {other:?}"),
+    }
+
+    // Canonical remapping in lane 0 -> lane 1 order produces exact IDs 1, 2.
+    let mut main_state = ExecState::new(100);
+    let mut remap = BTreeMap::new();
+    main_state.allocate_canonical_ids_for_delta(&res0.1, &mut remap);
+    main_state.allocate_canonical_ids_for_delta(&res1.1, &mut remap);
+    main_state.apply_remapped_delta(res0.1, &remap);
+    main_state.apply_remapped_delta(res1.1, &remap);
+
+    let mut b0 = res0.0[1].clone();
+    let mut b1 = res1.0[1].clone();
+    remap_rtval_ids(&mut b0, &remap);
+    remap_rtval_ids(&mut b1, &remap);
+    assert_eq!(b0, RtVal::buf(1, vec![11]));
+    assert_eq!(b1, RtVal::buf(2, vec![22]));
+
+    // Receipt remapping updates both `id` and `handle_id`.
+    let mut receipt = RtVal::Receipt {
+        id: LANE_ID_FLAG | (1u64 << 32) | 1,
+        handle_id: LANE_ID_FLAG | 1,
+        label: "h".into(),
+    };
+    remap_rtval_ids(&mut receipt, &remap);
+    assert_eq!(
+        receipt,
+        RtVal::Receipt {
+            id: 2,
+            handle_id: 1,
+            label: "h".into(),
+        }
+    );
+
+    // Overflow guard on lane_id > MAX_LANE_ID.
+    let overflow_err = ExecState::new_for_lane(100, MAX_LANE_ID + 1).unwrap_err();
+    assert_eq!(overflow_err, EvalError::StepBudgetExceeded { budget: 100 });
+}

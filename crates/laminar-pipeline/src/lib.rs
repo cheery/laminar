@@ -23,19 +23,24 @@ pub mod bridge;
 pub mod pipeline;
 pub mod runtime;
 
+pub use bridge::{
+    DispatchEffectTarget, DispatchTriggerSource, ParallelTagPlan, ReactionDispatchAbi,
+};
 pub use laminar_verify::{
     GoalCoord, OverflowPolicy, OverflowSafeSet, VerifyConfig, VerifyReport, ERR_INT_OVERFLOW,
 };
 pub use pipeline::{
-    compile_and_verify, render_diagnostics, validate_host_bindings, CompileOptions,
-    CompiledArtifact, DiagnosticFormat, ProgramUnit, E_PIPELINE_INVALID_CONTRACT,
+    compile_and_verify, render_diagnostics, validate_host_bindings,
+    validate_parallel_host_bindings, CompileOptions, CompiledArtifact, DiagnosticFormat,
+    ProgramUnit, E_FFI_PARALLEL_EFFECT_RACE, E_PIPELINE_INVALID_CONTRACT,
     E_PIPELINE_LENS_EXTERN_UNSUPPORTED, E_PIPELINE_UNKNOWN_CONTRACT_TARGET,
+    E_SCHED_INVALID_THREADS,
 };
 pub use runtime::{
     port_absent, port_present, port_present_unit, run_proc, run_proc_with_host,
     run_proc_with_host_mode, IngressError, IngressErrorKind, PendingQueueEntry, PushOutcome,
     ReactorSim, ReactorSimError, ReactorSimTrace, ShutdownMode, ShutdownReport, TagStepRecord,
-    DEFAULT_MAX_TAG_STEPS, DEFAULT_STEP_BUDGET,
+    DEFAULT_MAX_TAG_STEPS, DEFAULT_SCHEDULER_THREADS, DEFAULT_STEP_BUDGET, MAX_SCHEDULER_THREADS,
 };
 
 #[cfg(test)]
@@ -5470,6 +5475,1470 @@ mod tests {
             assert!(d4[0]
                 .violation
                 .contains("140737488355328 * 65536 = 9223372036854775808"));
+        }
+    }
+
+    // ========================================================================
+    // C-038 / Specification 013: Multi-Worker Parallel Reactor Scheduler Tests
+    // ========================================================================
+
+    fn assert_semantic_trace_eq(lhs: &crate::ReactorSimTrace, rhs: &crate::ReactorSimTrace) {
+        assert_eq!(lhs.final_state, rhs.final_state, "final_state mismatch");
+        assert_eq!(lhs.steps.len(), rhs.steps.len(), "step count mismatch");
+        for (i, (a, b)) in lhs.steps.iter().zip(&rhs.steps).enumerate() {
+            assert_eq!(a.tag, b.tag, "tag mismatch at step {i}");
+            assert_eq!(a.state_after, b.state_after, "state_after mismatch at step {i}");
+            assert_eq!(a.root_outputs, b.root_outputs, "root_outputs mismatch at step {i}");
+            assert_eq!(
+                a.exec_trace.live_bufs, b.exec_trace.live_bufs,
+                "live_bufs mismatch at step {i}"
+            );
+            assert_eq!(
+                a.exec_trace.frozen_bufs, b.exec_trace.frozen_bufs,
+                "frozen_bufs mismatch at step {i}"
+            );
+            assert_eq!(
+                a.exec_trace.freed_bufs, b.exec_trace.freed_bufs,
+                "freed_bufs mismatch at step {i}"
+            );
+            assert_eq!(
+                a.exec_trace.live_handles, b.exec_trace.live_handles,
+                "live_handles mismatch at step {i}"
+            );
+            assert_eq!(
+                a.exec_trace.closed_handles, b.exec_trace.closed_handles,
+                "closed_handles mismatch at step {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parallel_pos01_diamond_bytes_multicast_trace_equivalence() {
+        let f = "multicast_router.lam";
+        let int_ty = PlainType::int();
+        let buf_ty = PlainType::resource("Buf");
+        let bytes_ty = laminar_lpvm::frozen_bytes_type();
+
+        let mut framer = ReactorDecl::new("Framer", pt(f, 1, 1));
+        framer.outputs.push(PortDecl::new("frame", bytes_ty.clone(), pt(f, 2, 3)));
+        framer.reactions.push(ReactionDecl {
+            name: "emit".into(),
+            priority: Priority::Stateless,
+            state_flow: None,
+            triggers: vec![TriggerBinding::startup(pt(f, 3, 10))],
+            sources: vec![],
+            effects: vec![EffectBinding::new(PortRef::local("frame"), pt(f, 3, 25))],
+            actions: vec![],
+            body: ReactionBody::new(ReactionBlock::done(vec![
+                ReactionOp::PrimOp {
+                    op: "alloc_buf".into(),
+                    inputs: vec![LpvmVal::IntLit(7)],
+                    outputs: vec![TypedReg::new("b_0", buf_ty.clone())],
+                    span: pt(f, 4, 5),
+                },
+                ReactionOp::PrimOp {
+                    op: "append_int".into(),
+                    inputs: vec![LpvmVal::reg("b_0"), LpvmVal::IntLit(42)],
+                    outputs: vec![TypedReg::new("b_1", buf_ty)],
+                    span: pt(f, 5, 5),
+                },
+                ReactionOp::PrimOp {
+                    op: "freeze_buf".into(),
+                    inputs: vec![LpvmVal::reg("b_1")],
+                    outputs: vec![TypedReg::new("s_0", bytes_ty.clone())],
+                    span: pt(f, 6, 5),
+                },
+                ReactionOp::SetSharedPort {
+                    port: PortRef::local("frame"),
+                    val: Some(LpvmVal::reg("s_0")),
+                    span: pt(f, 7, 5),
+                },
+            ])),
+            span: pt(f, 3, 3),
+        });
+
+        let mut slow = ReactorDecl::new("SlowAux", pt(f, 10, 1));
+        slow.state = Some(StateDecl::with_init("ticks", int_ty.clone(), pt(f, 11, 3)));
+        slow.outputs.push(PortDecl::new("aux_out", int_ty.clone(), pt(f, 12, 3)));
+        slow.reactions.push(ReactionDecl {
+            name: "work".into(),
+            priority: Priority::Ordered(1),
+            state_flow: Some(FlowType::invariant(int_ty.clone())),
+            triggers: vec![TriggerBinding::startup(pt(f, 13, 10))],
+            sources: vec![],
+            effects: vec![EffectBinding::new(PortRef::local("aux_out"), pt(f, 13, 25))],
+            actions: vec![],
+            body: ReactionBody::with_state_in(
+                "ticks_0",
+                ReactionBlock::done(vec![
+                    ReactionOp::PrimOp {
+                        op: "add_int".into(),
+                        inputs: vec![LpvmVal::reg("ticks_0"), LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("ticks_1", int_ty.clone())],
+                        span: pt(f, 14, 5),
+                    },
+                    ReactionOp::WriteState {
+                        val: LpvmVal::reg("ticks_1"),
+                        span: pt(f, 14, 5),
+                    },
+                    ReactionOp::SetSharedPort {
+                        port: PortRef::local("aux_out"),
+                        val: Some(LpvmVal::reg("ticks_1")),
+                        span: pt(f, 15, 5),
+                    },
+                ]),
+            ),
+            span: pt(f, 13, 3),
+        });
+
+        let mut hasher = ReactorDecl::new("Hasher", pt(f, 18, 1));
+        hasher.inputs.push(PortDecl::new("inp", bytes_ty.clone(), pt(f, 19, 3)));
+        hasher.outputs.push(PortDecl::new("out", int_ty.clone(), pt(f, 20, 3)));
+        hasher.reactions.push(ReactionDecl {
+            name: "run".into(),
+            priority: Priority::Stateless,
+            state_flow: None,
+            triggers: vec![TriggerBinding::port("p", PortRef::local("inp"), pt(f, 21, 10))],
+            sources: vec![],
+            effects: vec![EffectBinding::new(PortRef::local("out"), pt(f, 21, 25))],
+            actions: vec![],
+            body: ReactionBody::new(ReactionBlock::done(vec![
+                ReactionOp::PrimOp {
+                    op: "len_bytes".into(),
+                    inputs: vec![LpvmVal::reg("p")],
+                    outputs: vec![TypedReg::new("n", int_ty.clone())],
+                    span: pt(f, 22, 5),
+                },
+                ReactionOp::PrimOp {
+                    op: "mul_int".into(),
+                    inputs: vec![LpvmVal::reg("n"), LpvmVal::IntLit(10)],
+                    outputs: vec![TypedReg::new("res", int_ty.clone())],
+                    span: pt(f, 23, 5),
+                },
+                ReactionOp::SetSharedPort {
+                    port: PortRef::local("out"),
+                    val: Some(LpvmVal::reg("res")),
+                    span: pt(f, 24, 5),
+                },
+            ])),
+            span: pt(f, 21, 3),
+        });
+
+        let mut metrics = ReactorDecl::new("Metrics", pt(f, 27, 1));
+        metrics.inputs.push(PortDecl::new("inp", bytes_ty, pt(f, 28, 3)));
+        metrics.outputs.push(PortDecl::new("out", int_ty.clone(), pt(f, 29, 3)));
+        metrics.reactions.push(ReactionDecl {
+            name: "run".into(),
+            priority: Priority::Stateless,
+            state_flow: None,
+            triggers: vec![TriggerBinding::port("p", PortRef::local("inp"), pt(f, 30, 10))],
+            sources: vec![],
+            effects: vec![EffectBinding::new(PortRef::local("out"), pt(f, 30, 25))],
+            actions: vec![],
+            body: ReactionBody::new(ReactionBlock::done(vec![
+                ReactionOp::PrimOp {
+                    op: "len_bytes".into(),
+                    inputs: vec![LpvmVal::reg("p")],
+                    outputs: vec![TypedReg::new("n", int_ty.clone())],
+                    span: pt(f, 31, 5),
+                },
+                ReactionOp::PrimOp {
+                    op: "add_int".into(),
+                    inputs: vec![LpvmVal::reg("n"), LpvmVal::IntLit(100)],
+                    outputs: vec![TypedReg::new("res", int_ty.clone())],
+                    span: pt(f, 32, 5),
+                },
+                ReactionOp::SetSharedPort {
+                    port: PortRef::local("out"),
+                    val: Some(LpvmVal::reg("res")),
+                    span: pt(f, 33, 5),
+                },
+            ])),
+            span: pt(f, 30, 3),
+        });
+
+        let mut agg = ReactorDecl::new("Aggregator", pt(f, 36, 1));
+        agg.state = Some(StateDecl::with_init("total", int_ty.clone(), pt(f, 37, 3)));
+        agg.inputs.push(PortDecl::new("a", int_ty.clone(), pt(f, 38, 3)));
+        agg.inputs.push(PortDecl::new("b", int_ty.clone(), pt(f, 39, 3)));
+        agg.outputs.push(PortDecl::new("sum", int_ty.clone(), pt(f, 40, 3)));
+        let maybe_int = laminar_reactor::maybe_type(&int_ty);
+        // Unpack `xa` and `xb` (`1 ⊕ Int`) cleanly with `switch_cmp`.
+        let inner_b_absent = ReactionBlock::done(vec![
+            ReactionOp::UnpackInl {
+                sum_in: "xb_1".into(),
+                out: None,
+                span: pt(f, 44, 5),
+            },
+            ReactionOp::PrimOp {
+                op: "add_int".into(),
+                inputs: vec![LpvmVal::reg("total_0"), LpvmVal::reg("va")],
+                outputs: vec![TypedReg::new("total_1", int_ty.clone())],
+                span: pt(f, 45, 5),
+            },
+            ReactionOp::WriteState {
+                val: LpvmVal::reg("total_1"),
+                span: pt(f, 45, 5),
+            },
+            ReactionOp::SetSharedPort {
+                port: PortRef::local("sum"),
+                val: Some(LpvmVal::reg("total_1")),
+                span: pt(f, 46, 5),
+            },
+        ]);
+        let inner_b_present = ReactionBlock::done(vec![
+            ReactionOp::UnpackInr {
+                sum_in: "xb_1".into(),
+                out: Some(TypedReg::new("vb", int_ty.clone())),
+                span: pt(f, 44, 5),
+            },
+            ReactionOp::PrimOp {
+                op: "add_int".into(),
+                inputs: vec![LpvmVal::reg("va"), LpvmVal::reg("vb")],
+                outputs: vec![TypedReg::new("vab", int_ty.clone())],
+                span: pt(f, 45, 5),
+            },
+            ReactionOp::PrimOp {
+                op: "add_int".into(),
+                inputs: vec![LpvmVal::reg("total_0"), LpvmVal::reg("vab")],
+                outputs: vec![TypedReg::new("total_1", int_ty.clone())],
+                span: pt(f, 46, 5),
+            },
+            ReactionOp::WriteState {
+                val: LpvmVal::reg("total_1"),
+                span: pt(f, 46, 5),
+            },
+            ReactionOp::SetSharedPort {
+                port: PortRef::local("sum"),
+                val: Some(LpvmVal::reg("total_1")),
+                span: pt(f, 47, 5),
+            },
+        ]);
+        let branch_b = |prefix_ops: Vec<ReactionOp>| ReactionBlock {
+            ops: prefix_ops,
+            end: laminar_reactor::ReactionEnd::SwitchCmp {
+                op: CmpOp::Eq,
+                lhs: LpvmVal::reg("tb"),
+                rhs: LpvmVal::IntLit(0),
+                on_true: Box::new(inner_b_absent.clone()),
+                on_false: Box::new(inner_b_present.clone()),
+                span: pt(f, 44, 5),
+            },
+        };
+        agg.reactions.push(ReactionDecl {
+            name: "combine".into(),
+            priority: Priority::Ordered(1),
+            state_flow: Some(FlowType::invariant(int_ty.clone())),
+            triggers: vec![
+                TriggerBinding::port("xa", PortRef::local("a"), pt(f, 41, 10)),
+                TriggerBinding::port("xb", PortRef::local("b"), pt(f, 41, 20)),
+            ],
+            sources: vec![],
+            effects: vec![EffectBinding::new(PortRef::local("sum"), pt(f, 41, 35))],
+            actions: vec![],
+            body: ReactionBody::with_state_in(
+                "total_0",
+                ReactionBlock {
+                    ops: vec![
+                        ReactionOp::InspectTag {
+                            sum_in: "xa".into(),
+                            tag_out: TypedReg::new("ta", int_ty.clone()),
+                            sum_out: TypedReg::new("xa_1", maybe_int.clone()),
+                            span: pt(f, 42, 5),
+                        },
+                        ReactionOp::InspectTag {
+                            sum_in: "xb".into(),
+                            tag_out: TypedReg::new("tb", int_ty.clone()),
+                            sum_out: TypedReg::new("xb_1", maybe_int),
+                            span: pt(f, 42, 5),
+                        },
+                    ],
+                    end: laminar_reactor::ReactionEnd::SwitchCmp {
+                        op: CmpOp::Eq,
+                        lhs: LpvmVal::reg("ta"),
+                        rhs: LpvmVal::IntLit(0),
+                        on_true: Box::new(branch_b(vec![
+                            ReactionOp::UnpackInl {
+                                sum_in: "xa_1".into(),
+                                out: None,
+                                span: pt(f, 43, 5),
+                            },
+                            ReactionOp::PrimOp {
+                                op: "const_int".into(),
+                                inputs: vec![LpvmVal::IntLit(0)],
+                                outputs: vec![TypedReg::new("va", int_ty.clone())],
+                                span: pt(f, 43, 5),
+                            },
+                        ])),
+                        on_false: Box::new(branch_b(vec![ReactionOp::UnpackInr {
+                            sum_in: "xa_1".into(),
+                            out: Some(TypedReg::new("va", int_ty.clone())),
+                            span: pt(f, 43, 5),
+                        }])),
+                        span: pt(f, 43, 5),
+                    },
+                },
+            ),
+            span: pt(f, 41, 3),
+        });
+
+        let mut router = ReactorDecl::new("Router", pt(f, 50, 1));
+        router.outputs.push(PortDecl::new("sum", int_ty.clone(), pt(f, 51, 3)));
+        router.outputs.push(PortDecl::new("aux", int_ty, pt(f, 52, 3)));
+        router.children.push(ChildDecl::new("framer", "Framer", pt(f, 53, 3)));
+        router.children.push(ChildDecl::new("slow", "SlowAux", pt(f, 54, 3)));
+        router.children.push(ChildDecl::new("hasher", "Hasher", pt(f, 55, 3)));
+        router.children.push(ChildDecl::new("metrics", "Metrics", pt(f, 56, 3)));
+        router.children.push(ChildDecl::new("agg", "Aggregator", pt(f, 57, 3)));
+        router.connections.push(Connection::new(
+            PortRef::child("framer", "frame"),
+            PortRef::child("hasher", "inp"),
+            pt(f, 58, 3),
+        ));
+        router.connections.push(Connection::new(
+            PortRef::child("framer", "frame"),
+            PortRef::child("metrics", "inp"),
+            pt(f, 59, 3),
+        ));
+        router.connections.push(Connection::new(
+            PortRef::child("hasher", "out"),
+            PortRef::child("agg", "a"),
+            pt(f, 60, 3),
+        ));
+        router.connections.push(Connection::new(
+            PortRef::child("metrics", "out"),
+            PortRef::child("agg", "b"),
+            pt(f, 61, 3),
+        ));
+        router.connections.push(Connection::new(
+            PortRef::child("agg", "sum"),
+            PortRef::local("sum"),
+            pt(f, 62, 3),
+        ));
+        router.connections.push(Connection::new(
+            PortRef::child("slow", "aux_out"),
+            PortRef::local("aux"),
+            pt(f, 63, 3),
+        ));
+
+        let unit = ProgramUnit::from_reactors(ReactorModule::new(
+            vec![framer, slow, hasher, metrics, agg, router],
+            "Router",
+        ));
+        let artifact = compile_and_verify(&unit, &CompileOptions::new())
+            .expect("POS-01 Router compiles and verifies");
+        assert!(artifact.parallel_plan.is_some());
+
+        let mut baseline_sim =
+            ReactorSim::with_default_states(&artifact, DEFAULT_STEP_BUDGET).unwrap();
+        let baseline = baseline_sim.run_timed(vec![(Tag::ORIGIN, vec![])]).unwrap();
+        assert_eq!(baseline.final_state, vec![RtVal::Int(1), RtVal::Int(122)]);
+        assert_eq!(
+            baseline.steps[0].root_outputs,
+            vec![port_present(RtVal::Int(1)), port_present(RtVal::Int(122))]
+        );
+        assert_eq!(baseline.steps[0].exec_trace.frozen_bufs, vec![1]);
+        assert!(baseline.steps[0].exec_trace.live_bufs.is_empty());
+
+        for threads in [2, 4, 8] {
+            let mut sim = ReactorSim::with_default_states(&artifact, DEFAULT_STEP_BUDGET)
+                .unwrap()
+                .with_threads(threads)
+                .unwrap();
+            assert_eq!(sim.threads(), threads);
+            let trace = sim.run_timed(vec![(Tag::ORIGIN, vec![])]).unwrap();
+            assert_semantic_trace_eq(&baseline, &trace);
+        }
+    }
+
+    #[test]
+    fn test_parallel_pos02_dual_linear_buf_pipelines_lane_canonicalization() {
+        let f = "dual_pipe.lam";
+        let int_ty = PlainType::int();
+        let buf_ty = PlainType::resource("Buf");
+
+        let make_prod = |name: &str, seed: i64| {
+            let mut r = ReactorDecl::new(name, pt(f, 1, 1));
+            r.outputs.push(PortDecl::new("pkt", buf_ty.clone(), pt(f, 2, 3)));
+            r.reactions.push(ReactionDecl {
+                name: "prod".into(),
+                priority: Priority::Stateless,
+                state_flow: None,
+                triggers: vec![TriggerBinding::startup(pt(f, 3, 10))],
+                sources: vec![],
+                effects: vec![EffectBinding::new(PortRef::local("pkt"), pt(f, 3, 25))],
+                actions: vec![],
+                body: ReactionBody::new(ReactionBlock::done(vec![
+                    ReactionOp::PrimOp {
+                        op: "alloc_buf".into(),
+                        inputs: vec![LpvmVal::IntLit(seed)],
+                        outputs: vec![TypedReg::new("b_0", buf_ty.clone())],
+                        span: pt(f, 4, 5),
+                    },
+                    ReactionOp::SendPort {
+                        port: PortRef::local("pkt"),
+                        val: Some(LpvmVal::reg("b_0")),
+                        span: pt(f, 5, 5),
+                    },
+                ])),
+                span: pt(f, 3, 3),
+            });
+            r
+        };
+
+        let mut cons = ReactorDecl::new("Cons", pt(f, 10, 1));
+        cons.state = Some(StateDecl::with_init("sum", int_ty.clone(), pt(f, 11, 3)));
+        cons.inputs.push(PortDecl::new("pkt", buf_ty.clone(), pt(f, 12, 3)));
+        cons.outputs.push(PortDecl::new("out", int_ty.clone(), pt(f, 13, 3)));
+        cons.reactions.push(ReactionDecl {
+            name: "cons".into(),
+            priority: Priority::Ordered(1),
+            state_flow: Some(FlowType::invariant(int_ty.clone())),
+            triggers: vec![TriggerBinding::port("b", PortRef::local("pkt"), pt(f, 14, 10))],
+            sources: vec![],
+            effects: vec![EffectBinding::new(PortRef::local("out"), pt(f, 14, 25))],
+            actions: vec![],
+            body: ReactionBody::with_state_in(
+                "sum_0",
+                ReactionBlock::done(vec![
+                    ReactionOp::PrimOp {
+                        op: "checksum_and_free".into(),
+                        inputs: vec![LpvmVal::reg("b")],
+                        outputs: vec![TypedReg::new("c", int_ty.clone())],
+                        span: pt(f, 15, 5),
+                    },
+                    ReactionOp::PrimOp {
+                        op: "add_int".into(),
+                        inputs: vec![LpvmVal::reg("sum_0"), LpvmVal::reg("c")],
+                        outputs: vec![TypedReg::new("sum_1", int_ty.clone())],
+                        span: pt(f, 16, 5),
+                    },
+                    ReactionOp::WriteState {
+                        val: LpvmVal::reg("sum_1"),
+                        span: pt(f, 16, 5),
+                    },
+                    ReactionOp::SetSharedPort {
+                        port: PortRef::local("out"),
+                        val: Some(LpvmVal::reg("sum_1")),
+                        span: pt(f, 17, 5),
+                    },
+                ]),
+            ),
+            span: pt(f, 14, 3),
+        });
+
+        let mut root = ReactorDecl::new("DualPipe", pt(f, 20, 1));
+        root.outputs.push(PortDecl::new("out_a", int_ty.clone(), pt(f, 21, 3)));
+        root.outputs.push(PortDecl::new("out_b", int_ty, pt(f, 22, 3)));
+        root.children.push(ChildDecl::new("prod_a", "ProdA", pt(f, 23, 3)));
+        root.children.push(ChildDecl::new("cons_a", "Cons", pt(f, 24, 3)));
+        root.children.push(ChildDecl::new("prod_b", "ProdB", pt(f, 25, 3)));
+        root.children.push(ChildDecl::new("cons_b", "Cons", pt(f, 26, 3)));
+        root.connections.push(Connection::new(
+            PortRef::child("prod_a", "pkt"),
+            PortRef::child("cons_a", "pkt"),
+            pt(f, 27, 3),
+        ));
+        root.connections.push(Connection::new(
+            PortRef::child("prod_b", "pkt"),
+            PortRef::child("cons_b", "pkt"),
+            pt(f, 28, 3),
+        ));
+        root.connections.push(Connection::new(
+            PortRef::child("cons_a", "out"),
+            PortRef::local("out_a"),
+            pt(f, 29, 3),
+        ));
+        root.connections.push(Connection::new(
+            PortRef::child("cons_b", "out"),
+            PortRef::local("out_b"),
+            pt(f, 30, 3),
+        ));
+
+        let unit = ProgramUnit::from_reactors(ReactorModule::new(
+            vec![make_prod("ProdA", 10), make_prod("ProdB", 20), cons, root],
+            "DualPipe",
+        ));
+        let artifact = compile_and_verify(&unit, &CompileOptions::new())
+            .expect("POS-02 DualPipe compiles and verifies");
+
+        let mut base_sim = ReactorSim::with_default_states(&artifact, DEFAULT_STEP_BUDGET).unwrap();
+        let baseline = base_sim.run_timed(vec![(Tag::ORIGIN, vec![])]).unwrap();
+        assert_eq!(baseline.final_state, vec![RtVal::Int(10), RtVal::Int(20)]);
+        assert_eq!(baseline.steps[0].exec_trace.freed_bufs, vec![1, 2]);
+        assert!(baseline.steps[0].exec_trace.live_bufs.is_empty());
+
+        for _ in 0..8 {
+            for threads in [2, 4, 8] {
+                let mut sim = ReactorSim::with_default_states(&artifact, DEFAULT_STEP_BUDGET)
+                    .unwrap()
+                    .with_threads(threads)
+                    .unwrap();
+                let trace = sim.run_timed(vec![(Tag::ORIGIN, vec![])]).unwrap();
+                assert_semantic_trace_eq(&baseline, &trace);
+            }
+        }
+    }
+
+    #[test]
+    fn test_parallel_pos03_sync_pure_and_chained_effect_root_host_callbacks() {
+        use std::sync::{Arc, Mutex};
+
+        use laminar_lpvm::{HostPurity, HostRegistry, SharedBytes};
+
+        let f = "parallel_host_pipeline.lam";
+        let int_ty = PlainType::int();
+        let buf_ty = PlainType::resource("Buf");
+        let bytes_ty = laminar_lpvm::frozen_bytes_type();
+
+        let flow = FlowModule {
+            externs: vec![
+                ExternProcDecl::plain(
+                    "crc32_buf",
+                    vec![ProcParam::flow("b", buf_ty.clone(), buf_ty.clone(), pt(f, 2, 23))],
+                    int_ty.clone(),
+                    pt(f, 2, 1),
+                ),
+                ExternProcDecl::plain(
+                    "score_bytes",
+                    vec![ProcParam::value("pkt", bytes_ty.clone(), pt(f, 4, 25))],
+                    int_ty.clone(),
+                    pt(f, 4, 1),
+                ),
+                ExternProcDecl::plain(
+                    "emit_summary",
+                    vec![ProcParam::value("total", int_ty.clone(), pt(f, 6, 26))],
+                    PlainType::unit(),
+                    pt(f, 6, 1),
+                ),
+            ],
+            procs: vec![],
+        };
+
+        let mut left = ReactorDecl::new("LeftBranch", pt(f, 10, 1));
+        left.outputs.push(PortDecl::new("out", int_ty.clone(), pt(f, 11, 3)));
+        left.reactions.push(ReactionDecl {
+            name: "run".into(),
+            priority: Priority::Stateless,
+            state_flow: None,
+            triggers: vec![TriggerBinding::startup(pt(f, 12, 10))],
+            sources: vec![],
+            effects: vec![EffectBinding::new(PortRef::local("out"), pt(f, 12, 25))],
+            actions: vec![],
+            body: ReactionBody::new(ReactionBlock::done(vec![
+                ReactionOp::PrimOp {
+                    op: "alloc_buf".into(),
+                    inputs: vec![LpvmVal::IntLit(15)],
+                    outputs: vec![TypedReg::new("b_0", buf_ty.clone())],
+                    span: pt(f, 13, 5),
+                },
+                ReactionOp::CallStepProc {
+                    callee: "crc32_buf".into(),
+                    inputs: vec![LpvmVal::reg("b_0")],
+                    outputs: vec![
+                        TypedReg::new("crc", int_ty.clone()),
+                        TypedReg::new("b_1", buf_ty),
+                    ],
+                    span: pt(f, 14, 5),
+                },
+                ReactionOp::PrimOp {
+                    op: "freeze_buf".into(),
+                    inputs: vec![LpvmVal::reg("b_1")],
+                    outputs: vec![TypedReg::new("frozen", bytes_ty.clone())],
+                    span: pt(f, 15, 5),
+                },
+                ReactionOp::SetSharedPort {
+                    port: PortRef::local("out"),
+                    val: Some(LpvmVal::reg("crc")),
+                    span: pt(f, 16, 5),
+                },
+            ])),
+            span: pt(f, 12, 3),
+        });
+
+        let mut right = ReactorDecl::new("RightBranch", pt(f, 20, 1));
+        right.outputs.push(PortDecl::new("out", int_ty.clone(), pt(f, 21, 3)));
+        right.reactions.push(ReactionDecl {
+            name: "run".into(),
+            priority: Priority::Stateless,
+            state_flow: None,
+            triggers: vec![TriggerBinding::startup(pt(f, 22, 10))],
+            sources: vec![],
+            effects: vec![EffectBinding::new(PortRef::local("out"), pt(f, 22, 25))],
+            actions: vec![],
+            body: ReactionBody::new(ReactionBlock::done(vec![
+                ReactionOp::PrimOp {
+                    op: "const_bytes".into(),
+                    inputs: vec![LpvmVal::Bytes(vec![1, 2, 3])],
+                    outputs: vec![TypedReg::new("pkt", bytes_ty)],
+                    span: pt(f, 23, 5),
+                },
+                ReactionOp::CallStepProc {
+                    callee: "score_bytes".into(),
+                    inputs: vec![LpvmVal::reg("pkt")],
+                    outputs: vec![TypedReg::new("sc", int_ty.clone())],
+                    span: pt(f, 24, 5),
+                },
+                ReactionOp::SetSharedPort {
+                    port: PortRef::local("out"),
+                    val: Some(LpvmVal::reg("sc")),
+                    span: pt(f, 25, 5),
+                },
+            ])),
+            span: pt(f, 22, 3),
+        });
+
+        let mut sink = ReactorDecl::new("Sink", pt(f, 30, 1));
+        sink.inputs.push(PortDecl::new("a", int_ty.clone(), pt(f, 31, 3)));
+        sink.inputs.push(PortDecl::new("b", int_ty.clone(), pt(f, 32, 3)));
+        sink.outputs.push(PortDecl::new("total", int_ty.clone(), pt(f, 33, 3)));
+        let maybe_int = laminar_reactor::maybe_type(&int_ty);
+        sink.reactions.push(ReactionDecl {
+            name: "emit".into(),
+            priority: Priority::Stateless,
+            state_flow: None,
+            triggers: vec![
+                TriggerBinding::port("xa", PortRef::local("a"), pt(f, 34, 10)),
+                TriggerBinding::port("xb", PortRef::local("b"), pt(f, 34, 20)),
+            ],
+            sources: vec![],
+            effects: vec![EffectBinding::new(PortRef::local("total"), pt(f, 34, 35))],
+            actions: vec![],
+            body: ReactionBody::new(ReactionBlock {
+                ops: vec![
+                    ReactionOp::InspectTag {
+                        sum_in: "xa".into(),
+                        tag_out: TypedReg::new("ta", int_ty.clone()),
+                        sum_out: TypedReg::new("xa_1", maybe_int.clone()),
+                        span: pt(f, 35, 5),
+                    },
+                    ReactionOp::InspectTag {
+                        sum_in: "xb".into(),
+                        tag_out: TypedReg::new("tb", int_ty.clone()),
+                        sum_out: TypedReg::new("xb_1", maybe_int),
+                        span: pt(f, 35, 5),
+                    },
+                ],
+                end: laminar_reactor::ReactionEnd::SwitchCmp {
+                    op: CmpOp::Eq,
+                    lhs: LpvmVal::reg("ta"),
+                    rhs: LpvmVal::IntLit(0),
+                    on_true: Box::new(ReactionBlock::done(vec![
+                        ReactionOp::UnpackInl {
+                            sum_in: "xa_1".into(),
+                            out: None,
+                            span: pt(f, 36, 5),
+                        },
+                    ])),
+                    on_false: Box::new(ReactionBlock {
+                        ops: vec![ReactionOp::UnpackInr {
+                            sum_in: "xa_1".into(),
+                            out: Some(TypedReg::new("va", int_ty.clone())),
+                            span: pt(f, 37, 5),
+                        }],
+                        end: laminar_reactor::ReactionEnd::SwitchCmp {
+                            op: CmpOp::Eq,
+                            lhs: LpvmVal::reg("tb"),
+                            rhs: LpvmVal::IntLit(0),
+                            on_true: Box::new(ReactionBlock::done(vec![
+                                ReactionOp::UnpackInl {
+                                    sum_in: "xb_1".into(),
+                                    out: None,
+                                    span: pt(f, 38, 5),
+                                },
+                            ])),
+                            on_false: Box::new(ReactionBlock::done(vec![
+                                ReactionOp::UnpackInr {
+                                    sum_in: "xb_1".into(),
+                                    out: Some(TypedReg::new("vb", int_ty.clone())),
+                                    span: pt(f, 39, 5),
+                                },
+                                ReactionOp::PrimOp {
+                                    op: "add_int".into(),
+                                    inputs: vec![LpvmVal::reg("va"), LpvmVal::reg("vb")],
+                                    outputs: vec![TypedReg::new("tot", int_ty.clone())],
+                                    span: pt(f, 40, 5),
+                                },
+                                ReactionOp::CallStepProc {
+                                    callee: "emit_summary".into(),
+                                    inputs: vec![LpvmVal::reg("tot")],
+                                    outputs: vec![],
+                                    span: pt(f, 41, 5),
+                                },
+                                ReactionOp::SetSharedPort {
+                                    port: PortRef::local("total"),
+                                    val: Some(LpvmVal::reg("tot")),
+                                    span: pt(f, 42, 5),
+                                },
+                            ])),
+                            span: pt(f, 38, 5),
+                        },
+                    }),
+                    span: pt(f, 36, 5),
+                },
+            }),
+            span: pt(f, 34, 3),
+        });
+
+        let mut root = ReactorDecl::new("HostPipe", pt(f, 50, 1));
+        root.outputs.push(PortDecl::new("total", int_ty, pt(f, 51, 3)));
+        root.children.push(ChildDecl::new("left", "LeftBranch", pt(f, 52, 3)));
+        root.children.push(ChildDecl::new("right", "RightBranch", pt(f, 53, 3)));
+        root.children.push(ChildDecl::new("sink", "Sink", pt(f, 54, 3)));
+        root.connections.push(Connection::new(
+            PortRef::child("left", "out"),
+            PortRef::child("sink", "a"),
+            pt(f, 55, 3),
+        ));
+        root.connections.push(Connection::new(
+            PortRef::child("right", "out"),
+            PortRef::child("sink", "b"),
+            pt(f, 56, 3),
+        ));
+        root.connections.push(Connection::new(
+            PortRef::child("sink", "total"),
+            PortRef::local("total"),
+            pt(f, 57, 3),
+        ));
+
+        let unit = ProgramUnit::from_flow(flow)
+            .with_reactors(ReactorModule::new(vec![left, right, sink, root], "HostPipe"))
+            .with_contract(
+                "crc32_buf",
+                ProcContracts {
+                    requires: vec![],
+                    ensures: vec![
+                        atom(CmpOp::Le, cst(0), var("result")),
+                        atom(CmpOp::Eq, meas("len", "out_1"), meas("len", "in_0")),
+                    ],
+                    decreases: None,
+                },
+            )
+            .with_contract(
+                "score_bytes",
+                ProcContracts {
+                    requires: vec![],
+                    ensures: vec![atom(CmpOp::Le, cst(0), var("result"))],
+                    decreases: None,
+                },
+            );
+
+        let artifact = compile_and_verify(&unit, &CompileOptions::new())
+            .expect("POS-03 HostPipe compiles and verifies");
+
+        let build_host = || {
+            let emitted: Arc<Mutex<Vec<i64>>> = Arc::new(Mutex::new(Vec::new()));
+            let mut host = HostRegistry::new();
+            host.register_sync_buf_lens_to_int(
+                "crc32_buf",
+                HostPurity::PureObserver {
+                    carrier_in: 0,
+                    carrier_out: 1,
+                },
+                |_ctx, buf| Ok(buf.as_slice().iter().map(|&w| w.abs()).sum()),
+            )
+            .unwrap();
+            host.register_sync_shared_bytes_to_int(
+                "score_bytes",
+                HostPurity::Pure,
+                |_ctx, pkt: SharedBytes| Ok((pkt.len() as i64) * 10),
+            )
+            .unwrap();
+            let em_cl = Arc::clone(&emitted);
+            host.register_sync_int_to_unit("emit_summary", move |_ctx, total| {
+                em_cl.lock().expect("unpoisoned").push(total);
+                Ok(())
+            })
+            .unwrap();
+            (host, emitted)
+        };
+
+        let (mut h1, em1) = build_host();
+        let mut s1 = ReactorSim::with_default_states(&artifact, DEFAULT_STEP_BUDGET).unwrap();
+        let tr1 = s1
+            .run_timed_with_host(vec![(Tag::ORIGIN, vec![])], &mut h1)
+            .unwrap();
+        assert_eq!(tr1.steps[0].root_outputs, vec![port_present(RtVal::Int(45))]);
+        assert_eq!(*em1.lock().unwrap(), vec![45]);
+
+        for threads in [2, 4] {
+            let (mut hn, emn) = build_host();
+            let mut sn = ReactorSim::with_default_states(&artifact, DEFAULT_STEP_BUDGET)
+                .unwrap()
+                .with_threads(threads)
+                .unwrap();
+            let trn = sn
+                .run_timed_with_host(vec![(Tag::ORIGIN, vec![])], &mut hn)
+                .unwrap();
+            assert_semantic_trace_eq(&tr1, &trn);
+            assert_eq!(*emn.lock().unwrap(), vec![45]);
+        }
+    }
+
+    #[test]
+    fn test_parallel_pos04_wide_70_chains_140_reactions_trace_equivalence() {
+        let f = "wide70.lam";
+        let int_ty = PlainType::int();
+
+        let mut stage0 = ReactorDecl::new("Stage0", pt(f, 1, 1));
+        stage0.outputs.push(PortDecl::new("out", int_ty.clone(), pt(f, 2, 3)));
+        stage0.reactions.push(ReactionDecl {
+            name: "s0".into(),
+            priority: Priority::Stateless,
+            state_flow: None,
+            triggers: vec![TriggerBinding::startup(pt(f, 3, 10))],
+            sources: vec![],
+            effects: vec![EffectBinding::new(PortRef::local("out"), pt(f, 3, 25))],
+            actions: vec![],
+            body: ReactionBody::new(ReactionBlock::done(vec![ReactionOp::SetSharedPort {
+                port: PortRef::local("out"),
+                val: Some(LpvmVal::IntLit(3)),
+                span: pt(f, 4, 5),
+            }])),
+            span: pt(f, 3, 3),
+        });
+
+        let mut stage1 = ReactorDecl::new("Stage1", pt(f, 6, 1));
+        stage1.state = Some(StateDecl::with_init("acc", int_ty.clone(), pt(f, 7, 3)));
+        stage1.inputs.push(PortDecl::new("inp", int_ty.clone(), pt(f, 8, 3)));
+        stage1.reactions.push(ReactionDecl {
+            name: "s1".into(),
+            priority: Priority::Ordered(1),
+            state_flow: Some(FlowType::invariant(int_ty.clone())),
+            triggers: vec![TriggerBinding::port("x", PortRef::local("inp"), pt(f, 9, 10))],
+            sources: vec![],
+            effects: vec![],
+            actions: vec![],
+            body: ReactionBody::with_state_in(
+                "acc_0",
+                ReactionBlock::done(vec![
+                    ReactionOp::PrimOp {
+                        op: "add_int".into(),
+                        inputs: vec![LpvmVal::reg("acc_0"), LpvmVal::reg("x")],
+                        outputs: vec![TypedReg::new("acc_1", int_ty)],
+                        span: pt(f, 10, 5),
+                    },
+                    ReactionOp::WriteState {
+                        val: LpvmVal::reg("acc_1"),
+                        span: pt(f, 10, 5),
+                    },
+                ]),
+            ),
+            span: pt(f, 9, 3),
+        });
+
+        let mut wide = ReactorDecl::new("Wide70", pt(f, 12, 1));
+        for i in 0..70 {
+            let a = format!("a_{i}");
+            let b = format!("b_{i}");
+            wide.children.push(ChildDecl::new(a.clone(), "Stage0", pt(f, 13, 3)));
+            wide.children.push(ChildDecl::new(b.clone(), "Stage1", pt(f, 14, 3)));
+            wide.connections.push(Connection::new(
+                PortRef::child(a, "out"),
+                PortRef::child(b, "inp"),
+                pt(f, 15, 3),
+            ));
+        }
+
+        let unit = ProgramUnit::from_reactors(ReactorModule::new(
+            vec![stage0, stage1, wide],
+            "Wide70",
+        ));
+        let artifact = compile_and_verify(&unit, &CompileOptions::without_horn_verify())
+            .expect("Wide70 compiles");
+        let plan = artifact.parallel_plan.as_ref().unwrap();
+        assert_eq!(plan.reactions.len(), 140);
+        assert_eq!(plan.num_chains, 70);
+
+        let mut s1 = ReactorSim::with_default_states(&artifact, 50_000).unwrap();
+        let tr1 = s1.run_timed(vec![(Tag::ORIGIN, vec![])]).unwrap();
+        assert_eq!(tr1.final_state.len(), 70);
+        assert!(tr1.final_state.iter().all(|v| *v == RtVal::Int(3)));
+
+        for threads in [2, 4, 8] {
+            let mut sn = ReactorSim::with_default_states(&artifact, 50_000)
+                .unwrap()
+                .with_threads(threads)
+                .unwrap();
+            let trn = sn.run_timed(vec![(Tag::ORIGIN, vec![])]).unwrap();
+            assert_semantic_trace_eq(&tr1, &trn);
+        }
+    }
+
+    #[test]
+    fn test_parallel_multi_tag_actions_multiwriter_and_shutdown_equivalence() {
+        use laminar_lpvm::HostRegistry;
+
+        let f = "multi_tag_par.lam";
+        let int_ty = PlainType::int();
+
+        // Worker reactor with logical action self-scheduling + multi-writer shared output port
+        // + regular shutdown reaction.
+        let mut w = ReactorDecl::new("Worker", pt(f, 1, 1));
+        w.state = Some(StateDecl::with_init("cnt", int_ty.clone(), pt(f, 2, 3)));
+        w.inputs.push(PortDecl::new("kick", int_ty.clone(), pt(f, 3, 3)));
+        w.outputs.push(PortDecl::new("out", int_ty.clone(), pt(f, 4, 3)));
+        w.actions.push(ActionDecl::logical(
+            "next",
+            int_ty.clone(),
+            pt(f, 5, 3),
+        ));
+        w.reactions.push(ReactionDecl {
+            name: "on_kick".into(),
+            priority: Priority::Ordered(1),
+            state_flow: Some(FlowType::invariant(int_ty.clone())),
+            triggers: vec![TriggerBinding::port("k", PortRef::local("kick"), pt(f, 6, 10))],
+            sources: vec![],
+            effects: vec![EffectBinding::new(PortRef::local("out"), pt(f, 6, 25))],
+            actions: vec![ActionCapBinding::new("next", pt(f, 6, 35))],
+            body: ReactionBody::with_state_in(
+                "cnt_0",
+                ReactionBlock::done(vec![
+                    ReactionOp::PrimOp {
+                        op: "add_int".into(),
+                        inputs: vec![LpvmVal::reg("cnt_0"), LpvmVal::reg("k")],
+                        outputs: vec![TypedReg::new("cnt_1", int_ty.clone())],
+                        span: pt(f, 7, 5),
+                    },
+                    ReactionOp::WriteState {
+                        val: LpvmVal::reg("cnt_1"),
+                        span: pt(f, 7, 5),
+                    },
+                    ReactionOp::SetSharedPort {
+                        port: PortRef::local("out"),
+                        val: Some(LpvmVal::reg("cnt_1")),
+                        span: pt(f, 8, 5),
+                    },
+                    ReactionOp::ScheduleAction {
+                        action: "next".into(),
+                        delay: LpvmVal::IntLit(5),
+                        payload: Some(LpvmVal::IntLit(10)),
+                        span: pt(f, 9, 5),
+                    },
+                ]),
+            ),
+            span: pt(f, 6, 3),
+        });
+        w.reactions.push(ReactionDecl {
+            name: "on_next".into(),
+            priority: Priority::Ordered(2),
+            state_flow: Some(FlowType::invariant(int_ty.clone())),
+            triggers: vec![TriggerBinding::action("v", "next", pt(f, 11, 10))],
+            sources: vec![],
+            effects: vec![EffectBinding::new(PortRef::local("out"), pt(f, 11, 25))],
+            actions: vec![],
+            body: ReactionBody::with_state_in(
+                "cnt_0",
+                ReactionBlock::done(vec![
+                    ReactionOp::PrimOp {
+                        op: "add_int".into(),
+                        inputs: vec![LpvmVal::reg("cnt_0"), LpvmVal::reg("v")],
+                        outputs: vec![TypedReg::new("cnt_1", int_ty.clone())],
+                        span: pt(f, 12, 5),
+                    },
+                    ReactionOp::WriteState {
+                        val: LpvmVal::reg("cnt_1"),
+                        span: pt(f, 12, 5),
+                    },
+                    ReactionOp::SetSharedPort {
+                        port: PortRef::local("out"),
+                        val: Some(LpvmVal::reg("cnt_1")),
+                        span: pt(f, 13, 5),
+                    },
+                ]),
+            ),
+            span: pt(f, 11, 3),
+        });
+        w.reactions.push(ReactionDecl {
+            name: "on_shutdown".into(),
+            priority: Priority::Ordered(3),
+            state_flow: Some(FlowType::invariant(int_ty.clone())),
+            triggers: vec![TriggerBinding::shutdown(pt(f, 15, 10))],
+            sources: vec![],
+            effects: vec![EffectBinding::new(PortRef::local("out"), pt(f, 15, 25))],
+            actions: vec![],
+            body: ReactionBody::with_state_in(
+                "cnt_0",
+                ReactionBlock::done(vec![
+                    ReactionOp::PrimOp {
+                        op: "add_int".into(),
+                        inputs: vec![LpvmVal::reg("cnt_0"), LpvmVal::IntLit(1000)],
+                        outputs: vec![TypedReg::new("cnt_1", int_ty.clone())],
+                        span: pt(f, 16, 5),
+                    },
+                    ReactionOp::WriteState {
+                        val: LpvmVal::reg("cnt_1"),
+                        span: pt(f, 16, 5),
+                    },
+                    ReactionOp::SetSharedPort {
+                        port: PortRef::local("out"),
+                        val: Some(LpvmVal::reg("cnt_1")),
+                        span: pt(f, 17, 5),
+                    },
+                ]),
+            ),
+            span: pt(f, 15, 3),
+        });
+
+        let mut root = ReactorDecl::new("DualWorker", pt(f, 20, 1));
+        root.inputs.push(PortDecl::new("in_a", int_ty.clone(), pt(f, 21, 3)));
+        root.inputs.push(PortDecl::new("in_b", int_ty.clone(), pt(f, 22, 3)));
+        root.outputs.push(PortDecl::new("out_a", int_ty.clone(), pt(f, 23, 3)));
+        root.outputs.push(PortDecl::new("out_b", int_ty, pt(f, 24, 3)));
+        root.children.push(ChildDecl::new("wa", "Worker", pt(f, 25, 3)));
+        root.children.push(ChildDecl::new("wb", "Worker", pt(f, 26, 3)));
+        root.connections.push(Connection::new(
+            PortRef::local("in_a"),
+            PortRef::child("wa", "kick"),
+            pt(f, 27, 3),
+        ));
+        root.connections.push(Connection::new(
+            PortRef::local("in_b"),
+            PortRef::child("wb", "kick"),
+            pt(f, 28, 3),
+        ));
+        root.connections.push(Connection::new(
+            PortRef::child("wa", "out"),
+            PortRef::local("out_a"),
+            pt(f, 29, 3),
+        ));
+        root.connections.push(Connection::new(
+            PortRef::child("wb", "out"),
+            PortRef::local("out_b"),
+            pt(f, 30, 3),
+        ));
+
+        let unit = ProgramUnit::from_reactors(ReactorModule::new(vec![w, root], "DualWorker"));
+        let artifact = compile_and_verify(&unit, &CompileOptions::new())
+            .expect("DualWorker compiles and verifies");
+
+        let run_for_threads = |threads: usize| {
+            let mut host = HostRegistry::empty();
+            let mut sim = ReactorSim::with_default_states(&artifact, DEFAULT_STEP_BUDGET)
+                .unwrap()
+                .with_threads(threads)
+                .unwrap();
+            let tr = sim
+                .run_timed_with_host(
+                    vec![
+                        (Tag::new(1, 0), vec![RtVal::Int(2), RtVal::Int(3)]),
+                        (Tag::new(10, 0), vec![RtVal::Int(4), port_absent()]),
+                    ],
+                    &mut host,
+                )
+                .unwrap();
+            let sd = sim
+                .shutdown_and_finalize(crate::ShutdownMode::DrainToQuiescence, &mut host)
+                .unwrap();
+            (tr, sd)
+        };
+
+        let (tr1, sd1) = run_for_threads(1);
+        assert_eq!(tr1.final_state, vec![RtVal::Int(26), RtVal::Int(13)]);
+        assert_eq!(sd1.shutdown_tag, Some(Tag::new(15, 1)));
+        assert_eq!(
+            sd1.steps_executed.last().unwrap().state_after,
+            vec![RtVal::Int(1026), RtVal::Int(1013)]
+        );
+
+        for threads in [2, 4] {
+            let (trn, sdn) = run_for_threads(threads);
+            assert_semantic_trace_eq(&tr1, &trn);
+            assert_eq!(sd1.shutdown_tag, sdn.shutdown_tag);
+            assert_eq!(
+                sd1.steps_executed.last().unwrap().state_after,
+                sdn.steps_executed.last().unwrap().state_after
+            );
+            assert_eq!(
+                sd1.steps_executed.last().unwrap().root_outputs,
+                sdn.steps_executed.last().unwrap().root_outputs
+            );
+        }
+    }
+
+    #[test]
+    fn test_parallel_neg01_local_fnmut_and_transitive_flow_helper_rejected() {
+        use laminar_lpvm::{HostRegistry, E_FFI_NOT_THREAD_SAFE};
+
+        let f = "neg01_local_host.lam";
+        let int_ty = PlainType::int();
+
+        // Reaction calls Flow helper `wrap_local` which transitively calls `local_op`.
+        let flow = FlowModule {
+            externs: vec![ExternProcDecl::plain(
+                "local_op",
+                vec![ProcParam::value("x", int_ty.clone(), pt(f, 1, 22))],
+                int_ty.clone(),
+                pt(f, 1, 1),
+            )],
+            procs: vec![FlowProcDecl::plain(
+                "wrap_local",
+                vec![ProcParam::value("x", int_ty.clone(), pt(f, 2, 17))],
+                int_ty.clone(),
+                Expr::call("local_op", vec![CallArg::Val(Expr::var("x", pt(f, 3, 12)))], pt(f, 3, 3)),
+                pt(f, 2, 1),
+            )],
+        };
+
+        let mut r = ReactorDecl::new("LocalUser", pt(f, 6, 1));
+        r.state = Some(StateDecl::with_init("v", int_ty.clone(), pt(f, 7, 3)));
+        r.reactions.push(ReactionDecl {
+            name: "run".into(),
+            priority: Priority::Ordered(1),
+            state_flow: Some(FlowType::invariant(int_ty.clone())),
+            triggers: vec![TriggerBinding::startup(pt(f, 8, 10))],
+            sources: vec![],
+            effects: vec![],
+            actions: vec![],
+            body: ReactionBody::with_state_in(
+                "v_0",
+                ReactionBlock::done(vec![
+                    ReactionOp::CallStepProc {
+                        callee: "wrap_local".into(),
+                        inputs: vec![LpvmVal::reg("v_0")],
+                        outputs: vec![TypedReg::new("v_1", int_ty)],
+                        span: pt(f, 9, 5),
+                    },
+                    ReactionOp::WriteState {
+                        val: LpvmVal::reg("v_1"),
+                        span: pt(f, 9, 5),
+                    },
+                ]),
+            ),
+            span: pt(f, 8, 3),
+        });
+
+        let unit = ProgramUnit::from_flow(flow)
+            .with_reactors(ReactorModule::new(vec![r], "LocalUser"));
+        let artifact = compile_and_verify(&unit, &CompileOptions::new()).unwrap();
+
+        // `!Sync` `Rc<Cell<...>>` `FnMut` callback: valid on `--threads 1`, rejected on `--threads 2`!
+        let cell = std::rc::Rc::new(std::cell::Cell::new(10i64));
+        let cell_cl = std::rc::Rc::clone(&cell);
+        let mut host = HostRegistry::new();
+        host.register_int_to_int("local_op", move |_ctx, x| {
+            cell_cl.set(cell_cl.get() + 1);
+            Ok(x + cell_cl.get())
+        })
+        .unwrap();
+
+        let mut sim1 = ReactorSim::with_default_states(&artifact, DEFAULT_STEP_BUDGET).unwrap();
+        let tr1 = sim1
+            .run_timed_with_host(vec![(Tag::ORIGIN, vec![])], &mut host)
+            .expect("--threads 1 must preserve !Sync FnMut host compatibility");
+        assert_eq!(tr1.final_state, vec![RtVal::Int(11)]);
+
+        let mut sim2 = ReactorSim::with_default_states(&artifact, DEFAULT_STEP_BUDGET)
+            .unwrap()
+            .with_threads(2)
+            .unwrap();
+        let err = sim2
+            .run_timed_with_host(vec![(Tag::ORIGIN, vec![])], &mut host)
+            .expect_err("NEG-01 must reject !Sync FnMut handler on threads >= 2");
+        match &err {
+            ReactorSimError::ParallelHostRejected { diagnostics } => {
+                assert_eq!(diagnostics.len(), 1);
+                assert_eq!(diagnostics[0].code, E_FFI_NOT_THREAD_SAFE);
+                assert!(diagnostics[0].violation.contains("local_op"));
+                assert!(diagnostics[0].violation.contains("run"));
+            }
+            other => panic!("expected ParallelHostRejected, got {other:?}"),
+        }
+        assert_eq!(sim2.last_tag(), None, "rejected before step 0");
+    }
+
+    #[test]
+    fn test_parallel_neg02_effect_race_and_neg03_invalid_threads() {
+        use laminar_lpvm::{HostPurity, HostRegistry};
+
+        let f = "effect_race.lam";
+        let int_ty = PlainType::int();
+
+        let flow = FlowModule {
+            externs: vec![ExternProcDecl::plain(
+                "record_audit_seq",
+                vec![ProcParam::value("seq", int_ty.clone(), pt(f, 1, 30))],
+                int_ty.clone(),
+                pt(f, 1, 1),
+            )],
+            procs: vec![],
+        };
+
+        let make_worker = |name: &str, arg: i64| {
+            let mut r = ReactorDecl::new(name, pt(f, 3, 1));
+            r.state = Some(StateDecl::with_init("last", int_ty.clone(), pt(f, 4, 3)));
+            r.reactions.push(ReactionDecl {
+                name: "run".into(),
+                priority: Priority::Ordered(1),
+                state_flow: Some(FlowType::invariant(int_ty.clone())),
+                triggers: vec![TriggerBinding::startup(pt(f, 5, 10))],
+                sources: vec![],
+                effects: vec![],
+                actions: vec![],
+                body: ReactionBody::with_state_in(
+                    "last_0",
+                    ReactionBlock::done(vec![
+                        ReactionOp::CallStepProc {
+                            callee: "record_audit_seq".into(),
+                            inputs: vec![LpvmVal::IntLit(arg)],
+                            outputs: vec![TypedReg::new("last_1", int_ty.clone())],
+                            span: pt(f, 6, 5),
+                        },
+                        ReactionOp::WriteState {
+                            val: LpvmVal::reg("last_1"),
+                            span: pt(f, 6, 5),
+                        },
+                    ]),
+                ),
+                span: pt(f, 5, 3),
+            });
+            r
+        };
+
+        let mut pair = ReactorDecl::new("RacyPair", pt(f, 10, 1));
+        pair.children.push(ChildDecl::new("a", "WorkerA", pt(f, 11, 3)));
+        pair.children.push(ChildDecl::new("b", "WorkerB", pt(f, 12, 3)));
+
+        let unit = ProgramUnit::from_flow(flow).with_reactors(ReactorModule::new(
+            vec![make_worker("WorkerA", 10), make_worker("WorkerB", 20), pair],
+            "RacyPair",
+        ));
+        let artifact = compile_and_verify(&unit, &CompileOptions::new()).unwrap();
+
+        // NEG-03: `with_threads(0)` and `with_threads(257)` -> `InvalidThreadCount` + `E-SCHED-INVALID-THREADS`.
+        for bad in [0usize, crate::MAX_SCHEDULER_THREADS + 1] {
+            let err = ReactorSim::with_default_states(&artifact, DEFAULT_STEP_BUDGET)
+                .unwrap()
+                .with_threads(bad)
+                .expect_err("invalid thread count must fail");
+            assert_eq!(
+                err,
+                ReactorSimError::InvalidThreadCount {
+                    requested: bad,
+                    max_supported: crate::MAX_SCHEDULER_THREADS,
+                }
+            );
+            let diag = err.to_diagnostic(pt(f, 1, 1)).expect("diagnostic rendered");
+            assert_eq!(diag.code, crate::E_SCHED_INVALID_THREADS);
+        }
+
+        // NEG-02: `EffectRoot` registered as `Sync` across incomparable `a.run || b.run` -> `E-FFI-PARALLEL-EFFECT-RACE`!
+        let mut racy_host = HostRegistry::new();
+        racy_host
+            .register_sync_int_to_int("record_audit_seq", HostPurity::EffectRoot, |_ctx, x| {
+                Ok(x + 1)
+            })
+            .unwrap();
+
+        let mut sim2 = ReactorSim::with_default_states(&artifact, DEFAULT_STEP_BUDGET)
+            .unwrap()
+            .with_threads(2)
+            .unwrap();
+        let err = sim2
+            .run_timed_with_host(vec![(Tag::ORIGIN, vec![])], &mut racy_host)
+            .expect_err("NEG-02 must reject concurrent EffectRoot calls");
+        match &err {
+            ReactorSimError::ParallelHostRejected { diagnostics } => {
+                assert_eq!(diagnostics.len(), 1);
+                assert_eq!(diagnostics[0].code, crate::E_FFI_PARALLEL_EFFECT_RACE);
+                assert!(diagnostics[0].violation.contains("a.run"));
+                assert!(diagnostics[0].violation.contains("b.run"));
+                assert!(diagnostics[0].violation.contains("record_audit_seq"));
+            }
+            other => panic!("expected ParallelHostRejected, got {other:?}"),
+        }
+        assert_eq!(sim2.last_tag(), None, "rejected before step 0");
+
+        // Opting explicitly into `HostPurity::Pure` permits concurrent execution with identical trace.
+        let mut pure_host = HostRegistry::new();
+        pure_host
+            .register_sync_int_to_int("record_audit_seq", HostPurity::Pure, |_ctx, x| Ok(x + 1))
+            .unwrap();
+        let mut sim_pure = ReactorSim::with_default_states(&artifact, DEFAULT_STEP_BUDGET)
+            .unwrap()
+            .with_threads(2)
+            .unwrap();
+        let tr = sim_pure
+            .run_timed_with_host(vec![(Tag::ORIGIN, vec![])], &mut pure_host)
+            .expect("Pure Sync callbacks run concurrently");
+        assert_eq!(tr.final_state, vec![RtVal::Int(11), RtVal::Int(21)]);
+    }
+
+    #[test]
+    fn test_parallel_neg04_deterministic_fault_precedence_and_atomic_non_commit() {
+        use std::time::Duration;
+
+        use laminar_lpvm::{ContractBlame, EvalError, HostPurity, HostRegistry, E_FFI_CONTRACT_VIOLATION};
+
+        let f = "parallel_fault_order.lam";
+        let int_ty = PlainType::int();
+
+        let flow = FlowModule {
+            externs: vec![ExternProcDecl::plain(
+                "compute_nonneg",
+                vec![ProcParam::value("x", int_ty.clone(), pt(f, 1, 28))],
+                int_ty.clone(),
+                pt(f, 1, 1),
+            )],
+            procs: vec![],
+        };
+
+        // Rank 0 (`first.run`): sleeps 25ms in `Pure` host callback and violates `ensures 0 <= result`.
+        let mut first = ReactorDecl::new("First", pt(f, 3, 1));
+        first.state = Some(StateDecl::with_init("v", int_ty.clone(), pt(f, 4, 3)));
+        first.reactions.push(ReactionDecl {
+            name: "run".into(),
+            priority: Priority::Ordered(1),
+            state_flow: Some(FlowType::invariant(int_ty.clone())),
+            triggers: vec![TriggerBinding::startup(pt(f, 5, 10))],
+            sources: vec![],
+            effects: vec![],
+            actions: vec![],
+            body: ReactionBody::with_state_in(
+                "v_0",
+                ReactionBlock::done(vec![
+                    ReactionOp::CallStepProc {
+                        callee: "compute_nonneg".into(),
+                        inputs: vec![LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("v_1", int_ty.clone())],
+                        span: pt(f, 6, 5),
+                    },
+                    ReactionOp::WriteState {
+                        val: LpvmVal::reg("v_1"),
+                        span: pt(f, 6, 5),
+                    },
+                ]),
+            ),
+            span: pt(f, 5, 3),
+        });
+
+        // Rank 1 (`second.run`): immediately hits `10 / 0` (`DivisionByZero`) on another worker!
+        let mut second = ReactorDecl::new("Second", pt(f, 10, 1));
+        second.state = Some(StateDecl::with_init("v", int_ty.clone(), pt(f, 11, 3)));
+        second.reactions.push(ReactionDecl {
+            name: "run".into(),
+            priority: Priority::Ordered(1),
+            state_flow: Some(FlowType::invariant(int_ty.clone())),
+            triggers: vec![TriggerBinding::startup(pt(f, 12, 10))],
+            sources: vec![],
+            effects: vec![],
+            actions: vec![],
+            body: ReactionBody::with_state_in(
+                "v_0",
+                ReactionBlock::done(vec![
+                    ReactionOp::PrimOp {
+                        op: "div_int".into(),
+                        inputs: vec![LpvmVal::IntLit(10), LpvmVal::IntLit(0)],
+                        outputs: vec![TypedReg::new("v_1", int_ty.clone())],
+                        span: pt(f, 13, 5),
+                    },
+                    ReactionOp::WriteState {
+                        val: LpvmVal::reg("v_1"),
+                        span: pt(f, 13, 5),
+                    },
+                ]),
+            ),
+            span: pt(f, 12, 3),
+        });
+
+        // Rank 2 (`third.run`): updates state and schedules a future action (must NOT commit on fault!).
+        let mut third = ReactorDecl::new("Third", pt(f, 17, 1));
+        third.state = Some(StateDecl::with_init("v", int_ty.clone(), pt(f, 18, 3)));
+        third.actions.push(ActionDecl::logical(
+            "later",
+            int_ty.clone(),
+            pt(f, 19, 3),
+        ));
+        third.reactions.push(ReactionDecl {
+            name: "run".into(),
+            priority: Priority::Ordered(1),
+            state_flow: Some(FlowType::invariant(int_ty.clone())),
+            triggers: vec![TriggerBinding::startup(pt(f, 20, 10))],
+            sources: vec![],
+            effects: vec![],
+            actions: vec![ActionCapBinding::new("later", pt(f, 20, 25))],
+            body: ReactionBody::with_state_in(
+                "v_0",
+                ReactionBlock::done(vec![
+                    ReactionOp::PrimOp {
+                        op: "add_int".into(),
+                        inputs: vec![LpvmVal::reg("v_0"), LpvmVal::IntLit(99)],
+                        outputs: vec![TypedReg::new("v_1", int_ty)],
+                        span: pt(f, 21, 5),
+                    },
+                    ReactionOp::WriteState {
+                        val: LpvmVal::reg("v_1"),
+                        span: pt(f, 21, 5),
+                    },
+                    ReactionOp::ScheduleAction {
+                        action: "later".into(),
+                        delay: LpvmVal::IntLit(5),
+                        payload: Some(LpvmVal::IntLit(77)),
+                        span: pt(f, 22, 5),
+                    },
+                ]),
+            ),
+            span: pt(f, 20, 3),
+        });
+
+        let mut root = ReactorDecl::new("FaultOrder", pt(f, 25, 1));
+        root.children.push(ChildDecl::new("first", "First", pt(f, 26, 3)));
+        root.children.push(ChildDecl::new("second", "Second", pt(f, 27, 3)));
+        root.children.push(ChildDecl::new("third", "Third", pt(f, 28, 3)));
+
+        let unit = ProgramUnit::from_flow(flow)
+            .with_reactors(ReactorModule::new(vec![first, second, third, root], "FaultOrder"))
+            .with_contract(
+                "compute_nonneg",
+                ProcContracts {
+                    requires: vec![],
+                    ensures: vec![atom(CmpOp::Le, cst(0), var("result"))],
+                    decreases: None,
+                },
+            );
+        // Disable Horn verify so `10 / 0` in `second.run` reaches runtime evaluation.
+        let artifact = compile_and_verify(&unit, &CompileOptions::without_horn_verify()).unwrap();
+
+        let make_host = || {
+            let mut host = HostRegistry::new();
+            host.register_sync_int_to_int("compute_nonneg", HostPurity::Pure, |_ctx, _x| {
+                std::thread::sleep(Duration::from_millis(25));
+                Ok(-5)
+            })
+            .unwrap();
+            host
+        };
+
+        for threads in [1, 2, 4] {
+            let mut host = make_host();
+            let mut sim = ReactorSim::with_default_states(&artifact, DEFAULT_STEP_BUDGET)
+                .unwrap()
+                .with_threads(threads)
+                .unwrap();
+            let err = sim
+                .run_timed_with_host(vec![(Tag::ORIGIN, vec![])], &mut host)
+                .expect_err("NEG-04 must deterministically report rank-0 contract violation");
+            match &err {
+                ReactorSimError::Eval {
+                    tag,
+                    source: EvalError::HostContractViolation(v),
+                } => {
+                    assert_eq!(*tag, Tag::ORIGIN);
+                    assert_eq!(v.extern_name, "compute_nonneg");
+                    assert_eq!(v.blame, ContractBlame::Host);
+                    assert_eq!((v.lhs_val, v.rhs_val), (0, -5));
+                }
+                other => panic!(
+                    "threads={threads}: expected rank-0 HostContractViolation, got {other:?}"
+                ),
+            }
+            let diag = err.to_diagnostic(pt(f, 1, 1)).unwrap();
+            assert_eq!(diag.code, E_FFI_CONTRACT_VIOLATION);
+
+            // Atomic non-commit: last_tag, cached_state, and event_queue remain untouched!
+            assert_eq!(sim.last_tag(), None);
+            assert_eq!(sim.state(), &[RtVal::Int(0), RtVal::Int(0), RtVal::Int(0)]);
+            assert!(sim.event_queue().is_empty());
         }
     }
 }

@@ -14,7 +14,8 @@ use laminar_core::{
 
 use crate::host::{
     extract_capabilities, invoke_host_checked, ContractBlame, ContractCheckMode,
-    HostLinearityViolation, HostRegistry, ResTag, E_FFI_CONTRACT_VIOLATION, E_FFI_TYPE_MISMATCH,
+    HostLinearityViolation, HostRegistry, HostTarget, ParallelHostView, ResTag,
+    E_FFI_CONTRACT_VIOLATION, E_FFI_TYPE_MISMATCH,
 };
 use crate::prim::{is_builtin_prim, is_handle_resource, list_elem_type, zipper_elem_type};
 
@@ -291,18 +292,48 @@ pub struct ExecTrace {
     pub closed_handles: Vec<u64>,
 }
 
+/// High-bit sentinel marking tag-local worker capability IDs (`specs/013` §4.1).
+pub const LANE_ID_FLAG: u64 = 1u64 << 63;
+
+/// Maximum reaction lane ID representable in the 31-bit lane field (`0..=2^31 - 1`).
+pub const MAX_LANE_ID: u64 = (1u64 << 31) - 1;
+
+/// Per-reaction execution delta extracted from a worker-local [`ExecState`] for
+/// deterministic canonical tag commit (`specs/013-parallel-reactor-scheduler.md` §4.1).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LaneLedgerDelta {
+    /// Total goal/guard steps executed by this reaction.
+    pub steps: usize,
+    /// Ordered branch records emitted during this reaction.
+    pub branches: Vec<BranchRecord>,
+    /// Ordered sequence of `(ResTag, tmp_id)` capabilities minted in this lane.
+    pub minted_order: Vec<(ResTag, u64)>,
+    /// Buffer IDs frozen via `freeze_buf` (or host `ctx.freeze_buf`) in this lane.
+    pub frozen_bufs: BTreeSet<u64>,
+    /// Buffer IDs freed via destructive consumers in this lane.
+    pub freed_bufs: BTreeSet<u64>,
+    /// Handle IDs closed in this lane.
+    pub closed_handles: BTreeSet<u64>,
+    /// Receipt IDs consumed in this lane.
+    pub consumed_receipts: BTreeSet<u64>,
+}
+
 /// Dynamic runtime state and linear resource sanity oracle across an `LPVM_L` invocation.
 #[derive(Clone, Debug)]
 pub struct ExecState {
     steps: usize,
     step_budget: usize,
     next_resource_id: u64,
+    lane: Option<(u64, u32)>,
+    lane_overflow: bool,
+    minted_order: Vec<(ResTag, u64)>,
     live_bufs: BTreeSet<u64>,
     frozen_bufs: BTreeSet<u64>,
     freed_bufs: BTreeSet<u64>,
     live_handles: BTreeSet<u64>,
     closed_handles: BTreeSet<u64>,
     live_receipts: BTreeSet<u64>,
+    consumed_receipts: BTreeSet<u64>,
     branches: Vec<BranchRecord>,
 }
 
@@ -313,17 +344,145 @@ impl ExecState {
             steps: 0,
             step_budget,
             next_resource_id: 1,
+            lane: None,
+            lane_overflow: false,
+            minted_order: Vec::new(),
             live_bufs: BTreeSet::new(),
             frozen_bufs: BTreeSet::new(),
             freed_bufs: BTreeSet::new(),
             live_handles: BTreeSet::new(),
             closed_handles: BTreeSet::new(),
             live_receipts: BTreeSet::new(),
+            consumed_receipts: BTreeSet::new(),
             branches: Vec::new(),
         }
     }
 
+    /// Creates a worker-local [`ExecState`] allocating disjoint tag-local capability IDs
+    /// `tmp_id(lane_id, k) = (1 << 63) | (lane_id << 32) | k` (`k = 1, 2, ...`,
+    /// `specs/013-parallel-reactor-scheduler.md` §4.1).
+    pub fn new_for_lane(step_budget: usize, lane_id: u64) -> Result<Self, EvalError> {
+        if lane_id > MAX_LANE_ID {
+            return Err(EvalError::StepBudgetExceeded {
+                budget: step_budget,
+            });
+        }
+        Ok(Self {
+            steps: 0,
+            step_budget,
+            next_resource_id: 1,
+            lane: Some((lane_id, 1)),
+            lane_overflow: false,
+            minted_order: Vec::new(),
+            live_bufs: BTreeSet::new(),
+            frozen_bufs: BTreeSet::new(),
+            freed_bufs: BTreeSet::new(),
+            live_handles: BTreeSet::new(),
+            closed_handles: BTreeSet::new(),
+            live_receipts: BTreeSet::new(),
+            consumed_receipts: BTreeSet::new(),
+            branches: Vec::new(),
+        })
+    }
+
+    /// Returns the number of goal/guard steps charged in the current step window.
+    pub const fn steps(&self) -> usize {
+        self.steps
+    }
+
+    /// Seeds all linear capabilities nested in `val` as live entry capabilities in `self`.
+    pub fn seed_entry_val(&mut self, val: &RtVal) -> Result<(), EvalError> {
+        self.register_entry_val(val)
+    }
+
+    /// Ensures future canonical IDs minted by `self` stay strictly above any resource ID
+    /// nested in `val` (without changing `live_*` membership).
+    pub fn observe_rtval_ids(&mut self, val: &RtVal) {
+        self.observe_nested_ids(val);
+    }
+
+    /// Ensures future canonical IDs minted by `self` stay strictly above `id`.
+    pub fn observe_canonical_id(&mut self, id: u64) {
+        self.observe_id(id);
+    }
+
+    /// Extracts the [`LaneLedgerDelta`] accumulated by a parallel worker lane.
+    pub fn take_lane_delta(&mut self) -> LaneLedgerDelta {
+        LaneLedgerDelta {
+            steps: self.steps,
+            branches: std::mem::take(&mut self.branches),
+            minted_order: std::mem::take(&mut self.minted_order),
+            frozen_bufs: std::mem::take(&mut self.frozen_bufs),
+            freed_bufs: std::mem::take(&mut self.freed_bufs),
+            closed_handles: std::mem::take(&mut self.closed_handles),
+            consumed_receipts: std::mem::take(&mut self.consumed_receipts),
+        }
+    }
+
+    /// Pass 1 of canonical tag commit: allocates deterministic canonical IDs for every
+    /// `(res_tag, tmp_id)` minted in `delta` in exact `regular_order`, populating `remap`
+    /// and registering them as live in `self` (`specs/013` §4.1).
+    pub fn allocate_canonical_ids_for_delta(
+        &mut self,
+        delta: &LaneLedgerDelta,
+        remap: &mut BTreeMap<u64, u64>,
+    ) {
+        for &(res_tag, tmp_id) in &delta.minted_order {
+            let canon = self.fresh_id();
+            remap.insert(tmp_id, canon);
+            match res_tag {
+                ResTag::Buf => {
+                    self.live_bufs.insert(canon);
+                }
+                ResTag::Handle => {
+                    self.live_handles.insert(canon);
+                }
+                ResTag::Receipt => {
+                    self.live_receipts.insert(canon);
+                }
+            }
+        }
+    }
+
+    /// Pass 2 of canonical tag commit: applies remapped finalizations, step count, and
+    /// branch records from `delta` into `self` (`specs/013` §4.1).
+    pub fn apply_remapped_delta(&mut self, delta: LaneLedgerDelta, remap: &BTreeMap<u64, u64>) {
+        self.steps += delta.steps;
+        self.branches.extend(delta.branches);
+        for id in delta.frozen_bufs {
+            let cid = remap.get(&id).copied().unwrap_or(id);
+            self.live_bufs.remove(&cid);
+            self.frozen_bufs.insert(cid);
+        }
+        for id in delta.freed_bufs {
+            let cid = remap.get(&id).copied().unwrap_or(id);
+            self.live_bufs.remove(&cid);
+            self.freed_bufs.insert(cid);
+        }
+        for id in delta.closed_handles {
+            let cid = remap.get(&id).copied().unwrap_or(id);
+            self.live_handles.remove(&cid);
+            self.closed_handles.insert(cid);
+        }
+        for id in delta.consumed_receipts {
+            let cid = remap.get(&id).copied().unwrap_or(id);
+            self.live_receipts.remove(&cid);
+            self.consumed_receipts.insert(cid);
+        }
+    }
+
+    fn check_lane_overflow(&self) -> Result<(), EvalError> {
+        if self.lane_overflow {
+            Err(EvalError::StepBudgetExceeded {
+                budget: self.step_budget,
+            })
+        } else {
+            Ok(())
+        }
+    }
+
     fn charge_step(&mut self) -> Result<(), EvalError> {
+        self.check_lane_overflow()?;
         self.steps += 1;
         if self.steps > self.step_budget {
             Err(EvalError::StepBudgetExceeded {
@@ -340,8 +499,23 @@ impl ExecState {
         id
     }
 
+    fn mint_id_for_tag(&mut self, tag: ResTag) -> u64 {
+        if let Some((lane_id, ref mut seq)) = self.lane {
+            if *seq == u32::MAX {
+                self.lane_overflow = true;
+            }
+            let k = u64::from(*seq);
+            *seq = seq.saturating_add(1);
+            let tmp = LANE_ID_FLAG | (lane_id << 32) | k;
+            self.minted_order.push((tag, tmp));
+            tmp
+        } else {
+            self.fresh_id()
+        }
+    }
+
     fn observe_id(&mut self, id: u64) {
-        if id >= self.next_resource_id {
+        if (id & LANE_ID_FLAG) == 0 && id >= self.next_resource_id {
             self.next_resource_id = id + 1;
         }
     }
@@ -505,19 +679,19 @@ impl ExecState {
     }
 
     pub(crate) fn mint_buf_id(&mut self) -> u64 {
-        let id = self.fresh_id();
+        let id = self.mint_id_for_tag(ResTag::Buf);
         self.live_bufs.insert(id);
         id
     }
 
     pub(crate) fn mint_handle_id(&mut self) -> u64 {
-        let id = self.fresh_id();
+        let id = self.mint_id_for_tag(ResTag::Handle);
         self.live_handles.insert(id);
         id
     }
 
     pub(crate) fn mint_receipt_id(&mut self) -> u64 {
-        let id = self.fresh_id();
+        let id = self.mint_id_for_tag(ResTag::Receipt);
         self.live_receipts.insert(id);
         id
     }
@@ -540,6 +714,7 @@ impl ExecState {
                 detail: format!("receipt #{id} is not tracked as live"),
             });
         }
+        self.consumed_receipts.insert(id);
         Ok(())
     }
 
@@ -1129,6 +1304,61 @@ pub fn eval_proc_with_host_contracts(
     Ok((outputs, state.into_trace()))
 }
 
+/// Recursively remaps tag-local lane capability IDs inside `val` to canonical IDs
+/// according to `remap` (`specs/013-parallel-reactor-scheduler.md` §4.1).
+pub fn remap_rtval_ids(val: &mut RtVal, remap: &BTreeMap<u64, u64>) {
+    if remap.is_empty() {
+        return;
+    }
+    match val {
+        RtVal::Buf { id, .. } | RtVal::Handle { id, .. } => {
+            if let Some(&canon) = remap.get(id) {
+                *id = canon;
+            }
+        }
+        RtVal::Receipt { id, handle_id, .. } => {
+            if let Some(&canon) = remap.get(id) {
+                *id = canon;
+            }
+            if let Some(&canon_h) = remap.get(handle_id) {
+                *handle_id = canon_h;
+            }
+        }
+        RtVal::Pair(lhs, rhs) => {
+            remap_rtval_ids(lhs, remap);
+            remap_rtval_ids(rhs, remap);
+        }
+        RtVal::Inl(Some(inner)) | RtVal::Inr(Some(inner)) | RtVal::Shared(inner) => {
+            remap_rtval_ids(inner, remap);
+        }
+        RtVal::List(items) => {
+            for item in items {
+                remap_rtval_ids(item, remap);
+            }
+        }
+        RtVal::Zipper(zip) => remap_zip_ids(zip, remap),
+        RtVal::Int(_)
+        | RtVal::Bool(_)
+        | RtVal::Bytes(_)
+        | RtVal::Inl(None)
+        | RtVal::Inr(None) => {}
+    }
+}
+
+fn remap_zip_ids(zip: &mut ZipVal, remap: &BTreeMap<u64, u64>) {
+    match zip {
+        ZipVal::Here { tail } => {
+            for item in tail {
+                remap_rtval_ids(item, remap);
+            }
+        }
+        ZipVal::Next { head, rest } => {
+            remap_rtval_ids(head, remap);
+            remap_zip_ids(rest, remap);
+        }
+    }
+}
+
 /// Evaluates `entry_name(args)` against an existing [`ExecState`] (registering any
 /// newly supplied linear IDs not already live in `state`), enabling persistent
 /// multi-tag reactor execution across shared resource ledgers.
@@ -1139,7 +1369,15 @@ pub fn eval_proc_in_state(
     state: &mut ExecState,
     host: Option<&mut HostRegistry>,
 ) -> Result<Vec<RtVal>, EvalError> {
-    eval_proc_in_state_inner(module, entry_name, args, state, host, None, None)
+    eval_proc_in_state_inner(
+        module,
+        entry_name,
+        args,
+        state,
+        host.map(HostTarget::Mut),
+        None,
+        None,
+    )
 }
 
 /// Evaluates `entry_name(args)` against an existing [`ExecState`] with explicit Layer-3
@@ -1158,7 +1396,30 @@ pub fn eval_proc_in_state_with_contracts(
         entry_name,
         args,
         state,
-        host,
+        host.map(HostTarget::Mut),
+        Some(extern_contracts),
+        Some(mode),
+    )
+}
+
+/// Evaluates `entry_name(args)` against a worker-local [`ExecState`] using an immutable,
+/// `Send + Sync` [`ParallelHostView`] with full Layer-1/2/3 boundary monitoring
+/// (`specs/013-parallel-reactor-scheduler.md` §2.3 & §3.1).
+pub fn eval_proc_in_state_with_parallel_host(
+    module: &LpvmModule,
+    entry_name: &str,
+    args: Vec<RtVal>,
+    state: &mut ExecState,
+    host: Option<&ParallelHostView>,
+    extern_contracts: &BTreeMap<String, ProcContracts>,
+    mode: ContractCheckMode,
+) -> Result<Vec<RtVal>, EvalError> {
+    eval_proc_in_state_inner(
+        module,
+        entry_name,
+        args,
+        state,
+        host.map(HostTarget::Shared),
         Some(extern_contracts),
         Some(mode),
     )
@@ -1169,7 +1430,7 @@ fn eval_proc_in_state_inner(
     entry_name: &str,
     args: Vec<RtVal>,
     state: &mut ExecState,
-    mut host: Option<&mut HostRegistry>,
+    mut host: Option<HostTarget<'_>>,
     override_contracts: Option<&BTreeMap<String, ProcContracts>>,
     override_mode: Option<ContractCheckMode>,
 ) -> Result<Vec<RtVal>, EvalError> {
@@ -1195,7 +1456,7 @@ fn eval_proc_in_state_inner(
         });
     }
 
-    exec_call(
+    let res = exec_call(
         entry_proc,
         args,
         &proc_table,
@@ -1203,90 +1464,136 @@ fn eval_proc_in_state_inner(
         &mut host,
         override_contracts,
         override_mode,
-    )
+    )?;
+    state.check_lane_overflow()?;
+    Ok(res)
 }
 
-fn exec_call(
-    proc_ir: &LpvmProc,
-    args: Vec<RtVal>,
-    proc_table: &HashMap<&str, &LpvmProc>,
+fn exec_call<'a>(
+    mut proc_ir: &'a LpvmProc,
+    mut args: Vec<RtVal>,
+    proc_table: &HashMap<&str, &'a LpvmProc>,
     state: &mut ExecState,
-    host: &mut Option<&mut HostRegistry>,
+    host: &mut Option<HostTarget<'_>>,
     override_contracts: Option<&BTreeMap<String, ProcContracts>>,
     override_mode: Option<ContractCheckMode>,
 ) -> Result<Vec<RtVal>, EvalError> {
-    if args.len() != proc_ir.inputs.len() {
-        return Err(EvalError::ArityMismatch {
-            target: proc_ir.name.clone(),
-            expected_in: proc_ir.inputs.len(),
-            actual_in: args.len(),
-            expected_out: proc_ir.outputs.len(),
-            actual_out: proc_ir.outputs.len(),
-        });
-    }
-
-    let mut frame = Frame::new(&proc_ir.name, proc_ir.inputs.len() + 8);
-    for (inp_reg, arg_val) in proc_ir.inputs.iter().zip(args) {
-        frame.bind(inp_reg, arg_val)?;
-    }
-
-    // Walk down the factored guard tree without backtracking (`T02`).
-    let mut curr_body: &LpvmBody = &proc_ir.body;
-    loop {
-        for goal in &curr_body.goals {
-            state.charge_step()?;
-            exec_goal(
-                goal,
-                &mut frame,
-                proc_table,
-                state,
-                host,
-                override_contracts,
-                override_mode,
-            )?;
-        }
-
-        match &curr_body.end {
-            LpvmEnd::Done => break,
-            LpvmEnd::SwitchCmp {
-                op,
-                lhs,
-                rhs,
-                on_true,
-                on_false,
-            } => {
-                state.charge_step()?;
-                let (l_num, r_num) = eval_matching_scalars(&frame, lhs, rhs)?;
-                let taken = op.eval_i64(l_num, r_num);
-                state.branches.push(BranchRecord {
-                    proc_name: proc_ir.name.clone(),
-                    op: *op,
-                    lhs: l_num,
-                    rhs: r_num,
-                    taken,
-                });
-                curr_body = if taken { on_true } else { on_false };
-            }
-        }
-    }
-
-    let mut results = Vec::with_capacity(proc_ir.outputs.len());
-    for out_reg in &proc_ir.outputs {
-        let val = frame.consume_reg(&out_reg.name)?;
-        if !val_matches_type(&val, &out_reg.ty) {
-            return Err(EvalError::TypeMismatch {
-                proc_name: proc_ir.name.clone(),
-                detail: format!(
-                    "head output `{}` expects `{}`, got `{:?}`",
-                    out_reg.name, out_reg.ty, val
-                ),
+    'tco: loop {
+        if args.len() != proc_ir.inputs.len() {
+            return Err(EvalError::ArityMismatch {
+                target: proc_ir.name.clone(),
+                expected_in: proc_ir.inputs.len(),
+                actual_in: args.len(),
+                expected_out: proc_ir.outputs.len(),
+                actual_out: proc_ir.outputs.len(),
             });
         }
-        results.push(val);
-    }
 
-    frame.verify_no_linear_leaks()?;
-    Ok(results)
+        let mut frame = Frame::new(&proc_ir.name, proc_ir.inputs.len() + 8);
+        for (inp_reg, arg_val) in proc_ir.inputs.iter().zip(args) {
+            frame.bind(inp_reg, arg_val)?;
+        }
+
+        // Walk down the factored guard tree without backtracking (`T02`).
+        let mut curr_body: &LpvmBody = &proc_ir.body;
+        loop {
+            let num_goals = curr_body.goals.len();
+            for (goal_idx, goal) in curr_body.goals.iter().enumerate() {
+                state.charge_step()?;
+                // Tail-call loop optimization for `Done`-leaf procedure calls returning
+                // directly into `proc_ir.outputs` (keeps deep `join_1 -> ... -> join_N`
+                // chains and tail-recursive loops strictly `O(1)` Rust stack depth).
+                if goal_idx + 1 == num_goals && matches!(curr_body.end, LpvmEnd::Done) {
+                    if let LpvmGoal::Call {
+                        callee,
+                        inputs,
+                        outputs,
+                    } = goal
+                    {
+                        if outputs == &proc_ir.outputs {
+                            if let Some(&callee_proc) = proc_table.get(callee.as_str()) {
+                                let can_tco = inputs.len() == callee_proc.inputs.len()
+                                    && outputs.len() == callee_proc.outputs.len()
+                                    && callee_proc
+                                        .outputs
+                                        .iter()
+                                        .zip(&proc_ir.outputs)
+                                        .all(|(c_out, p_out)| c_out.ty == p_out.ty)
+                                    && outputs.iter().all(|r| {
+                                        !r.ty.is_unit_erased()
+                                            && !frame.slots.contains_key(&r.name)
+                                    })
+                                    && {
+                                        let mut seen_out = BTreeSet::new();
+                                        outputs.iter().all(|r| seen_out.insert(r.name.as_str()))
+                                    };
+                                if can_tco {
+                                    let mut call_args = Vec::with_capacity(inputs.len());
+                                    for inp in inputs {
+                                        call_args.push(frame.eval_val(inp)?);
+                                    }
+                                    frame.verify_no_linear_leaks()?;
+                                    proc_ir = callee_proc;
+                                    args = call_args;
+                                    continue 'tco;
+                                }
+                            }
+                        }
+                    }
+                }
+                exec_goal(
+                    goal,
+                    &mut frame,
+                    proc_table,
+                    state,
+                    host,
+                    override_contracts,
+                    override_mode,
+                )?;
+            }
+
+            match &curr_body.end {
+                LpvmEnd::Done => break,
+                LpvmEnd::SwitchCmp {
+                    op,
+                    lhs,
+                    rhs,
+                    on_true,
+                    on_false,
+                } => {
+                    state.charge_step()?;
+                    let (l_num, r_num) = eval_matching_scalars(&frame, lhs, rhs)?;
+                    let taken = op.eval_i64(l_num, r_num);
+                    state.branches.push(BranchRecord {
+                        proc_name: proc_ir.name.clone(),
+                        op: *op,
+                        lhs: l_num,
+                        rhs: r_num,
+                        taken,
+                    });
+                    curr_body = if taken { on_true } else { on_false };
+                }
+            }
+        }
+
+        let mut results = Vec::with_capacity(proc_ir.outputs.len());
+        for out_reg in &proc_ir.outputs {
+            let val = frame.consume_reg(&out_reg.name)?;
+            if !val_matches_type(&val, &out_reg.ty) {
+                return Err(EvalError::TypeMismatch {
+                    proc_name: proc_ir.name.clone(),
+                    detail: format!(
+                        "head output `{}` expects `{}`, got `{:?}`",
+                        out_reg.name, out_reg.ty, val
+                    ),
+                });
+            }
+            results.push(val);
+        }
+
+        frame.verify_no_linear_leaks()?;
+        return Ok(results);
+    }
 }
 
 fn exec_goal(
@@ -1294,7 +1601,7 @@ fn exec_goal(
     frame: &mut Frame,
     proc_table: &HashMap<&str, &LpvmProc>,
     state: &mut ExecState,
-    host: &mut Option<&mut HostRegistry>,
+    host: &mut Option<HostTarget<'_>>,
     override_contracts: Option<&BTreeMap<String, ProcContracts>>,
     override_mode: Option<ContractCheckMode>,
 ) -> Result<(), EvalError> {
@@ -1306,7 +1613,7 @@ fn exec_goal(
         } => {
             if is_builtin_prim(op) {
                 exec_prim(op, inputs, outputs, frame, state)
-            } else if let Some(h) = host.as_deref_mut() {
+            } else if let Some(h) = host.as_mut() {
                 let mut call_args = Vec::with_capacity(inputs.len());
                 for inp in inputs {
                     call_args.push(frame.eval_val(inp)?);
@@ -1367,7 +1674,7 @@ fn exec_goal(
                 Ok(())
             } else if is_builtin_prim(callee) {
                 exec_prim(callee, inputs, outputs, frame, state)
-            } else if let Some(h) = host.as_deref_mut() {
+            } else if let Some(h) = host.as_mut() {
                 if h.contains(callee) {
                     if outputs.len()
                         != h.sig(callee)
@@ -1704,8 +2011,7 @@ fn exec_prim(
             } else {
                 Vec::new()
             };
-            let id = state.fresh_id();
-            state.live_bufs.insert(id);
+            let id = state.mint_buf_id();
             frame.bind(&outputs[0], RtVal::Buf { id, data })
         }
         "len_buf" => {
@@ -1792,8 +2098,7 @@ fn exec_prim(
             let (handle_id, label) = eval_handle(frame, &inputs[0], op)?;
             state.close_handle_id(handle_id)?;
             if let Some(out_reg) = outputs.first() {
-                let receipt_id = state.fresh_id();
-                state.live_receipts.insert(receipt_id);
+                let receipt_id = state.mint_receipt_id();
                 frame.bind(
                     out_reg,
                     RtVal::Receipt {

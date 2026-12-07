@@ -562,6 +562,7 @@ struct TagLowerer<'a> {
     uses_shutdown_trig: bool,
     /// Generated `LpvmProc`s (`react_*`, `step_tag_*`, `join_*`).
     procs: Vec<LpvmProc>,
+    used_join_names: BTreeSet<String>,
     fresh_counter: usize,
 }
 
@@ -658,6 +659,7 @@ impl<'a> TagLowerer<'a> {
             uses_startup_trig,
             uses_shutdown_trig,
             procs: Vec::new(),
+            used_join_names: BTreeSet::new(),
             fresh_counter: 0,
         }
     }
@@ -683,7 +685,7 @@ impl<'a> TagLowerer<'a> {
         }
     }
 
-    fn join_proc_name(&self, stage_idx: usize) -> String {
+    fn join_proc_name(&mut self, stage_idx: usize) -> String {
         let rid = self.regular_order[stage_idx];
         let r = &self.hierarchy.reactions[rid.0];
         let inst = &self.hierarchy.instances[r.owner.0];
@@ -693,15 +695,15 @@ impl<'a> TagLowerer<'a> {
             sanitize_ident(&r.decl.name)
         };
         let candidate = format!("join_{}", suffix);
-        let collides = self
-            .procs
-            .iter()
-            .any(|p| p.name == candidate);
-        if collides {
+        let collides = self.used_join_names.contains(&candidate)
+            || self.procs.iter().any(|p| p.name == candidate);
+        let chosen = if collides {
             format!("join_{}_{}", stage_idx, suffix)
         } else {
             candidate
-        }
+        };
+        self.used_join_names.insert(chosen.clone());
+        chosen
     }
 
     fn total_writers(&self, canon_pid: PortNodeId) -> usize {

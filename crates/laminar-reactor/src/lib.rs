@@ -19,7 +19,7 @@ use laminar_core::{Diagnostic, LpvmModule};
 pub use causality::{
     analyze_causality, can_run_now, compute_all_feedthrough, compute_reactor_feedthrough,
     CausalitySchedule, DepEdgeKind, DepNode, FeedthroughMap, ScheduledReaction,
-    CAUSALITY_BLIND_SPOT, CAUSALITY_CYCLE_CODE,
+    StratifiedPendingMasks, CAUSALITY_BLIND_SPOT, CAUSALITY_CYCLE_CODE,
 };
 pub use lower::{
     actq_type, clamp_physical_floor, compute_action_bases, compute_state_bases, lower_to_lpvm,

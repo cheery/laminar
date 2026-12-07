@@ -11,17 +11,18 @@ pub mod prim;
 pub mod verify;
 
 pub use eval::{
-    eval_proc, eval_proc_in_state, eval_proc_in_state_with_contracts, eval_proc_with_host,
-    eval_proc_with_host_contracts, val_matches_type, BranchRecord, BytesView, EvalError, ExecState,
-    ExecTrace, HostContractViolation, RtVal, ZipVal,
+    eval_proc, eval_proc_in_state, eval_proc_in_state_with_contracts,
+    eval_proc_in_state_with_parallel_host, eval_proc_with_host, eval_proc_with_host_contracts,
+    remap_rtval_ids, val_matches_type, BranchRecord, BytesView, EvalError, ExecState, ExecTrace,
+    HostContractViolation, LaneLedgerDelta, RtVal, ZipVal, LANE_ID_FLAG, MAX_LANE_ID,
 };
 pub use host::{
     eval_lin_term_i128, eval_pos_term_i128, eval_rel_atom_i128, extract_capabilities,
     extract_val_measures, ContractBlame, ContractCheckMode, HostBuf, HostCallCtx, HostHandle,
     HostLinearityViolation, HostPurity, HostRegistry, HostTrap, OwnedBuf, OwnedHandle,
-    OwnedReceipt, PreCallSnapshot, ResTag, SharedBytes, ValMeasures, E_FFI_BUILTIN_SHADOW,
-    E_FFI_CONTRACT_VIOLATION, E_FFI_INVALID_INGRESS, E_FFI_LINEAR_VIOLATION, E_FFI_SIG_MISMATCH,
-    E_FFI_TYPE_MISMATCH, E_FFI_UNBOUND_EXTERN,
+    OwnedReceipt, ParallelHostView, PreCallSnapshot, ResTag, SharedBytes, ValMeasures,
+    E_FFI_BUILTIN_SHADOW, E_FFI_CONTRACT_VIOLATION, E_FFI_INVALID_INGRESS, E_FFI_LINEAR_VIOLATION,
+    E_FFI_NOT_THREAD_SAFE, E_FFI_SIG_MISMATCH, E_FFI_TYPE_MISMATCH, E_FFI_UNBOUND_EXTERN,
 };
 pub use prim::{
     frozen_bytes_type, is_builtin_prim, is_handle_resource, is_reserved_ffi_name, list_elem_type,

@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
 
 use laminar_core::{CmpOp, Diagnostic, LinTerm, PlainType, PosTerm, ProcContracts, RelAtom, Span};
 
@@ -37,6 +38,11 @@ pub const E_FFI_INVALID_INGRESS: &str = "E-FFI-INVALID-INGRESS";
 /// Diagnostic code emitted when a Layer-3 `extern proc` relational `requires`/`ensures`
 /// contract is falsified at the host boundary (`specs/008-host-contract-monitors.md`).
 pub const E_FFI_CONTRACT_VIOLATION: &str = "E-FFI-CONTRACT-VIOLATION";
+
+/// Diagnostic code emitted when a non-builtin `extern proc` reachable from a regular
+/// reaction under `threads >= 2` is registered with a single-threaded `!Sync` `FnMut`
+/// handler (`specs/013-parallel-reactor-scheduler.md` §3.2).
+pub const E_FFI_NOT_THREAD_SAFE: &str = "E-FFI-NOT-THREAD-SAFE";
 
 /// Identifies which side of the safe-Rust FFI boundary falsified a relational contract
 /// (Findler & Felleisen, ICFP 2002; `specs/008-host-contract-monitors.md` §1.1).
@@ -962,13 +968,163 @@ impl<'a> HostCallCtx<'a> {
 // Host Registry (`HostRegistry`, `specs/007` §2.1 & §2.2)
 // ============================================================================
 
-type BoxedHostFn =
+type BoxedLocalHostFn =
     Box<dyn FnMut(&mut HostCallCtx<'_>, Vec<RtVal>) -> Result<Vec<RtVal>, HostTrap>>;
+
+type SharedSyncHostFn =
+    Arc<dyn Fn(&mut HostCallCtx<'_>, Vec<RtVal>) -> Result<Vec<RtVal>, HostTrap> + Send + Sync>;
+
+enum HostHandler {
+    /// Single-threaded `FnMut` callback (valid on `--threads 1` only).
+    Local(BoxedLocalHostFn),
+    /// Thread-safe `Fn + Send + Sync` callback shareable across `std::thread::scope` workers.
+    Sync(SharedSyncHostFn),
+}
 
 struct HostEntry {
     sig: ExternSig,
     purity: HostPurity,
-    handler: BoxedHostFn,
+    handler: HostHandler,
+}
+
+#[derive(Clone)]
+struct SyncHostEntry {
+    sig: ExternSig,
+    purity: HostPurity,
+    handler: SharedSyncHostFn,
+}
+
+/// Immutable, `Send + Sync` projection of [`HostRegistry`] containing only
+/// `HostHandler::Sync` entries, contracts, and `ContractCheckMode` for lock-free
+/// concurrent worker invocation inside `std::thread::scope`
+/// (`specs/013-parallel-reactor-scheduler.md` §3.1).
+#[derive(Clone)]
+pub struct ParallelHostView {
+    entries: BTreeMap<String, SyncHostEntry>,
+    contracts: BTreeMap<String, ProcContracts>,
+    contract_mode: ContractCheckMode,
+}
+
+impl fmt::Debug for ParallelHostView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ParallelHostView")
+            .field(
+                "entries",
+                &self
+                    .entries
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), (&v.sig, &v.purity)))
+                    .collect::<BTreeMap<_, _>>(),
+            )
+            .field("contracts", &self.contracts)
+            .field("contract_mode", &self.contract_mode)
+            .finish()
+    }
+}
+
+impl ParallelHostView {
+    /// Creates an empty [`ParallelHostView`].
+    pub fn empty() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            contracts: BTreeMap::new(),
+            contract_mode: ContractCheckMode::EnsuresOnly,
+        }
+    }
+
+    /// Number of thread-safe host procedures in this view.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` iff zero host procedures are present in this view.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Returns `true` iff `name` is bound in this parallel view.
+    pub fn contains(&self, name: &str) -> bool {
+        self.entries.contains_key(name)
+    }
+
+    /// Looks up the erased [`ExternSig`] registered for `name`.
+    pub fn sig(&self, name: &str) -> Option<&ExternSig> {
+        self.entries.get(name).map(|e| &e.sig)
+    }
+
+    /// Looks up the [`HostPurity`] classification registered for `name`.
+    pub fn purity(&self, name: &str) -> Option<HostPurity> {
+        self.entries.get(name).map(|e| e.purity)
+    }
+
+    /// Looks up the canonical relational contract attached for `name`, if any.
+    pub fn contract_for(&self, name: &str) -> Option<&ProcContracts> {
+        self.contracts.get(name)
+    }
+
+    /// Returns the configured Layer-3 [`ContractCheckMode`].
+    pub const fn contract_mode(&self) -> ContractCheckMode {
+        self.contract_mode
+    }
+
+    pub(crate) fn invoke(
+        &self,
+        name: &str,
+        ctx: &mut HostCallCtx<'_>,
+        args: Vec<RtVal>,
+    ) -> Option<(ExternSig, Result<Vec<RtVal>, HostTrap>)> {
+        let entry = self.entries.get(name)?;
+        let sig = entry.sig.clone();
+        let res = (entry.handler)(ctx, args);
+        Some((sig, res))
+    }
+}
+
+pub(crate) enum HostTarget<'a> {
+    Mut(&'a mut HostRegistry),
+    Shared(&'a ParallelHostView),
+}
+
+impl<'a> HostTarget<'a> {
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        match self {
+            Self::Mut(h) => h.contains(name),
+            Self::Shared(v) => v.contains(name),
+        }
+    }
+
+    pub(crate) fn sig(&self, name: &str) -> Option<&ExternSig> {
+        match self {
+            Self::Mut(h) => h.sig(name),
+            Self::Shared(v) => v.sig(name),
+        }
+    }
+
+    fn contract_mode(&self) -> ContractCheckMode {
+        match self {
+            Self::Mut(h) => h.contract_mode(),
+            Self::Shared(v) => v.contract_mode(),
+        }
+    }
+
+    fn contract_for(&self, name: &str) -> Option<&ProcContracts> {
+        match self {
+            Self::Mut(h) => h.contract_for(name),
+            Self::Shared(v) => v.contract_for(name),
+        }
+    }
+
+    fn invoke(
+        &mut self,
+        name: &str,
+        ctx: &mut HostCallCtx<'_>,
+        args: Vec<RtVal>,
+    ) -> Option<(ExternSig, Result<Vec<RtVal>, HostTrap>)> {
+        match self {
+            Self::Mut(h) => h.invoke(name, ctx, args),
+            Self::Shared(v) => v.invoke(name, ctx, args),
+        }
+    }
 }
 
 /// Capability-safe registry of host Rust callbacks bound to `.lam` `extern proc`
@@ -1077,18 +1233,96 @@ impl HostRegistry {
             .map(|(k, v)| (k.as_str(), &v.sig, v.purity))
     }
 
-    /// Registers a dynamic `[RtVal]` callback under `sig` and `purity`, rejecting
-    /// built-in/intrinsic shadowing (`E-FFI-BUILTIN-SHADOW`) and ill-formed
-    /// `PureObserver` carrier indices.
-    pub fn register_raw<F>(
-        &mut self,
-        sig: ExternSig,
-        purity: HostPurity,
-        handler: F,
-    ) -> Result<(), Box<Diagnostic>>
-    where
-        F: FnMut(&mut HostCallCtx<'_>, Vec<RtVal>) -> Result<Vec<RtVal>, HostTrap> + 'static,
-    {
+    /// Returns `true` iff `name` is registered with a thread-safe `Send + Sync` handler
+    /// (`HostHandler::Sync`, `specs/013-parallel-reactor-scheduler.md` §3.1).
+    pub fn is_sync(&self, name: &str) -> bool {
+        matches!(
+            self.entries.get(name).map(|e| &e.handler),
+            Some(HostHandler::Sync(_))
+        )
+    }
+
+    /// Projects `self` into an immutable, `Send + Sync` [`ParallelHostView`] containing all
+    /// non-builtin externs in `required_externs`, rejecting unbound externs with
+    /// [`E_FFI_UNBOUND_EXTERN`] and `!Sync` handlers with [`E_FFI_NOT_THREAD_SAFE`].
+    pub fn build_parallel_view(
+        &self,
+        required_externs: &BTreeSet<String>,
+        span_of: impl Fn(&str) -> Span,
+    ) -> Result<ParallelHostView, Vec<Diagnostic>> {
+        let mut entries = BTreeMap::new();
+        let mut diags = Vec::new();
+
+        for name in required_externs {
+            if is_builtin_prim(name) {
+                continue;
+            }
+            let span = span_of(name);
+            match self.entries.get(name) {
+                None => {
+                    diags.push(
+                        Diagnostic::new(
+                            E_FFI_UNBOUND_EXTERN,
+                            span,
+                            format!(
+                                "External procedure `{name}` is not a built-in `LPVM_L` primitive and has no bound host callback in `HostRegistry`."
+                            ),
+                        )
+                        .with_repair(format!(
+                            "Register `{name}` in `HostRegistry` with a `Send + Sync` handler via `register_sync_*`"
+                        ))
+                        .with_blind_spot(
+                            "Verifies presence of `Send + Sync` host bindings before parallel step 0, not internal host callback termination.",
+                        ),
+                    );
+                }
+                Some(entry) => match &entry.handler {
+                    HostHandler::Local(_) => {
+                        diags.push(
+                            Diagnostic::new(
+                                E_FFI_NOT_THREAD_SAFE,
+                                span,
+                                format!(
+                                    "External procedure `{name}` is registered with a single-threaded (`!Sync` `FnMut`) handler in `HostRegistry`, which cannot be shared safely across parallel worker threads under `#![forbid(unsafe_code)]`."
+                                ),
+                            )
+                            .with_repairs([
+                                format!(
+                                    "Register `{name}` with a `Send + Sync` `Fn` handler via `HostRegistry::register_sync_*` (or `register_sync_raw`)"
+                                ),
+                                "run the reactor single-threaded with `--threads 1` (`ReactorSim::with_threads(1)`)".to_string(),
+                            ])
+                            .with_blind_spot(
+                                "Enforces Rust `Send + Sync` handler safety before step `0`; does not inspect whether a `Send + Sync` closure internally uses non-deterministic OS entropy or wall-clock time.",
+                            ),
+                        );
+                    }
+                    HostHandler::Sync(handler) => {
+                        entries.insert(
+                            name.clone(),
+                            SyncHostEntry {
+                                sig: entry.sig.clone(),
+                                purity: entry.purity,
+                                handler: Arc::clone(handler),
+                            },
+                        );
+                    }
+                },
+            }
+        }
+
+        if diags.is_empty() {
+            Ok(ParallelHostView {
+                entries,
+                contracts: self.contracts.clone(),
+                contract_mode: self.contract_mode,
+            })
+        } else {
+            Err(diags)
+        }
+    }
+
+    fn validate_registration(sig: &ExternSig, purity: HostPurity) -> Result<(), Box<Diagnostic>> {
         if is_reserved_ffi_name(&sig.name) {
             return Err(Box::new(
                 Diagnostic::new(
@@ -1138,13 +1372,55 @@ impl HostRegistry {
                 ));
             }
         }
+        Ok(())
+    }
 
+    /// Registers a single-threaded dynamic `[RtVal]` callback under `sig` and `purity`,
+    /// rejecting built-in/intrinsic shadowing (`E-FFI-BUILTIN-SHADOW`) and ill-formed
+    /// `PureObserver` carrier indices.
+    pub fn register_raw<F>(
+        &mut self,
+        sig: ExternSig,
+        purity: HostPurity,
+        handler: F,
+    ) -> Result<(), Box<Diagnostic>>
+    where
+        F: FnMut(&mut HostCallCtx<'_>, Vec<RtVal>) -> Result<Vec<RtVal>, HostTrap> + 'static,
+    {
+        Self::validate_registration(&sig, purity)?;
         self.entries.insert(
             sig.name.clone(),
             HostEntry {
                 sig,
                 purity,
-                handler: Box::new(handler),
+                handler: HostHandler::Local(Box::new(handler)),
+            },
+        );
+        Ok(())
+    }
+
+    /// Registers a thread-safe `Send + Sync` dynamic `[RtVal]` callback under `sig` and
+    /// `purity`, shareable across `std::thread::scope` multi-worker reactor threads
+    /// (`specs/013-parallel-reactor-scheduler.md` §3.1).
+    pub fn register_sync_raw<F>(
+        &mut self,
+        sig: ExternSig,
+        purity: HostPurity,
+        handler: F,
+    ) -> Result<(), Box<Diagnostic>>
+    where
+        F: Fn(&mut HostCallCtx<'_>, Vec<RtVal>) -> Result<Vec<RtVal>, HostTrap>
+            + Send
+            + Sync
+            + 'static,
+    {
+        Self::validate_registration(&sig, purity)?;
+        self.entries.insert(
+            sig.name.clone(),
+            HostEntry {
+                sig,
+                purity,
+                handler: HostHandler::Sync(Arc::new(handler)),
             },
         );
         Ok(())
@@ -1235,7 +1511,10 @@ impl HostRegistry {
     ) -> Option<(ExternSig, Result<Vec<RtVal>, HostTrap>)> {
         let entry = self.entries.get_mut(name)?;
         let sig = entry.sig.clone();
-        let res = (entry.handler)(ctx, args);
+        let res = match &mut entry.handler {
+            HostHandler::Local(f) => f(ctx, args),
+            HostHandler::Sync(f) => f(ctx, args),
+        };
         Some((sig, res))
     }
 
@@ -1452,17 +1731,195 @@ impl HostRegistry {
             }])
         })
     }
+
+    // ------------------------------------------------------------------------
+    // Layer-1 Thread-Safe (`Send + Sync`) Registration Adapters (`specs/013` §3.1)
+    // ------------------------------------------------------------------------
+
+    /// Registers a `Send + Sync` `Buf / Buf -> Int` host callback (`ExternSig: (Buf ; Int, Buf)`).
+    pub fn register_sync_buf_lens_to_int<F>(
+        &mut self,
+        name: impl Into<String>,
+        purity: HostPurity,
+        f: F,
+    ) -> Result<(), Box<Diagnostic>>
+    where
+        F: Fn(&mut HostCallCtx<'_>, &mut HostBuf<'_>) -> Result<i64, HostTrap>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let buf_ty = PlainType::resource("Buf");
+        let sig = ExternSig::new(name, vec![buf_ty.clone()], vec![PlainType::int(), buf_ty]);
+        self.register_sync_raw(sig, purity, move |ctx, mut args| {
+            let (id, mut data) = expect_buf_arg(args.pop())?;
+            let out = {
+                let mut hb = HostBuf::new(id, &mut data);
+                f(ctx, &mut hb)?
+            };
+            Ok(vec![RtVal::Int(out), RtVal::Buf { id, data }])
+        })
+    }
+
+    /// Registers a `Send + Sync` `Buf / Buf -> 1` host callback (`ExternSig: (Buf ; Buf)`).
+    pub fn register_sync_buf_lens_to_unit<F>(
+        &mut self,
+        name: impl Into<String>,
+        purity: HostPurity,
+        f: F,
+    ) -> Result<(), Box<Diagnostic>>
+    where
+        F: Fn(&mut HostCallCtx<'_>, &mut HostBuf<'_>) -> Result<(), HostTrap>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let buf_ty = PlainType::resource("Buf");
+        let sig = ExternSig::new(name, vec![buf_ty.clone()], vec![buf_ty]);
+        self.register_sync_raw(sig, purity, move |ctx, mut args| {
+            let (id, mut data) = expect_buf_arg(args.pop())?;
+            {
+                let mut hb = HostBuf::new(id, &mut data);
+                f(ctx, &mut hb)?;
+            }
+            Ok(vec![RtVal::Buf { id, data }])
+        })
+    }
+
+    /// Registers a `Send + Sync` `!Bytes -> Int` host callback (`ExternSig: (!Bytes ; Int)`).
+    pub fn register_sync_shared_bytes_to_int<F>(
+        &mut self,
+        name: impl Into<String>,
+        purity: HostPurity,
+        f: F,
+    ) -> Result<(), Box<Diagnostic>>
+    where
+        F: Fn(&mut HostCallCtx<'_>, SharedBytes) -> Result<i64, HostTrap> + Send + Sync + 'static,
+    {
+        let sig = ExternSig::new(name, vec![frozen_bytes_type()], vec![PlainType::int()]);
+        self.register_sync_raw(sig, purity, move |ctx, mut args| {
+            let sb = expect_shared_bytes_arg(args.pop())?;
+            Ok(vec![RtVal::Int(f(ctx, sb)?)])
+        })
+    }
+
+    /// Registers a `Send + Sync` `!Bytes -> 1` host callback (`ExternSig: (!Bytes ; )`,
+    /// defaulting to `HostPurity::EffectRoot`).
+    pub fn register_sync_shared_bytes_to_unit<F>(
+        &mut self,
+        name: impl Into<String>,
+        f: F,
+    ) -> Result<(), Box<Diagnostic>>
+    where
+        F: Fn(&mut HostCallCtx<'_>, SharedBytes) -> Result<(), HostTrap> + Send + Sync + 'static,
+    {
+        let sig = ExternSig::new(name, vec![frozen_bytes_type()], vec![]);
+        self.register_sync_raw(sig, HostPurity::EffectRoot, move |ctx, mut args| {
+            let sb = expect_shared_bytes_arg(args.pop())?;
+            f(ctx, sb)?;
+            Ok(vec![])
+        })
+    }
+
+    /// Registers a `Send + Sync` `Int -> Int` host callback (`ExternSig: (Int ; Int)`).
+    pub fn register_sync_int_to_int<F>(
+        &mut self,
+        name: impl Into<String>,
+        purity: HostPurity,
+        f: F,
+    ) -> Result<(), Box<Diagnostic>>
+    where
+        F: Fn(&mut HostCallCtx<'_>, i64) -> Result<i64, HostTrap> + Send + Sync + 'static,
+    {
+        let sig = ExternSig::new(name, vec![PlainType::int()], vec![PlainType::int()]);
+        self.register_sync_raw(sig, purity, move |ctx, mut args| {
+            let x = expect_int_arg(args.pop())?;
+            Ok(vec![RtVal::Int(f(ctx, x)?)])
+        })
+    }
+
+    /// Registers a `Send + Sync` `Int -> 1` host callback (`ExternSig: (Int ; )`,
+    /// defaulting to `HostPurity::EffectRoot`).
+    pub fn register_sync_int_to_unit<F>(
+        &mut self,
+        name: impl Into<String>,
+        f: F,
+    ) -> Result<(), Box<Diagnostic>>
+    where
+        F: Fn(&mut HostCallCtx<'_>, i64) -> Result<(), HostTrap> + Send + Sync + 'static,
+    {
+        let sig = ExternSig::new(name, vec![PlainType::int()], vec![]);
+        self.register_sync_raw(sig, HostPurity::EffectRoot, move |ctx, mut args| {
+            let x = expect_int_arg(args.pop())?;
+            f(ctx, x)?;
+            Ok(vec![])
+        })
+    }
+
+    /// Registers a `Send + Sync` consuming `Buf -> Int` host callback (`ExternSig: (Buf ; Int)`).
+    pub fn register_sync_owned_buf_to_int<F>(
+        &mut self,
+        name: impl Into<String>,
+        purity: HostPurity,
+        f: F,
+    ) -> Result<(), Box<Diagnostic>>
+    where
+        F: Fn(&mut HostCallCtx<'_>, OwnedBuf) -> Result<i64, HostTrap> + Send + Sync + 'static,
+    {
+        let sig = ExternSig::new(name, vec![PlainType::resource("Buf")], vec![PlainType::int()]);
+        self.register_sync_raw(sig, purity, move |ctx, mut args| {
+            let (id, data) = expect_buf_arg(args.pop())?;
+            let n = f(ctx, OwnedBuf { id, data })?;
+            Ok(vec![RtVal::Int(n)])
+        })
+    }
+
+    /// Registers a `Send + Sync` consuming `Buf -> 1` host callback (`ExternSig: (Buf ; )`).
+    pub fn register_sync_owned_buf_to_unit<F>(
+        &mut self,
+        name: impl Into<String>,
+        purity: HostPurity,
+        f: F,
+    ) -> Result<(), Box<Diagnostic>>
+    where
+        F: Fn(&mut HostCallCtx<'_>, OwnedBuf) -> Result<(), HostTrap> + Send + Sync + 'static,
+    {
+        let sig = ExternSig::new(name, vec![PlainType::resource("Buf")], vec![]);
+        self.register_sync_raw(sig, purity, move |ctx, mut args| {
+            let (id, data) = expect_buf_arg(args.pop())?;
+            f(ctx, OwnedBuf { id, data })?;
+            Ok(vec![])
+        })
+    }
+
+    /// Registers a `Send + Sync` `() -> Buf` linear producer (`ExternSig: ( ; Buf)`).
+    pub fn register_sync_unit_to_buf<F>(
+        &mut self,
+        name: impl Into<String>,
+        purity: HostPurity,
+        f: F,
+    ) -> Result<(), Box<Diagnostic>>
+    where
+        F: Fn(&mut HostCallCtx<'_>) -> Result<OwnedBuf, HostTrap> + Send + Sync + 'static,
+    {
+        let sig = ExternSig::new(name, vec![], vec![PlainType::resource("Buf")]);
+        self.register_sync_raw(sig, purity, move |ctx, _args| {
+            let b = f(ctx)?;
+            Ok(vec![b.into_rtval()])
+        })
+    }
 }
 
 /// Validates and executes a single host `extern proc` call with full Layer-2 linear-ledger
 /// enforcement and Layer-3 relational contract monitoring in exact 7-step precedence
-/// (`specs/007-host-ffi.md` §2.3 & `specs/008-host-contract-monitors.md` §4.2).
+/// (`specs/007-host-ffi.md` §2.3, `specs/008-host-contract-monitors.md` §4.2, and
+/// `specs/013-parallel-reactor-scheduler.md` §3.1).
 pub(crate) fn invoke_host_checked(
     proc_name: &str,
     extern_name: &str,
     args: Vec<RtVal>,
     state: &mut ExecState,
-    host: &mut HostRegistry,
+    host: &mut HostTarget<'_>,
     override_contracts: Option<&BTreeMap<String, ProcContracts>>,
     override_mode: Option<ContractCheckMode>,
 ) -> Result<Option<Vec<RtVal>>, crate::eval::EvalError> {

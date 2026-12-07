@@ -27,7 +27,7 @@
 //!    edges, enabling cross-reactor `Oct_≠` conservation proofs (`POS-04`) and
 //!    zero-boxing linear `Buf` port handoffs (`POS-01`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use laminar_core::{
     CmpOp, Diagnostic, LinTerm, LpvmBody, LpvmEnd, LpvmGoal, LpvmModule, LpvmProc, LpvmVal,
@@ -37,8 +37,8 @@ use laminar_flow::{ExternProcDecl, FlowModule, FlowProcDecl};
 use laminar_lpvm::{is_builtin_prim, list_elem_type, HostPurity};
 use laminar_reactor::{
     actq_type, compute_action_bases, compute_state_bases, maybe_type, resolve_decreases_for_scc,
-    PortNodeId, PortRef, ReactionBlock, ReactionEnd, ReactionInstance, ReactionNodeId, ReactionOp,
-    TriggerRef, VerifiedReactorModule,
+    ActionOrigin, PortNodeId, PortRef, ReactionBlock, ReactionEnd, ReactionInstance,
+    ReactionNodeId, ReactionOp, TriggerRef, VerifiedReactorModule,
 };
 use laminar_verify::{compute_call_sccs, PrimEffectClass, PrimRegistry, PrimSpec, ZenoSpec};
 
@@ -1436,6 +1436,28 @@ pub fn canonicalize_verified_reactor_lpvm(
     canonicalize_reactor_lpvm(module, preserved_names);
 }
 
+/// Runs [`synthesize_lifecycle_procs`] and `ActQ`/`or_int` canonicalization, snapshots
+/// all non-`step_tag_*`/non-`join_*` reaction and lifecycle procedures BEFORE
+/// `specialize_reactor_step_tag` prunes them, and then specializes `module` identically
+/// to [`canonicalize_verified_reactor_lpvm`] (`specs/013-parallel-reactor-scheduler.md` §1.1).
+pub fn prepare_verified_reactor_lpvm_with_parallel_snapshot(
+    verified: &VerifiedReactorModule,
+    module: &mut LpvmModule,
+    preserved_names: &BTreeSet<String>,
+) -> Vec<LpvmProc> {
+    synthesize_lifecycle_procs(verified, module);
+    canonicalize_actq_and_or_int(module);
+    let parallel_snapshot: Vec<LpvmProc> = module
+        .procs
+        .iter()
+        .filter(|p| !p.name.starts_with("step_tag_") && !p.name.starts_with("join_"))
+        .cloned()
+        .collect();
+    specialize_reactor_step_tag(module, preserved_names);
+    canonicalize_scalar_binops_and_moves(module);
+    parallel_snapshot
+}
+
 /// Canonicalizes `Reactor` IR constructs (`move_val`, `or_int`, `ActQ<A>`,
 /// `schedule_<act>`) AND specializes `step_tag_<root>` across its acyclic
 /// `react_*` / `join_*` stages so cross-reactor relational `Oct_≠` proofs
@@ -2052,6 +2074,11 @@ pub fn inline_nonrecursive_helpers_into(
     module.procs.retain(|p| !inlineable.contains_key(&p.name));
 }
 
+/// Maximum number of `join_*` continuation stages unfolded into `step_tag_<root>`
+/// before retaining the linear-size `O(N)` `join_*` chain (avoids `O(2^N)` branch
+/// blowup on wide `N > 64` topologies such as `specs/013` `POS-04`).
+const MAX_SPECIALIZE_JOINS: usize = 12;
+
 /// Unfolds acyclic `react_*` and `join_*` procedures into `step_tag_<root>` and
 /// reduces statically known sum tags/payloads (`PackInl`/`PackInr` ->
 /// `InspectTag` -> `SwitchCmp` -> `UnpackInl`/`UnpackInr`).
@@ -2066,6 +2093,15 @@ fn specialize_reactor_step_tag(
     else {
         return;
     };
+
+    let join_count = module
+        .procs
+        .iter()
+        .filter(|p| p.name.starts_with("join_"))
+        .count();
+    if join_count > MAX_SPECIALIZE_JOINS {
+        return;
+    }
 
     let mut inlineable: BTreeMap<String, LpvmProc> = BTreeMap::new();
     for (idx, p) in module.procs.iter().enumerate() {
@@ -4177,5 +4213,413 @@ fn instrument_zeno_body(
                 }
             }
         }
+    }
+}
+
+// ============================================================================
+// Parallel Reactor Tag Plan (`specs/013-parallel-reactor-scheduler.md` §1.2)
+// ============================================================================
+
+/// Trigger input source for a regular reaction in [`ParallelTagPlan`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DispatchTriggerSource {
+    Startup,
+    Shutdown,
+    Port {
+        canon_port: PortNodeId,
+        is_linear: bool,
+        is_unit_erased: bool,
+    },
+    Action {
+        action_slot: usize,
+        is_linear: bool,
+        is_unit_erased: bool,
+    },
+}
+
+/// Writable canonical port target for a regular reaction in [`ParallelTagPlan`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DispatchEffectTarget {
+    pub canon_port: PortNodeId,
+    /// `true` iff `Unrestricted(ty)` and `total_writers(canon_port) >= 2`
+    /// (requires passing the previous `1 ⊕ A` port value as an input to `react_*`).
+    pub is_multi_writer_shared: bool,
+    pub is_linear: bool,
+}
+
+/// Static per-reaction dispatch metadata aligned with `lower_reaction_proc`
+/// (`crates/laminar-reactor/src/lower.rs`) and `ScheduledReaction`
+/// (`crates/laminar-reactor/src/causality.rs`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReactionDispatchAbi {
+    /// Canonical index `0..K` in `regular_order` (sorted by `(level, id)`).
+    pub topo_rank: usize,
+    pub reaction_id: ReactionNodeId,
+    pub qualified_name: String,
+    /// Exact procedure name `react_<name>` inside `ParallelTagPlan::lpvm`.
+    pub proc_name: String,
+    /// Kahn topological level `l(n)` (`0` when `pred_γ(n) == ∅`).
+    pub level: u32,
+    /// Greedy path-cover chain ID `c(n) ∈ {0, ..., W - 1}`.
+    pub chain_id: u32,
+    /// Strict causal ancestor bitmask `bitwise_or_{p ∈ pred_γ(n)} i_anc(p)`.
+    pub anc_mask_strict: u64,
+    /// Inclusive 64-bit ancestor chain bitmask `i_anc(n) = (1 << (c(n) % 64)) | anc_mask_strict`.
+    pub chain_mask: u64,
+    /// Stateful instance slot in `StepTagAbi::stateful_instances`, if `state_flow` reads/writes state.
+    pub state_slot: Option<usize>,
+    /// Ordered trigger bindings matching `react_<name>`'s parameter ABI (`|T| == 1` unwrapped vs `|T| >= 2` `1 ⊕ A`).
+    pub triggers: Vec<DispatchTriggerSource>,
+    /// Canonical non-triggering source ports (`Unrestricted` `1 ⊕ A`).
+    pub sources: Vec<PortNodeId>,
+    /// Ordered writable effect ports matching `react_<name>`'s input/output ABI.
+    pub effects: Vec<DispatchEffectTarget>,
+    /// Ordered `StepTagAbi::scheduled_actions` indices matching `react_<name>`'s `ActQ` parameters.
+    pub scheduled_action_slots: Vec<usize>,
+    /// Non-builtin `extern proc` names transitively reachable from `proc_name` in `ParallelTagPlan::lpvm`.
+    pub reachable_externs: BTreeSet<String>,
+}
+
+/// Immutable, `Send + Sync` parallel execution plan stored on `CompiledArtifact`
+/// (`specs/013-parallel-reactor-scheduler.md` §1.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParallelTagPlan {
+    /// Stage-6 translation-validated `LPVM_L` module containing `react_*`, Flow helpers, and `_lifecycle_*`.
+    pub lpvm: LpvmModule,
+    /// Regular reactions in canonical `regular_order` (`topo_rank = 0..K`).
+    pub reactions: Vec<ReactionDispatchAbi>,
+    /// Dense map `ReactionNodeId -> Option<topo_rank>` (`None` for carrier-changing lifecycle reactions).
+    pub rank_of_reaction: Vec<Option<usize>>,
+    /// Canonical upstream port table (`PortNodeId -> PortNodeId`, `0`-instruction wire aliasing).
+    pub canonical_port: Vec<PortNodeId>,
+    /// Regular-reaction indices grouped by exact Kahn level `0..=max_level`.
+    pub reactions_by_level: Vec<Vec<usize>>,
+    /// Transitive causal ancestors `anc_star[topo_rank]` (indices `< topo_rank`) for Stage 5.5 effect-race checks.
+    pub transitive_ancestors: Vec<BTreeSet<usize>>,
+    /// Number of greedy chains `W = schedule.num_chains` (Dilworth upper bound on simultaneous width).
+    pub num_chains: u32,
+    /// Maximum Kahn level among regular reactions (`0` if empty).
+    pub max_level: u32,
+}
+
+/// Erases all `LpvmGoal::AssertCmp` goals from `module` after Stage 5 `Oct_≠`
+/// has statically proved every reachable assertion (`specs/013` §1.1).
+pub fn erase_assert_cmp_in_module(module: &mut LpvmModule) {
+    for proc_ir in &mut module.procs {
+        erase_assert_cmp_in_body(&mut proc_ir.body);
+    }
+}
+
+fn erase_assert_cmp_in_body(body: &mut LpvmBody) {
+    body.goals
+        .retain(|g| !matches!(g, LpvmGoal::AssertCmp { .. }));
+    if let LpvmEnd::SwitchCmp {
+        on_true, on_false, ..
+    } = &mut body.end
+    {
+        erase_assert_cmp_in_body(on_true);
+        erase_assert_cmp_in_body(on_false);
+    }
+}
+
+fn sanitize_reactor_ident(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Builds the immutable [`ParallelTagPlan`] for `verified` and its Stage-6
+/// translation-validated `parallel_lpvm` (`specs/013-parallel-reactor-scheduler.md` §1.2).
+pub fn build_parallel_tag_plan(
+    verified: &VerifiedReactorModule,
+    parallel_lpvm: LpvmModule,
+) -> ParallelTagPlan {
+    let hierarchy = &verified.hierarchy;
+    let ownership = &verified.ownership;
+    let schedule = &verified.schedule;
+
+    let mut canonical_port = Vec::with_capacity(hierarchy.ports.len());
+    for pid_idx in 0..hierarchy.ports.len() {
+        let mut cur = PortNodeId(pid_idx);
+        let mut hops = 0;
+        while let Some(&src) = ownership.wire_driver.get(&cur) {
+            cur = src;
+            hops += 1;
+            if hops > hierarchy.ports.len() {
+                break;
+            }
+        }
+        canonical_port.push(cur);
+    }
+
+    let mut slot_by_instance = BTreeMap::new();
+    let mut next_state_slot = 0usize;
+    for inst in &hierarchy.instances {
+        if let Some(st) = &inst.state {
+            if !st.ty.is_unit_erased() {
+                slot_by_instance.insert(inst.id, next_state_slot);
+                next_state_slot += 1;
+            }
+        }
+    }
+
+    let regular_order: Vec<ReactionNodeId> = schedule
+        .topological_order
+        .iter()
+        .copied()
+        .filter(|&rid| {
+            let r = &hierarchy.reactions[rid.0];
+            let pure_startup =
+                r.decl.triggers.len() == 1 && r.decl.triggers[0].trigger == TriggerRef::Startup;
+            let pure_shutdown =
+                r.decl.triggers.len() == 1 && r.decl.triggers[0].trigger == TriggerRef::Shutdown;
+            let carrier_changing = r
+                .decl
+                .state_flow
+                .as_ref()
+                .is_some_and(|f| f.before != f.after);
+            !((pure_startup || pure_shutdown) && carrier_changing)
+        })
+        .collect();
+
+    let mut trig_acts_set = BTreeSet::new();
+    let mut sched_acts_set = BTreeSet::new();
+    for &rid in &regular_order {
+        let r = &hierarchy.reactions[rid.0];
+        let inst = &hierarchy.instances[r.owner.0];
+        for tb in &r.decl.triggers {
+            if let TriggerRef::Action(aname) = &tb.trigger {
+                if let Some(&aid) = inst.actions.get(aname) {
+                    trig_acts_set.insert(aid);
+                }
+            }
+        }
+        for ab in &r.decl.actions {
+            if let Some(&aid) = inst.actions.get(&ab.action) {
+                if hierarchy.actions[aid.0].decl.origin == ActionOrigin::Logical {
+                    sched_acts_set.insert(aid);
+                }
+            }
+        }
+    }
+    let trig_action_slot: BTreeMap<_, usize> = trig_acts_set
+        .into_iter()
+        .enumerate()
+        .map(|(idx, aid)| (aid, idx))
+        .collect();
+    let sched_action_slot: BTreeMap<_, usize> = sched_acts_set
+        .into_iter()
+        .enumerate()
+        .map(|(idx, aid)| (aid, idx))
+        .collect();
+
+    let proc_map: BTreeMap<&str, &LpvmProc> = parallel_lpvm
+        .procs
+        .iter()
+        .map(|p| (p.name.as_str(), p))
+        .collect();
+
+    let mut rank_of_reaction = vec![None; hierarchy.reactions.len()];
+    let mut reactions = Vec::with_capacity(regular_order.len());
+
+    for (topo_rank, &rid) in regular_order.iter().enumerate() {
+        rank_of_reaction[rid.0] = Some(topo_rank);
+        let r = &hierarchy.reactions[rid.0];
+        let inst = &hierarchy.instances[r.owner.0];
+        let sched = &schedule.reactions[rid.0];
+
+        let same_short = regular_order
+            .iter()
+            .filter(|&&other| hierarchy.reactions[other.0].decl.name == r.decl.name)
+            .count();
+        let proc_name = if same_short <= 1 {
+            format!("react_{}", sanitize_reactor_ident(&r.decl.name))
+        } else {
+            format!("react_{}", sanitize_reactor_ident(&r.qualified_name))
+        };
+        debug_assert!(
+            proc_map.contains_key(proc_name.as_str()),
+            "expected `{proc_name}` in parallel_lpvm"
+        );
+
+        let state_slot = r.decl.state_flow.as_ref().and_then(|flow| {
+            if !flow.before.is_unit_erased() && !flow.after.is_unit_erased() {
+                slot_by_instance.get(&r.owner).copied()
+            } else {
+                None
+            }
+        });
+
+        let mut triggers = Vec::with_capacity(r.decl.triggers.len());
+        for tb in &r.decl.triggers {
+            match &tb.trigger {
+                TriggerRef::Startup => triggers.push(DispatchTriggerSource::Startup),
+                TriggerRef::Shutdown => triggers.push(DispatchTriggerSource::Shutdown),
+                TriggerRef::Port(pref) => {
+                    let pid = hierarchy
+                        .resolve_port_ref(r.owner, pref)
+                        .expect("verified trigger port");
+                    let canon = canonical_port[pid.0];
+                    let p_ty = &hierarchy.ports[canon.0].ty;
+                    triggers.push(DispatchTriggerSource::Port {
+                        canon_port: canon,
+                        is_linear: p_ty.is_linear(),
+                        is_unit_erased: p_ty.is_unit_erased(),
+                    });
+                }
+                TriggerRef::Action(aname) => {
+                    let aid = inst.actions[aname];
+                    let a_ty = &hierarchy.actions[aid.0].decl.payload_ty;
+                    triggers.push(DispatchTriggerSource::Action {
+                        action_slot: trig_action_slot[&aid],
+                        is_linear: a_ty.is_linear(),
+                        is_unit_erased: a_ty.is_unit_erased(),
+                    });
+                }
+            }
+        }
+
+        let mut sources = Vec::with_capacity(r.decl.sources.len());
+        for sb in &r.decl.sources {
+            let pid = hierarchy
+                .resolve_port_ref(r.owner, &sb.port)
+                .expect("verified source port");
+            sources.push(canonical_port[pid.0]);
+        }
+
+        let mut effects = Vec::with_capacity(r.decl.effects.len());
+        for eb in &r.decl.effects {
+            let pid = hierarchy
+                .resolve_port_ref(r.owner, &eb.port)
+                .expect("verified effect port");
+            let canon = canonical_port[pid.0];
+            let p_ty = &hierarchy.ports[canon.0].ty;
+            let writers = ownership.reaction_writers.get(&canon).map_or(0, Vec::len);
+            effects.push(DispatchEffectTarget {
+                canon_port: canon,
+                is_multi_writer_shared: p_ty.is_unrestricted() && writers >= 2,
+                is_linear: p_ty.is_linear(),
+            });
+        }
+
+        let mut scheduled_action_slots = Vec::with_capacity(r.decl.actions.len());
+        for ab in &r.decl.actions {
+            if let Some(&aid) = inst.actions.get(&ab.action) {
+                if let Some(&slot) = sched_action_slot.get(&aid) {
+                    scheduled_action_slots.push(slot);
+                }
+            }
+        }
+
+        let reachable_externs = collect_reachable_externs(&proc_name, &proc_map);
+
+        reactions.push(ReactionDispatchAbi {
+            topo_rank,
+            reaction_id: rid,
+            qualified_name: r.qualified_name.clone(),
+            proc_name,
+            level: sched.level,
+            chain_id: sched.chain_id,
+            anc_mask_strict: sched.anc_mask_strict,
+            chain_mask: sched.chain_mask,
+            state_slot,
+            triggers,
+            sources,
+            effects,
+            scheduled_action_slots,
+            reachable_externs,
+        });
+    }
+
+    let max_level = reactions.iter().map(|r| r.level).max().unwrap_or(0);
+    let mut reactions_by_level = vec![Vec::new(); (max_level as usize) + 1];
+    for r in &reactions {
+        reactions_by_level[r.level as usize].push(r.topo_rank);
+    }
+
+    let raw_ancestors = schedule.transitive_ancestors();
+    let mut transitive_ancestors = Vec::with_capacity(reactions.len());
+    for r in &reactions {
+        let mut anc_ranks = BTreeSet::new();
+        for &anc_rid in &raw_ancestors[r.reaction_id.0] {
+            if let Some(anc_rank) = rank_of_reaction[anc_rid.0] {
+                anc_ranks.insert(anc_rank);
+            }
+        }
+        transitive_ancestors.push(anc_ranks);
+    }
+
+    ParallelTagPlan {
+        lpvm: parallel_lpvm,
+        reactions,
+        rank_of_reaction,
+        canonical_port,
+        reactions_by_level,
+        transitive_ancestors,
+        num_chains: schedule.num_chains,
+        max_level,
+    }
+}
+
+fn collect_reachable_externs(
+    entry_proc: &str,
+    proc_map: &BTreeMap<&str, &LpvmProc>,
+) -> BTreeSet<String> {
+    let mut visited: BTreeSet<&str> = BTreeSet::new();
+    let mut queue: VecDeque<&str> = VecDeque::new();
+    let mut externs = BTreeSet::new();
+
+    if visited.insert(entry_proc) {
+        queue.push_back(entry_proc);
+    }
+
+    while let Some(name) = queue.pop_front() {
+        let Some(&proc_ir) = proc_map.get(name) else {
+            continue;
+        };
+        collect_body_callees(&proc_ir.body, proc_map, &mut visited, &mut queue, &mut externs);
+    }
+
+    externs
+}
+
+fn collect_body_callees<'a>(
+    body: &'a LpvmBody,
+    proc_map: &BTreeMap<&'a str, &'a LpvmProc>,
+    visited: &mut BTreeSet<&'a str>,
+    queue: &mut VecDeque<&'a str>,
+    externs: &mut BTreeSet<String>,
+) {
+    for goal in &body.goals {
+        match goal {
+            LpvmGoal::Call { callee, .. } => {
+                if proc_map.contains_key(callee.as_str()) {
+                    if visited.insert(callee.as_str()) {
+                        queue.push_back(callee.as_str());
+                    }
+                } else if !is_builtin_prim(callee) {
+                    externs.insert(callee.clone());
+                }
+            }
+            LpvmGoal::PrimOp { op, .. }
+                if !is_builtin_prim(op) && !proc_map.contains_key(op.as_str()) =>
+            {
+                externs.insert(op.clone());
+            }
+            _ => {}
+        }
+    }
+    if let LpvmEnd::SwitchCmp {
+        on_true, on_false, ..
+    } = &body.end
+    {
+        collect_body_callees(on_true, proc_map, visited, queue, externs);
+        collect_body_callees(on_false, proc_map, visited, queue, externs);
     }
 }

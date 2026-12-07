@@ -8,16 +8,18 @@ use laminar_core::{
 };
 use laminar_flow::{ExternProcDecl, FlowModule, FlowProcDecl};
 use laminar_lpvm::{
-    is_builtin_prim, ContractCheckMode, ExternSig, HostPurity, HostRegistry, E_LPVM_REDEF,
+    is_builtin_prim, ContractCheckMode, ExternSig, HostPurity, HostRegistry, ParallelHostView,
+    E_FFI_NOT_THREAD_SAFE, E_LPVM_REDEF,
 };
 use laminar_reactor::{ReactorModule, VerifiedReactorModule};
 use laminar_verify::{GoalCoord, OverflowPolicy, OverflowSafeSet, VerifyConfig};
 
 use crate::bridge::{
-    build_pipeline_prim_registry_with_purities, canonicalize_flow_lpvm,
-    canonicalize_scalar_binops_and_moves, canonicalize_verified_reactor_lpvm,
-    is_intrinsic_flow_extern, resolve_contracts_for_extern, resolve_contracts_for_proc,
-    synthesize_zeno_step_procs, validate_canonical_extern_contract,
+    build_parallel_tag_plan, build_pipeline_prim_registry_with_purities, canonicalize_flow_lpvm,
+    canonicalize_scalar_binops_and_moves, erase_assert_cmp_in_module, is_intrinsic_flow_extern,
+    prepare_verified_reactor_lpvm_with_parallel_snapshot, resolve_contracts_for_extern,
+    resolve_contracts_for_proc, synthesize_zeno_step_procs, validate_canonical_extern_contract,
+    ParallelTagPlan,
 };
 
 /// Diagnostic code emitted when `ProgramUnit::proc_contracts` names an
@@ -32,6 +34,15 @@ pub const E_PIPELINE_LENS_EXTERN_UNSUPPORTED: &str = "E-PIPELINE-LENS-EXTERN-UNS
 /// an undeclared register, post-state output inside `requires`, or invalid measure
 /// (`specs/008-host-contract-monitors.md` §2.3).
 pub const E_PIPELINE_INVALID_CONTRACT: &str = "E-PIPELINE-INVALID-CONTRACT";
+
+/// Diagnostic code emitted when two causally incomparable regular reactions both reach
+/// a `HostPurity::EffectRoot` non-builtin `extern proc` under `threads >= 2`
+/// (`specs/013-parallel-reactor-scheduler.md` §3.2).
+pub const E_FFI_PARALLEL_EFFECT_RACE: &str = "E-FFI-PARALLEL-EFFECT-RACE";
+
+/// Diagnostic code emitted when a caller requests an invalid parallel worker count
+/// outside `1..=256` (`specs/013-parallel-reactor-scheduler.md` §5.1).
+pub const E_SCHED_INVALID_THREADS: &str = "E-SCHED-INVALID-THREADS";
 
 /// Unified compilation unit combining `λ_F⁰` Flow procedures, optional
 /// declarative relational contracts (`Oct_≠`), optional static-topology
@@ -200,6 +211,10 @@ pub struct CompiledArtifact {
     /// Post-DCE goal coordinates `(proc_name, switch_branch_path, goal_index)` in `self.lpvm`
     /// statically proven free of 64-bit signed overflow (`empty` when `verify_horn == false`).
     pub overflow_safe: BTreeSet<GoalCoord>,
+    /// Stage-6 translation-validated per-reaction dispatch plan for multi-worker
+    /// `std::thread::scope` reactor execution (`Some` iff `verified_reactors` is `Some`;
+    /// `specs/013-parallel-reactor-scheduler.md` §1.1–§1.2).
+    pub parallel_plan: Option<ParallelTagPlan>,
 }
 
 impl CompiledArtifact {
@@ -231,6 +246,161 @@ pub fn validate_host_bindings(
             .cloned()
             .unwrap_or_else(|| Span::synthetic(name.to_string()))
     })
+}
+
+/// Stage 5.5 pre-execution parallel host safety & effect-race verifier for `threads >= 2`
+/// (`specs/013-parallel-reactor-scheduler.md` §3.2):
+///
+/// 1. Ensures every non-builtin `extern proc` in `E_reg` (reachable from any regular
+///    reaction) is bound in `host` with a matching erased signature and a thread-safe
+///    `Send + Sync` handler (`E-FFI-NOT-THREAD-SAFE`).
+/// 2. Enforces `Parallel-Effect-Serial`: all regular reactions reaching any
+///    `HostPurity::EffectRoot` extern must lie along a single strict causal chain in `γ_N`
+///    (`E-FFI-PARALLEL-EFFECT-RACE`).
+/// 3. Projects `host` into an immutable, `Send + Sync` [`ParallelHostView`].
+pub fn validate_parallel_host_bindings(
+    artifact: &CompiledArtifact,
+    host: &HostRegistry,
+) -> Result<ParallelHostView, Vec<Diagnostic>> {
+    let Some(plan) = &artifact.parallel_plan else {
+        return Ok(ParallelHostView::empty());
+    };
+
+    let span_of = |name: &str| -> Span {
+        artifact
+            .extern_spans
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| Span::synthetic(name.to_string()))
+    };
+
+    // Collect `E_reg` (non-builtin externs reachable from regular reactions) along with
+    // the first reaching regular reaction in canonical `regular_order`.
+    let mut e_reg_first_rx: BTreeMap<String, String> = BTreeMap::new();
+    for r in &plan.reactions {
+        for ext in &r.reachable_externs {
+            if !is_builtin_prim(ext) {
+                e_reg_first_rx
+                    .entry(ext.clone())
+                    .or_insert_with(|| r.qualified_name.clone());
+            }
+        }
+    }
+
+    let sig_by_name: BTreeMap<&str, &ExternSig> = artifact
+        .extern_sigs
+        .iter()
+        .map(|s| (s.name.as_str(), s))
+        .collect();
+
+    let mut diags = Vec::new();
+
+    // Check presence, erased signature agreement, and `Send + Sync` (`Parallel-Host-Sync`).
+    for (ext, rx_name) in &e_reg_first_rx {
+        if let Some(&expected_sig) = sig_by_name.get(ext.as_str()) {
+            if let Err(mut bind_diags) =
+                host.validate_externs(std::slice::from_ref(expected_sig), span_of)
+            {
+                diags.append(&mut bind_diags);
+                continue;
+            }
+        } else if !host.contains(ext) {
+            if let Err(mut view_diags) =
+                host.build_parallel_view(&BTreeSet::from([ext.clone()]), span_of)
+            {
+                diags.append(&mut view_diags);
+            }
+            continue;
+        }
+
+        if !host.is_sync(ext) {
+            diags.push(
+                Diagnostic::new(
+                    E_FFI_NOT_THREAD_SAFE,
+                    span_of(ext),
+                    format!(
+                        "External procedure `{ext}` reachable from regular reaction `{rx_name}` is registered with a single-threaded (`!Sync` `FnMut`) handler in `HostRegistry`, which cannot be shared safely across parallel worker threads under `#![forbid(unsafe_code)]`."
+                    ),
+                )
+                .with_repairs([
+                    format!(
+                        "Register `{ext}` with a `Send + Sync` `Fn` handler via `HostRegistry::register_sync_*` (or `register_sync_raw`)"
+                    ),
+                    "run the reactor single-threaded with `--threads 1` (`ReactorSim::with_threads(1)`)".to_string(),
+                ])
+                .with_blind_spot(
+                    "Enforces Rust `Send + Sync` handler safety before step `0`; does not inspect whether a `Send + Sync` closure internally uses non-deterministic OS entropy or wall-clock time.",
+                ),
+            );
+        }
+    }
+
+    // Rule `Parallel-Effect-Serial` (`E-FFI-PARALLEL-EFFECT-RACE`):
+    // All regular reactions reaching any `HostPurity::EffectRoot` extern must be pairwise
+    // causally ordered in `γ_N`.
+    let eff_exts: Vec<Vec<&str>> = plan
+        .reactions
+        .iter()
+        .map(|r| {
+            r.reachable_externs
+                .iter()
+                .filter(|ext| host.purity(ext) == Some(HostPurity::EffectRoot))
+                .map(String::as_str)
+                .collect()
+        })
+        .collect();
+
+    let root_name = artifact
+        .verified_reactors
+        .as_ref()
+        .map_or("root", |v| v.hierarchy.root_decl_name.as_str());
+
+    for i in 0..plan.reactions.len() {
+        if eff_exts[i].is_empty() {
+            continue;
+        }
+        for j in (i + 1)..plan.reactions.len() {
+            if eff_exts[j].is_empty() {
+                continue;
+            }
+            if !plan.transitive_ancestors[j].contains(&i) {
+                let r1 = &plan.reactions[i];
+                let r2 = &plan.reactions[j];
+                let ext1 = eff_exts[i][0];
+                let ext2 = eff_exts[j][0];
+                diags.push(
+                    Diagnostic::new(
+                        E_FFI_PARALLEL_EFFECT_RACE,
+                        span_of(ext1),
+                        format!(
+                            "Causally incomparable regular reactions `{}` (calling `EffectRoot` extern `{ext1}`) and `{}` (calling `EffectRoot` extern `{ext2}`) can execute concurrently under multi-worker scheduling, risking nondeterministic host-effect ordering and `1`-vs-`N` trace divergence.",
+                            r1.qualified_name, r2.qualified_name
+                        ),
+                    )
+                    .with_repairs([
+                        format!(
+                            "If `{ext1}` is deterministic and side-effect-free, register it explicitly with `HostPurity::Pure` or `HostPurity::PureObserver`"
+                        ),
+                        format!(
+                            "introduce a causal port or intra-reactor priority dependency ordering `{}` and `{}` in `γ_N({root_name})`",
+                            r1.qualified_name, r2.qualified_name
+                        ),
+                        "execute sequentially with `--threads 1` (`ReactorSim::with_threads(1)`)".to_string(),
+                    ])
+                    .with_blind_spot(
+                        "Prevents concurrent races among `HostPurity::EffectRoot` externs statically; relies on embedder honesty when opting a callback into `HostPurity::Pure` or `HostPurity::PureObserver`.",
+                    ),
+                );
+            }
+        }
+    }
+
+    if !diags.is_empty() {
+        return Err(diags);
+    }
+
+    let required: BTreeSet<String> = e_reg_first_rx.into_keys().collect();
+    host.build_parallel_view(&required, span_of)
 }
 
 /// Output format for [`render_diagnostics`].
@@ -318,6 +488,11 @@ pub fn compile_and_verify(
 
     let mut flow_lpvm = flow_res.expect("checked Ok");
     canonicalize_flow_lpvm(&unit.flow, &mut flow_lpvm);
+    let parallel_flow_procs = if reactor_res.is_some() {
+        Some(flow_lpvm.procs.clone())
+    } else {
+        None
+    };
 
     // Build lowered external signatures (`ExternSig`) and spans from `unit.flow.externs`.
     let (extern_sigs, extern_spans, raw_extern_tuples) = lower_flow_externs(&unit.flow.externs)?;
@@ -327,20 +502,25 @@ pub fn compile_and_verify(
         unit.public_roots.iter().cloned().collect();
     preserved_reactor_procs.extend(unit.proc_contracts.keys().cloned());
 
-    let (verified_reactors, step_proc_name, reactor_procs) = match reactor_res {
-        Some(Ok((verified, mut r_lpvm))) => {
-            let step_name = r_lpvm
-                .procs
-                .iter()
-                .find(|p| p.name.starts_with("step_tag_"))
-                .map(|p| p.name.clone())
-                .unwrap_or_else(|| format!("step_tag_{}", verified.hierarchy.root_decl_name));
-            canonicalize_verified_reactor_lpvm(&verified, &mut r_lpvm, &preserved_reactor_procs);
-            (Some(verified), Some(step_name), r_lpvm.procs)
-        }
-        Some(Err(_)) => unreachable!("checked above"),
-        None => (None, None, Vec::new()),
-    };
+    let (verified_reactors, step_proc_name, reactor_procs, parallel_reactor_procs) =
+        match reactor_res {
+            Some(Ok((verified, mut r_lpvm))) => {
+                let step_name = r_lpvm
+                    .procs
+                    .iter()
+                    .find(|p| p.name.starts_with("step_tag_"))
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| format!("step_tag_{}", verified.hierarchy.root_decl_name));
+                let parallel_snap = prepare_verified_reactor_lpvm_with_parallel_snapshot(
+                    &verified,
+                    &mut r_lpvm,
+                    &preserved_reactor_procs,
+                );
+                (Some(verified), Some(step_name), r_lpvm.procs, Some(parallel_snap))
+            }
+            Some(Err(_)) => unreachable!("checked above"),
+            None => (None, None, Vec::new(), None),
+        };
 
     // Stage 3: Unified `LPVM_L` Module Assembly & Contract Attachment.
     let mut merged = merge_lpvm_procs(flow_lpvm.procs, reactor_procs)?;
@@ -355,6 +535,17 @@ pub fn compile_and_verify(
         &raw_extern_tuples,
         &unit.proc_contracts,
     )?;
+
+    // Build and Stage-4 validate the un-inlined parallel `react_*` module alongside `merged`.
+    let mut parallel_lpvm = match (parallel_flow_procs, parallel_reactor_procs) {
+        (Some(f_procs), Some(r_procs)) => {
+            let mut p_mod = merge_lpvm_procs(f_procs, r_procs)?;
+            canonicalize_scalar_binops_and_moves(&mut p_mod);
+            laminar_lpvm::verify_module(&p_mod, &extern_sigs)?;
+            Some(p_mod)
+        }
+        _ => None,
+    };
 
     // Stage 4: Pre-Optimization Translation Validation via `laminar-lpvm`.
     laminar_lpvm::verify_module(&merged, &extern_sigs)?;
@@ -392,9 +583,21 @@ pub fn compile_and_verify(
 
         // Stage 6: Post-Optimization Translation Validation (Trusted Small Kernel!).
         laminar_lpvm::verify_module(&optimized, &extern_sigs)?;
+
+        // Erase proven `AssertCmp` in `parallel_lpvm` and re-run Stage 6 kernel check.
+        if let Some(ref mut p_mod) = parallel_lpvm {
+            erase_assert_cmp_in_module(p_mod);
+            laminar_lpvm::verify_module(p_mod, &extern_sigs)?;
+        }
+
         (optimized, verify_report.overflow_safe)
     } else {
         (merged, OverflowSafeSet::new())
+    };
+
+    let parallel_plan = match (&verified_reactors, parallel_lpvm) {
+        (Some(verified), Some(p_mod)) => Some(build_parallel_tag_plan(verified, p_mod)),
+        _ => None,
     };
 
     Ok(CompiledArtifact {
@@ -408,6 +611,7 @@ pub fn compile_and_verify(
         verify_horn: opts.verify_horn,
         overflow_policy: opts.overflow_policy,
         overflow_safe,
+        parallel_plan,
     })
 }
 

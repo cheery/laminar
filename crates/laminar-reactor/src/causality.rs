@@ -124,6 +124,149 @@ impl CausalitySchedule {
         }
         mask
     }
+
+    /// Computes strict transitive causal ancestors `anc_star[rid.0]` for every reaction
+    /// in `γ_N(r_root)` (`specs/013-parallel-reactor-scheduler.md` §1.2 & §3.2).
+    pub fn transitive_ancestors(&self) -> Vec<BTreeSet<ReactionNodeId>> {
+        let mut anc_star: Vec<BTreeSet<ReactionNodeId>> = vec![BTreeSet::new(); self.reactions.len()];
+        for &rid in &self.topological_order {
+            let mut acc = BTreeSet::new();
+            for &pred in &self.reactions[rid.0].predecessors {
+                acc.insert(pred);
+                for &grand in &anc_star[pred.0] {
+                    acc.insert(grand);
+                }
+            }
+            anc_star[rid.0] = acc;
+        }
+        anc_star
+    }
+
+    /// Constructs a [`StratifiedPendingMasks`] tracker initialized with all reactions
+    /// in this schedule.
+    pub fn stratified_pending_masks(&self) -> StratifiedPendingMasks {
+        StratifiedPendingMasks::from_schedule(self)
+    }
+}
+
+/// Stratified per-level 64-bit chain-bucket pending mask tracker (`M_pending(< L)`)
+/// supporting non-barrier `(M_pending(< l(n)) & anc_mask_strict(n)) == 0` dispatch for
+/// arbitrary `N > 64`, `W > 64` acyclic reaction DAGs (`specs/013-parallel-reactor-scheduler.md` §2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StratifiedPendingMasks {
+    pending_counts: Vec<[u32; 64]>,
+    level_masks: Vec<u64>,
+    prefix_pending: Vec<u64>,
+    max_level: u32,
+}
+
+impl StratifiedPendingMasks {
+    /// Initializes stratified per-level bucket counts and strict-lower-level prefix masks
+    /// from an iterator of `(level, chain_id)` pairs.
+    pub fn new<I>(max_level: u32, items: I) -> Self
+    where
+        I: IntoIterator<Item = (u32, u32)>,
+    {
+        let num_levels = (max_level as usize) + 1;
+        let mut pending_counts = vec![[0u32; 64]; num_levels];
+        let mut level_masks = vec![0u64; num_levels];
+
+        for (level, chain_id) in items {
+            let lvl = level as usize;
+            debug_assert!(lvl < num_levels, "reaction level {lvl} exceeds max_level {max_level}");
+            if lvl < num_levels {
+                let bit = (chain_id % 64) as usize;
+                pending_counts[lvl][bit] = pending_counts[lvl][bit].saturating_add(1);
+                level_masks[lvl] |= 1u64 << bit;
+            }
+        }
+
+        let mut prefix_pending = vec![0u64; num_levels];
+        for lvl in 1..num_levels {
+            prefix_pending[lvl] = prefix_pending[lvl - 1] | level_masks[lvl - 1];
+        }
+
+        Self {
+            pending_counts,
+            level_masks,
+            prefix_pending,
+            max_level,
+        }
+    }
+
+    /// Initializes stratified masks directly from a [`CausalitySchedule`].
+    pub fn from_schedule(schedule: &CausalitySchedule) -> Self {
+        Self::new(
+            schedule.max_level,
+            schedule.reactions.iter().map(|r| (r.level, r.chain_id)),
+        )
+    }
+
+    /// Maximum Kahn level tracked by this structure.
+    pub const fn max_level(&self) -> u32 {
+        self.max_level
+    }
+
+    /// Active chain bitmask `M_lvl[level]` of unfinished reactions at exact Kahn `level`.
+    pub fn level_mask(&self, level: u32) -> u64 {
+        self.level_masks.get(level as usize).copied().unwrap_or(0)
+    }
+
+    /// Strict-lower-level prefix pending mask `M_pending(< level)`.
+    pub fn prefix_mask_for_level(&self, level: u32) -> u64 {
+        let idx = level as usize;
+        if let Some(&mask) = self.prefix_pending.get(idx) {
+            mask
+        } else {
+            let last = self.max_level as usize;
+            self.prefix_pending[last] | self.level_masks[last]
+        }
+    }
+
+    /// Remaining unfinished count in bucket `(level, chain_id % 64)`.
+    pub fn pending_count(&self, level: u32, chain_id: u32) -> u32 {
+        let bit = (chain_id % 64) as usize;
+        self.pending_counts
+            .get(level as usize)
+            .map_or(0, |buckets| buckets[bit])
+    }
+
+    /// `O(1)` causality readiness check `(M_pending(< level) & anc_mask_strict) == 0`.
+    pub fn can_run(&self, level: u32, anc_mask_strict: u64) -> bool {
+        (self.prefix_mask_for_level(level) & anc_mask_strict) == 0
+    }
+
+    /// `O(1)` causality readiness check for `reaction` via [`can_run_now`].
+    pub fn can_run_reaction(&self, reaction: &ScheduledReaction) -> bool {
+        can_run_now(self.prefix_mask_for_level(reaction.level), reaction)
+    }
+
+    /// Marks one reaction at `(level, chain_id)` finished.
+    ///
+    /// Returns `true` iff bucket `(level, chain_id % 64)` dropped from `1 -> 0`,
+    /// clearing its bit in `M_lvl[level]` and updating `M_pending(< L)` for all `L > level`.
+    pub fn mark_completed(&mut self, level: u32, chain_id: u32) -> bool {
+        let lvl = level as usize;
+        let Some(buckets) = self.pending_counts.get_mut(lvl) else {
+            return false;
+        };
+        let bit = (chain_id % 64) as usize;
+        if buckets[bit] == 0 {
+            return false;
+        }
+        buckets[bit] -= 1;
+        if buckets[bit] != 0 {
+            return false;
+        }
+
+        self.level_masks[lvl] &= !(1u64 << bit);
+        let num_levels = self.level_masks.len();
+        for next_lvl in (lvl + 1)..num_levels {
+            self.prefix_pending[next_lvl] =
+                self.prefix_pending[next_lvl - 1] | self.level_masks[next_lvl - 1];
+        }
+        true
+    }
 }
 
 /// Computes compositional feedthrough interface `δ_r : I(r) -> P(O(r))` for every

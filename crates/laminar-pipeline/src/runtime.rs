@@ -3,30 +3,42 @@
 //! engine (`specs/001-flow-to-lpvm.md` §2, `specs/002-reactor-ownership.md` §3–§4,
 //! and `specs/007-host-ffi.md` §2 & §4).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::fmt;
+use std::sync::{Condvar, Mutex};
 
 use laminar_core::{Diagnostic, PlainType, ScalarType, Span};
 use laminar_lpvm::{
-    eval_proc, eval_proc_in_state_with_contracts, eval_proc_with_host_contracts,
-    extract_capabilities, val_matches_type, ContractCheckMode, EvalError, ExecState, ExecTrace,
-    HostRegistry, ResTag, RtVal, ZipVal, E_FFI_INVALID_INGRESS,
+    eval_proc, eval_proc_in_state_with_contracts, eval_proc_in_state_with_parallel_host,
+    eval_proc_with_host_contracts, extract_capabilities, remap_rtval_ids, val_matches_type,
+    ContractCheckMode, EvalError, ExecState, ExecTrace, HostRegistry, LaneLedgerDelta,
+    ParallelHostView, ResTag, RtVal, ZipVal, E_FFI_INVALID_INGRESS,
 };
 use laminar_reactor::{
     clamp_physical_floor, ActionNodeId, ActionOrigin, EventQueue, InstanceId, PortNodeId,
-    ScheduleOutcome, Tag, TriggerRef, VerifiedReactorModule,
+    ScheduleOutcome, StratifiedPendingMasks, Tag, TriggerRef, VerifiedReactorModule,
 };
 
 pub use laminar_reactor::PushOutcome;
 
-use crate::bridge::lifecycle_proc_name;
-use crate::pipeline::{validate_host_bindings, CompiledArtifact};
+use crate::bridge::{lifecycle_proc_name, DispatchTriggerSource, ParallelTagPlan};
+use crate::pipeline::{
+    validate_host_bindings, validate_parallel_host_bindings, CompiledArtifact,
+    E_SCHED_INVALID_THREADS,
+};
 
 /// Default intra-procedure goal/guard step budget per invocation or tag.
 pub const DEFAULT_STEP_BUDGET: usize = 10_000;
 
 /// Default maximum superdense tag steps per simulation run (`T03` Zeno guard).
 pub const DEFAULT_MAX_TAG_STEPS: usize = 1_024;
+
+/// Default worker thread count for [`ReactorSim`] (single-threaded `step_tag_<root>` fast path).
+pub const DEFAULT_SCHEDULER_THREADS: usize = 1;
+
+/// Maximum supported worker thread count for [`ReactorSim::with_threads`].
+pub const MAX_SCHEDULER_THREADS: usize = 256;
 
 /// Evaluates `entry(args)` deterministically in `artifact.lpvm` with zero
 /// backtracking and no external host callbacks, bounded by `step_budget`
@@ -278,6 +290,8 @@ pub struct ShutdownReport {
 /// during manual shutdown reclamation.
 pub type PendingQueueEntry = (Tag, String, RtVal);
 
+type ParallelTagOutputs = (Vec<RtVal>, Vec<RtVal>, Vec<RtVal>, ExecTrace);
+
 /// Runtime error returned by [`ReactorSim`] when a simulation configuration or
 /// superdense execution invariant fails.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -301,6 +315,15 @@ pub enum ReactorSimError {
     Eval { tag: Tag, source: EvalError },
     /// Malformed scheduled action accumulator returned from `step_tag_<root>`.
     MalformedActionSchedule { tag: Tag, detail: String },
+    /// Requested parallel worker thread count outside `1..=MAX_SCHEDULER_THREADS`
+    /// (`specs/013-parallel-reactor-scheduler.md` §5.1).
+    InvalidThreadCount {
+        requested: usize,
+        max_supported: usize,
+    },
+    /// Stage 5.5 parallel host safety / effect-race check rejected execution under `threads >= 2`
+    /// (`E-FFI-NOT-THREAD-SAFE`, `E-FFI-PARALLEL-EFFECT-RACE`, `specs/013` §3.2).
+    ParallelHostRejected { diagnostics: Vec<Diagnostic> },
 }
 
 impl fmt::Display for ReactorSimError {
@@ -338,6 +361,20 @@ impl fmt::Display for ReactorSimError {
             Self::MalformedActionSchedule { tag, detail } => {
                 write!(f, "malformed action schedule at tag {tag}: {detail}")
             }
+            Self::InvalidThreadCount {
+                requested,
+                max_supported,
+            } => write!(
+                f,
+                "invalid parallel worker thread count {requested} (expected 1..={max_supported})"
+            ),
+            Self::ParallelHostRejected { diagnostics } => {
+                let first = diagnostics
+                    .first()
+                    .map(|d| format!("[{}] {}", d.code, d.violation))
+                    .unwrap_or_else(|| "parallel host validation failed".to_string());
+                write!(f, "parallel host validation rejected execution: {first}")
+            }
         }
     }
 }
@@ -345,9 +382,40 @@ impl fmt::Display for ReactorSimError {
 impl std::error::Error for ReactorSimError {}
 
 impl ReactorSimError {
-    /// Renders underlying host-boundary `EvalError` faults (`E-FFI-*`) into structured [`Diagnostic`]s.
+    /// Renders underlying host-boundary `EvalError` faults (`E-FFI-*`) or Stage-5.5
+    /// parallel host rejections into structured [`Diagnostic`]s.
     pub fn to_ffi_diagnostic(&self, span: Span) -> Option<Diagnostic> {
         match self {
+            Self::Eval { source, .. } => source.to_ffi_diagnostic(span),
+            Self::ParallelHostRejected { diagnostics } => diagnostics.first().cloned(),
+            _ => None,
+        }
+    }
+
+    /// Renders structured diagnostics for scheduler configuration (`E-SCHED-INVALID-THREADS`),
+    /// Stage-5.5 parallel host checks (`E-FFI-NOT-THREAD-SAFE`, `E-FFI-PARALLEL-EFFECT-RACE`),
+    /// or underlying host-boundary `EvalError` faults (`specs/013` §5.1 & `NEG-03`).
+    pub fn to_diagnostic(&self, span: Span) -> Option<Diagnostic> {
+        match self {
+            Self::InvalidThreadCount {
+                requested,
+                max_supported,
+            } => Some(
+                Diagnostic::new(
+                    E_SCHED_INVALID_THREADS,
+                    span,
+                    format!(
+                        "Requested parallel worker count `{requested}` is outside the valid range `1..={max_supported}`."
+                    ),
+                )
+                .with_repair(format!(
+                    "Pass a worker thread count in `1..={max_supported}` to `ReactorSim::with_threads(n)` (use `1` for the single-threaded fast path)"
+                ))
+                .with_blind_spot(
+                    "Validates worker count bounds only; does not benchmark whether `n` exceeds physical CPU core count.",
+                ),
+            ),
+            Self::ParallelHostRejected { diagnostics } => diagnostics.first().cloned(),
             Self::Eval { source, .. } => source.to_ffi_diagnostic(span),
             _ => None,
         }
@@ -597,6 +665,7 @@ pub struct ReactorSim<'a> {
     last_tag: Option<Tag>,
     step_budget_per_tag: usize,
     max_tag_steps: usize,
+    threads: usize,
     next_resource_id: u64,
 }
 
@@ -668,6 +737,7 @@ impl<'a> ReactorSim<'a> {
             last_tag: None,
             step_budget_per_tag,
             max_tag_steps: DEFAULT_MAX_TAG_STEPS,
+            threads: DEFAULT_SCHEDULER_THREADS,
             next_resource_id,
         })
     }
@@ -721,9 +791,40 @@ impl<'a> ReactorSim<'a> {
         self
     }
 
+    /// Configures the worker thread count (`1..=MAX_SCHEDULER_THREADS`) for tag execution
+    /// (`specs/013-parallel-reactor-scheduler.md` §5.1).
+    ///
+    /// - `1` (default): single-threaded `step_tag_<root>` fast path (`0` OS threads spawned).
+    /// - `2..=256`: `std::thread::scope` multi-worker tag scheduler over `γ_N` chain masks.
+    pub fn with_threads(mut self, threads: usize) -> Result<Self, ReactorSimError> {
+        if threads == 0 || threads > MAX_SCHEDULER_THREADS {
+            return Err(ReactorSimError::InvalidThreadCount {
+                requested: threads,
+                max_supported: MAX_SCHEDULER_THREADS,
+            });
+        }
+        self.threads = threads;
+        Ok(self)
+    }
+
+    /// Returns the configured worker thread count (`1..=MAX_SCHEDULER_THREADS`).
+    pub const fn threads(&self) -> usize {
+        self.threads
+    }
+
     /// Validates `host` against `artifact.extern_sigs` (`specs/007-host-ffi.md` §2.1).
     pub fn validate_host(&self, host: &HostRegistry) -> Result<(), Vec<Diagnostic>> {
         validate_host_bindings(self.artifact, host)
+    }
+
+    /// Runs Stage-5.5 parallel host safety and effect-race checks (`E-FFI-NOT-THREAD-SAFE`,
+    /// `E-FFI-PARALLEL-EFFECT-RACE`) and builds an immutable `Send + Sync` [`ParallelHostView`]
+    /// (`specs/013-parallel-reactor-scheduler.md` §3.2).
+    pub fn validate_parallel_host(
+        &self,
+        host: &HostRegistry,
+    ) -> Result<ParallelHostView, Vec<Diagnostic>> {
+        validate_parallel_host_bindings(self.artifact, host)
     }
 
     /// Mints a fresh tracked linear `Buf` capability in this simulator's [`ExecState`]
@@ -903,6 +1004,10 @@ impl<'a> ReactorSim<'a> {
         &mut self,
         host: &mut HostRegistry,
     ) -> Result<Option<TagStepRecord>, ReactorSimError> {
+        if self.threads >= 2 {
+            validate_parallel_host_bindings(self.artifact, host)
+                .map_err(|diagnostics| ReactorSimError::ParallelHostRejected { diagnostics })?;
+        }
         if self.has_any_startup() && self.last_tag.is_none() {
             let simultaneous = if self.event_queue.peek_next_tag() == Some(Tag::ORIGIN) {
                 self.event_queue
@@ -935,6 +1040,10 @@ impl<'a> ReactorSim<'a> {
         &mut self,
         host: &mut HostRegistry,
     ) -> Result<ReactorSimTrace, ReactorSimError> {
+        if self.threads >= 2 {
+            validate_parallel_host_bindings(self.artifact, host)
+                .map_err(|diagnostics| ReactorSimError::ParallelHostRejected { diagnostics })?;
+        }
         let mut steps = Vec::new();
         while (self.has_any_startup() && self.last_tag.is_none()) || !self.event_queue.is_empty() {
             if steps.len() >= self.max_tag_steps {
@@ -962,6 +1071,10 @@ impl<'a> ReactorSim<'a> {
         mode: ShutdownMode,
         host: &mut HostRegistry,
     ) -> Result<ShutdownReport, ReactorSimError> {
+        if self.threads >= 2 {
+            validate_parallel_host_bindings(self.artifact, host)
+                .map_err(|diagnostics| ReactorSimError::ParallelHostRejected { diagnostics })?;
+        }
         // Step 1: Seal ingress.
         self.event_queue.close();
 
@@ -1036,6 +1149,10 @@ impl<'a> ReactorSim<'a> {
         &mut self,
         host: &mut HostRegistry,
     ) -> Result<(Option<Tag>, Vec<PendingQueueEntry>), ReactorSimError> {
+        if self.threads >= 2 {
+            validate_parallel_host_bindings(self.artifact, host)
+                .map_err(|diagnostics| ReactorSimError::ParallelHostRejected { diagnostics })?;
+        }
         self.event_queue.close();
         if self.has_any_startup() && self.last_tag.is_none() {
             let _ = self.step_next(host)?;
@@ -1078,6 +1195,14 @@ impl<'a> ReactorSim<'a> {
         stimuli: Vec<(Tag, Vec<RtVal>)>,
         mut host: Option<&mut HostRegistry>,
     ) -> Result<ReactorSimTrace, ReactorSimError> {
+        if self.threads >= 2 {
+            if let Some(h) = host.as_deref() {
+                validate_parallel_host_bindings(self.artifact, h).map_err(|diagnostics| {
+                    ReactorSimError::ParallelHostRejected { diagnostics }
+                })?;
+            }
+        }
+
         let mut check_prev = self.last_tag;
         for (tag, _) in &stimuli {
             if let Some(prev) = check_prev {
@@ -1214,6 +1339,16 @@ impl<'a> ReactorSim<'a> {
         }
 
         let normalized_ports = self.normalize_root_inputs(tag, ext_inputs)?;
+        let parallel_host_view = if self.threads >= 2 {
+            match host.as_deref() {
+                Some(h) => Some(validate_parallel_host_bindings(self.artifact, h).map_err(
+                    |diagnostics| ReactorSimError::ParallelHostRejected { diagnostics },
+                )?),
+                None => None,
+            }
+        } else {
+            None
+        };
         let pre_snap = self.exec_state.trace_snapshot();
         self.exec_state.reset_step_window(self.step_budget_per_tag);
 
@@ -1233,7 +1368,7 @@ impl<'a> ReactorSim<'a> {
             }
         }
 
-        // Verify all stateful slots are now populated before calling `step_tag_<root>`.
+        // Verify all stateful slots are now populated before executing regular reactions.
         let mut current_states = Vec::with_capacity(self.state_slots.len());
         for slot in &self.state_slots {
             match slot {
@@ -1248,105 +1383,133 @@ impl<'a> ReactorSim<'a> {
             }
         }
 
-        let mut args = Vec::new();
-        args.extend(current_states);
+        let startup_val = if is_origin && !is_shutdown_step {
+            port_present_unit()
+        } else {
+            port_absent()
+        };
+        let shutdown_val = if is_shutdown_step {
+            port_present_unit()
+        } else {
+            port_absent()
+        };
 
-        if self.abi.uses_startup_trig {
-            args.push(if is_origin && !is_shutdown_step {
-                port_present_unit()
-            } else {
-                port_absent()
-            });
-        }
-        if self.abi.uses_shutdown_trig {
-            args.push(if is_shutdown_step {
-                port_present_unit()
-            } else {
-                port_absent()
-            });
-        }
-
+        let mut action_trigger_vals = Vec::with_capacity(self.abi.triggered_actions.len());
         for &aid in &self.abi.triggered_actions {
             let act_inst = &self.verified.hierarchy.actions[aid.0];
             if let Some(payload) = popped_actions.remove(&act_inst.qualified_name) {
                 if act_inst.decl.payload_ty.is_unit_erased() {
-                    args.push(port_present_unit());
+                    action_trigger_vals.push(port_present_unit());
                 } else {
-                    args.push(port_present(payload));
+                    action_trigger_vals.push(port_present(payload));
                 }
             } else {
-                args.push(port_absent());
+                action_trigger_vals.push(port_absent());
             }
         }
 
-        for _ in &self.abi.scheduled_actions {
-            args.push(RtVal::List(Vec::new()));
-        }
-
-        args.extend(normalized_ports);
-
-        for a in &args {
-            observe_max_id(a, &mut self.next_resource_id);
-            register_sequential_caps_if_needed(a, &mut self.exec_state);
-        }
-
-        let use_legacy_eval = host.is_none() && has_untracked_caps(&args, &self.exec_state);
-
-        let (mut outputs, exec_trace) = if use_legacy_eval {
-            let mut entry_ids = BTreeSet::new();
-            for a in &args {
-                collect_resource_ids(a, &mut entry_ids);
-            }
-            let (mut outs, trace) = eval_proc(
-                &self.artifact.lpvm,
-                &self.abi.step_proc_name,
-                args,
-                self.step_budget_per_tag,
-            )
-            .map_err(|source| ReactorSimError::Eval { tag, source })?;
-            let mut queued_ids = BTreeSet::new();
-            self.collect_queued_cap_ids(&mut queued_ids);
-            if !queued_ids.is_empty() {
-                for out_val in &mut outs {
-                    retag_colliding_fresh_ids(
-                        out_val,
-                        &entry_ids,
-                        &queued_ids,
-                        &mut self.next_resource_id,
-                    );
-                }
-            }
-            (outs, trace)
+        let (next_state, sched_lists, mut root_outputs, exec_trace) = if self.threads >= 2 {
+            let plan = self
+                .artifact
+                .parallel_plan
+                .as_ref()
+                .ok_or(ReactorSimError::MissingReactorArtifact)?;
+            let contract_mode = effective_artifact_contract_mode(self.artifact, host.as_deref());
+            self.execute_regular_tag_parallel(
+                tag,
+                plan,
+                current_states,
+                startup_val,
+                shutdown_val,
+                action_trigger_vals,
+                normalized_ports,
+                parallel_host_view,
+                contract_mode,
+                &pre_snap,
+            )?
         } else {
-            let mode = effective_artifact_contract_mode(self.artifact, host.as_deref());
-            let outs = eval_proc_in_state_with_contracts(
-                &self.artifact.lpvm,
-                &self.abi.step_proc_name,
-                args,
-                &mut self.exec_state,
-                host,
-                &self.artifact.extern_contracts,
-                mode,
-            )
-            .map_err(|source| ReactorSimError::Eval { tag, source })?;
-            let post_snap = self.exec_state.trace_snapshot();
-            let trace = build_per_tag_trace(&pre_snap, &post_snap, &outs);
-            (outs, trace)
+            let mut args = Vec::new();
+            args.extend(current_states);
+
+            if self.abi.uses_startup_trig {
+                args.push(startup_val);
+            }
+            if self.abi.uses_shutdown_trig {
+                args.push(shutdown_val);
+            }
+
+            args.extend(action_trigger_vals);
+
+            for _ in &self.abi.scheduled_actions {
+                args.push(RtVal::List(Vec::new()));
+            }
+
+            args.extend(normalized_ports);
+
+            for a in &args {
+                observe_max_id(a, &mut self.next_resource_id);
+                register_sequential_caps_if_needed(a, &mut self.exec_state);
+            }
+
+            let use_legacy_eval = host.is_none() && has_untracked_caps(&args, &self.exec_state);
+
+            let (mut outputs, exec_trace) = if use_legacy_eval {
+                let mut entry_ids = BTreeSet::new();
+                for a in &args {
+                    collect_resource_ids(a, &mut entry_ids);
+                }
+                let (mut outs, trace) = eval_proc(
+                    &self.artifact.lpvm,
+                    &self.abi.step_proc_name,
+                    args,
+                    self.step_budget_per_tag,
+                )
+                .map_err(|source| ReactorSimError::Eval { tag, source })?;
+                let mut queued_ids = BTreeSet::new();
+                self.collect_queued_cap_ids(&mut queued_ids);
+                if !queued_ids.is_empty() {
+                    for out_val in &mut outs {
+                        retag_colliding_fresh_ids(
+                            out_val,
+                            &entry_ids,
+                            &queued_ids,
+                            &mut self.next_resource_id,
+                        );
+                    }
+                }
+                (outs, trace)
+            } else {
+                let mode = effective_artifact_contract_mode(self.artifact, host.as_deref());
+                let outs = eval_proc_in_state_with_contracts(
+                    &self.artifact.lpvm,
+                    &self.abi.step_proc_name,
+                    args,
+                    &mut self.exec_state,
+                    host,
+                    &self.artifact.extern_contracts,
+                    mode,
+                )
+                .map_err(|source| ReactorSimError::Eval { tag, source })?;
+                let post_snap = self.exec_state.trace_snapshot();
+                let trace = build_per_tag_trace(&pre_snap, &post_snap, &outs);
+                (outs, trace)
+            };
+
+            for out_val in &outputs {
+                observe_max_id(out_val, &mut self.next_resource_id);
+            }
+
+            let n_state = self.abi.stateful_instances.len();
+            let n_sched = self.abi.scheduled_actions.len();
+            let n_out_ports = self.abi.root_outputs.len();
+            debug_assert_eq!(outputs.len(), n_state + n_sched + n_out_ports);
+
+            let mut out_iter = outputs.drain(..);
+            let next_state: Vec<RtVal> = out_iter.by_ref().take(n_state).collect();
+            let sched_lists: Vec<RtVal> = out_iter.by_ref().take(n_sched).collect();
+            let root_outputs: Vec<RtVal> = out_iter.collect();
+            (next_state, sched_lists, root_outputs, exec_trace)
         };
-
-        for out_val in &outputs {
-            observe_max_id(out_val, &mut self.next_resource_id);
-        }
-
-        let n_state = self.abi.stateful_instances.len();
-        let n_sched = self.abi.scheduled_actions.len();
-        let n_out_ports = self.abi.root_outputs.len();
-        debug_assert_eq!(outputs.len(), n_state + n_sched + n_out_ports);
-
-        let mut out_iter = outputs.drain(..);
-        let next_state: Vec<RtVal> = out_iter.by_ref().take(n_state).collect();
-        let sched_lists: Vec<RtVal> = out_iter.by_ref().take(n_sched).collect();
-        let mut root_outputs: Vec<RtVal> = out_iter.collect();
 
         for (idx, opt_st_out) in startup_root_outs.into_iter().enumerate() {
             if let Some(val) = opt_st_out {
@@ -1373,6 +1536,222 @@ impl<'a> ReactorSim<'a> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn execute_regular_tag_parallel(
+        &mut self,
+        tag: Tag,
+        plan: &ParallelTagPlan,
+        current_states: Vec<RtVal>,
+        startup_val: RtVal,
+        shutdown_val: RtVal,
+        action_trigger_vals: Vec<RtVal>,
+        normalized_ports: Vec<RtVal>,
+        parallel_host: Option<ParallelHostView>,
+        contract_mode: ContractCheckMode,
+        pre_snap: &ExecTrace,
+    ) -> Result<ParallelTagOutputs, ReactorSimError> {
+        let k = plan.reactions.len();
+
+        // Ensure canonical IDs minted at commit stay strictly above all entry and queued IDs.
+        for v in current_states
+            .iter()
+            .chain(action_trigger_vals.iter())
+            .chain(normalized_ports.iter())
+        {
+            observe_max_id(v, &mut self.next_resource_id);
+            register_sequential_caps_if_needed(v, &mut self.exec_state);
+            self.exec_state.observe_rtval_ids(v);
+        }
+        let mut queued_ids = BTreeSet::new();
+        self.collect_queued_cap_ids(&mut queued_ids);
+        for &qid in &queued_ids {
+            self.exec_state.observe_canonical_id(qid);
+        }
+        if self.next_resource_id > 1 {
+            self.exec_state
+                .observe_canonical_id(self.next_resource_id - 1);
+        }
+
+        let mut port_values: Vec<Option<RtVal>> =
+            vec![Some(port_absent()); self.verified.hierarchy.ports.len()];
+        for (&root_in_pid, val) in self.abi.root_inputs.iter().zip(normalized_ports) {
+            let canon = plan.canonical_port[root_in_pid.0];
+            port_values[canon.0] = Some(val);
+        }
+
+        let masks = StratifiedPendingMasks::new(
+            plan.max_level,
+            plan.reactions.iter().map(|r| (r.level, r.chain_id)),
+        );
+        let mut status = vec![SlotStatus::Pending; k];
+        let mut ready_queue: BinaryHeap<Reverse<usize>> = BinaryHeap::new();
+        for r in &plan.reactions {
+            if masks.can_run(r.level, r.anc_mask_strict) {
+                status[r.topo_rank] = SlotStatus::Queued;
+                ready_queue.push(Reverse(r.topo_rank));
+            }
+        }
+
+        let dispatch_state = TagDispatchState {
+            masks,
+            status,
+            ready_queue,
+            active_workers: 0,
+            earliest_fault_rank: k,
+            port_values,
+            action_trigger_values: action_trigger_vals.into_iter().map(Some).collect(),
+            state_slots: current_states.into_iter().map(Some).collect(),
+            actq_slots: vec![Some(RtVal::List(Vec::new())); self.abi.scheduled_actions.len()],
+            outcomes: (0..k).map(|_| None).collect(),
+        };
+
+        let effective_workers = self
+            .threads
+            .min(plan.num_chains.max(1) as usize)
+            .min(k.max(1));
+
+        let state_mu = Mutex::new(dispatch_state);
+        let cv = Condvar::new();
+        let step_budget = self.step_budget_per_tag;
+        let extern_contracts = &self.artifact.extern_contracts;
+        let parallel_host_ref = parallel_host.as_ref();
+        let startup_ref = &startup_val;
+        let shutdown_ref = &shutdown_val;
+
+        if k > 0 {
+            if effective_workers <= 1 {
+                parallel_worker_loop(
+                    &state_mu,
+                    &cv,
+                    plan,
+                    startup_ref,
+                    shutdown_ref,
+                    step_budget,
+                    parallel_host_ref,
+                    extern_contracts,
+                    contract_mode,
+                );
+            } else {
+                std::thread::scope(|scope| {
+                    for _ in 0..effective_workers {
+                        scope.spawn(|| {
+                            parallel_worker_loop(
+                                &state_mu,
+                                &cv,
+                                plan,
+                                startup_ref,
+                                shutdown_ref,
+                                step_budget,
+                                parallel_host_ref,
+                                extern_contracts,
+                                contract_mode,
+                            );
+                        });
+                    }
+                });
+            }
+        }
+
+        let mut st = state_mu.into_inner().expect("unpoisoned dispatch mutex");
+
+        // Downward-closed canonical fault precedence & cumulative step-budget check (`specs/013` §4.3).
+        let mut acc_steps = self.exec_state.steps();
+        for rank in 0..k {
+            match st.outcomes[rank].as_ref() {
+                Some(ReactionExecOutcome::Err { error, steps }) => {
+                    if acc_steps + steps > self.step_budget_per_tag
+                        && !matches!(error, EvalError::StepBudgetExceeded { .. })
+                    {
+                        return Err(ReactorSimError::Eval {
+                            tag,
+                            source: EvalError::StepBudgetExceeded {
+                                budget: self.step_budget_per_tag,
+                            },
+                        });
+                    }
+                    return Err(ReactorSimError::Eval {
+                        tag,
+                        source: error.clone(),
+                    });
+                }
+                Some(ReactionExecOutcome::Ok { delta }) => {
+                    acc_steps += delta.steps;
+                    if acc_steps > self.step_budget_per_tag {
+                        return Err(ReactorSimError::Eval {
+                            tag,
+                            source: EvalError::StepBudgetExceeded {
+                                budget: self.step_budget_per_tag,
+                            },
+                        });
+                    }
+                }
+                Some(ReactionExecOutcome::Skipped) | None => {}
+            }
+        }
+
+        // Canonical tag-commit ID remapping in strict `regular_order` (`specs/013` §4.1).
+        let mut remap: BTreeMap<u64, u64> = BTreeMap::new();
+        for outcome in &st.outcomes {
+            if let Some(ReactionExecOutcome::Ok { delta }) = outcome {
+                self.exec_state
+                    .allocate_canonical_ids_for_delta(delta, &mut remap);
+            }
+        }
+        for outcome in std::mem::take(&mut st.outcomes) {
+            if let Some(ReactionExecOutcome::Ok { delta }) = outcome {
+                self.exec_state.apply_remapped_delta(delta, &remap);
+            }
+        }
+
+        let mut next_state: Vec<RtVal> = st
+            .state_slots
+            .into_iter()
+            .map(|s| s.expect("post-tag state slot"))
+            .collect();
+        let mut sched_lists: Vec<RtVal> = st
+            .actq_slots
+            .into_iter()
+            .map(|s| s.expect("post-tag actq slot"))
+            .collect();
+        let mut root_outputs: Vec<RtVal> = Vec::with_capacity(self.abi.root_outputs.len());
+        for &out_pid in &self.abi.root_outputs {
+            let canon = plan.canonical_port[out_pid.0];
+            let val = if self.verified.hierarchy.ports[canon.0].ty.is_linear() {
+                st.port_values[canon.0]
+                    .take()
+                    .unwrap_or_else(port_absent)
+            } else {
+                st.port_values[canon.0]
+                    .clone()
+                    .unwrap_or_else(port_absent)
+            };
+            root_outputs.push(val);
+        }
+
+        for v in &mut next_state {
+            remap_rtval_ids(v, &remap);
+            observe_max_id(v, &mut self.next_resource_id);
+        }
+        for v in &mut sched_lists {
+            remap_rtval_ids(v, &remap);
+            observe_max_id(v, &mut self.next_resource_id);
+        }
+        for v in &mut root_outputs {
+            remap_rtval_ids(v, &remap);
+            observe_max_id(v, &mut self.next_resource_id);
+        }
+
+        let mut all_outs =
+            Vec::with_capacity(next_state.len() + sched_lists.len() + root_outputs.len());
+        all_outs.extend(next_state.iter().cloned());
+        all_outs.extend(sched_lists.iter().cloned());
+        all_outs.extend(root_outputs.iter().cloned());
+        let post_snap = self.exec_state.trace_snapshot();
+        let exec_trace = build_per_tag_trace(pre_snap, &post_snap, &all_outs);
+
+        Ok((next_state, sched_lists, root_outputs, exec_trace))
+    }
+
     fn execute_shutdown_tag(
         &mut self,
         tag: Tag,
@@ -1391,10 +1770,10 @@ impl<'a> ReactorSim<'a> {
         self.exec_state.reset_step_window(self.step_budget_per_tag);
         let mut root_outputs = vec![port_absent(); self.abi.root_outputs.len()];
 
-        // 1. If any regular reaction uses `shutdown` (`S_r / S_r` or stateless), run `step_tag_<root>`
-        //    with `shutdown_in = Present(())` before destructive `S_r / 1` reactions consume state.
+        // 1. If any regular reaction uses `shutdown` (`S_r / S_r` or stateless), run regular
+        //    reactions with `shutdown_in = Present(())` before destructive `S_r / 1` reactions consume state.
         if self.abi.uses_shutdown_trig {
-            let mut args = Vec::new();
+            let mut current_states = Vec::with_capacity(self.state_slots.len());
             for slot in &self.state_slots {
                 let Some(v) = slot else {
                     let actual = self.state_slots.iter().filter(|s| s.is_some()).count();
@@ -1403,38 +1782,67 @@ impl<'a> ReactorSim<'a> {
                         actual,
                     });
                 };
-                args.push(v.clone());
+                current_states.push(v.clone());
             }
-            if self.abi.uses_startup_trig {
-                args.push(port_absent());
-            }
-            args.push(port_present_unit());
-            for _ in &self.abi.triggered_actions {
-                args.push(port_absent());
-            }
-            for _ in &self.abi.scheduled_actions {
-                args.push(RtVal::List(Vec::new()));
-            }
-            args.extend(vec![port_absent(); self.abi.root_inputs.len()]);
 
-            let mode = effective_artifact_contract_mode(self.artifact, Some(host));
-            let outs = eval_proc_in_state_with_contracts(
-                &self.artifact.lpvm,
-                &self.abi.step_proc_name,
-                args,
-                &mut self.exec_state,
-                Some(host),
-                &self.artifact.extern_contracts,
-                mode,
-            )
-            .map_err(|source| ReactorSimError::Eval { tag, source })?;
+            let (next_state, sched_lists, reg_root_outs) = if self.threads >= 2 {
+                let parallel_host = validate_parallel_host_bindings(self.artifact, host)
+                    .map_err(|diagnostics| ReactorSimError::ParallelHostRejected { diagnostics })?;
+                let plan = self
+                    .artifact
+                    .parallel_plan
+                    .as_ref()
+                    .ok_or(ReactorSimError::MissingReactorArtifact)?;
+                let mode = effective_artifact_contract_mode(self.artifact, Some(host));
+                let (ns, sl, ro, _tr) = self.execute_regular_tag_parallel(
+                    tag,
+                    plan,
+                    current_states,
+                    port_absent(),
+                    port_present_unit(),
+                    vec![port_absent(); self.abi.triggered_actions.len()],
+                    vec![port_absent(); self.abi.root_inputs.len()],
+                    Some(parallel_host),
+                    mode,
+                    &pre_snap,
+                )?;
+                (ns, sl, ro)
+            } else {
+                let mut args = current_states;
+                if self.abi.uses_startup_trig {
+                    args.push(port_absent());
+                }
+                args.push(port_present_unit());
+                for _ in &self.abi.triggered_actions {
+                    args.push(port_absent());
+                }
+                for _ in &self.abi.scheduled_actions {
+                    args.push(RtVal::List(Vec::new()));
+                }
+                args.extend(vec![port_absent(); self.abi.root_inputs.len()]);
 
-            let n_state = self.abi.stateful_instances.len();
-            let n_sched = self.abi.scheduled_actions.len();
-            let mut out_iter = outs.into_iter();
-            let next_state: Vec<RtVal> = out_iter.by_ref().take(n_state).collect();
-            let sched_lists: Vec<RtVal> = out_iter.by_ref().take(n_sched).collect();
-            root_outputs = out_iter.collect();
+                let mode = effective_artifact_contract_mode(self.artifact, Some(host));
+                let outs = eval_proc_in_state_with_contracts(
+                    &self.artifact.lpvm,
+                    &self.abi.step_proc_name,
+                    args,
+                    &mut self.exec_state,
+                    Some(host),
+                    &self.artifact.extern_contracts,
+                    mode,
+                )
+                .map_err(|source| ReactorSimError::Eval { tag, source })?;
+
+                let n_state = self.abi.stateful_instances.len();
+                let n_sched = self.abi.scheduled_actions.len();
+                let mut out_iter = outs.into_iter();
+                let next_state: Vec<RtVal> = out_iter.by_ref().take(n_state).collect();
+                let sched_lists: Vec<RtVal> = out_iter.by_ref().take(n_sched).collect();
+                let reg_root_outs: Vec<RtVal> = out_iter.collect();
+                (next_state, sched_lists, reg_root_outs)
+            };
+
+            root_outputs = reg_root_outs;
 
             for (slot, val) in self.state_slots.iter_mut().zip(next_state) {
                 *slot = Some(val);
@@ -1849,5 +2257,309 @@ fn retag_colliding_fresh_ids(
         | RtVal::Bytes(_)
         | RtVal::Inl(None)
         | RtVal::Inr(None) => {}
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotStatus {
+    Pending,
+    Queued,
+    Dispatched,
+    Completed,
+    Skipped,
+    Faulted,
+}
+
+#[derive(Debug)]
+enum ReactionExecOutcome {
+    Skipped,
+    Ok { delta: LaneLedgerDelta },
+    Err { error: EvalError, steps: usize },
+}
+
+#[derive(Debug)]
+struct TagDispatchState {
+    masks: StratifiedPendingMasks,
+    status: Vec<SlotStatus>,
+    ready_queue: BinaryHeap<Reverse<usize>>,
+    active_workers: usize,
+    earliest_fault_rank: usize,
+    port_values: Vec<Option<RtVal>>,
+    action_trigger_values: Vec<Option<RtVal>>,
+    state_slots: Vec<Option<RtVal>>,
+    actq_slots: Vec<Option<RtVal>>,
+    outcomes: Vec<Option<ReactionExecOutcome>>,
+}
+
+fn mark_completed_and_enqueue(
+    st: &mut TagDispatchState,
+    plan: &ParallelTagPlan,
+    level: u32,
+    chain_id: u32,
+) {
+    if st.masks.mark_completed(level, chain_id) {
+        let next_start = (level as usize) + 1;
+        for (lvl_idx, ranks) in plan.reactions_by_level.iter().enumerate().skip(next_start) {
+            let prefix = st.masks.prefix_mask_for_level(lvl_idx as u32);
+            for &cand_rank in ranks {
+                if st.status[cand_rank] == SlotStatus::Pending
+                    && cand_rank < st.earliest_fault_rank
+                    && (prefix & plan.reactions[cand_rank].anc_mask_strict) == 0
+                {
+                    st.status[cand_rank] = SlotStatus::Queued;
+                    st.ready_queue.push(Reverse(cand_rank));
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parallel_worker_loop(
+    state_mu: &Mutex<TagDispatchState>,
+    cv: &Condvar,
+    plan: &ParallelTagPlan,
+    startup_val: &RtVal,
+    shutdown_val: &RtVal,
+    step_budget: usize,
+    parallel_host: Option<&ParallelHostView>,
+    extern_contracts: &BTreeMap<String, laminar_core::ProcContracts>,
+    contract_mode: ContractCheckMode,
+) {
+    loop {
+        let work_item: Option<(usize, Vec<RtVal>)> = {
+            let mut st = state_mu.lock().expect("unpoisoned dispatch mutex");
+            loop {
+                if let Some(Reverse(rank)) = st.ready_queue.pop() {
+                    if rank > st.earliest_fault_rank {
+                        st.status[rank] = SlotStatus::Skipped;
+                        continue;
+                    }
+
+                    let r = &plan.reactions[rank];
+                    let all_absent = !r.triggers.is_empty()
+                        && r.triggers.iter().all(|t| match t {
+                            DispatchTriggerSource::Startup => matches!(startup_val, RtVal::Inl(None)),
+                            DispatchTriggerSource::Shutdown => {
+                                matches!(shutdown_val, RtVal::Inl(None))
+                            }
+                            DispatchTriggerSource::Port { canon_port, .. } => matches!(
+                                st.port_values[canon_port.0].as_ref(),
+                                Some(RtVal::Inl(None))
+                            ),
+                            DispatchTriggerSource::Action { action_slot, .. } => matches!(
+                                st.action_trigger_values[*action_slot].as_ref(),
+                                Some(RtVal::Inl(None))
+                            ),
+                        });
+
+                    if all_absent {
+                        for eff in &r.effects {
+                            if !eff.is_multi_writer_shared {
+                                st.port_values[eff.canon_port.0] = Some(port_absent());
+                            }
+                        }
+                        st.outcomes[rank] = Some(ReactionExecOutcome::Skipped);
+                        st.status[rank] = SlotStatus::Completed;
+                        mark_completed_and_enqueue(&mut st, plan, r.level, r.chain_id);
+                        cv.notify_all();
+                        continue;
+                    }
+
+                    // Exclusive input extraction matching `lower_reaction_proc`.
+                    let mut args = Vec::new();
+                    if let Some(s_slot) = r.state_slot {
+                        args.push(
+                            st.state_slots[s_slot]
+                                .take()
+                                .expect("exclusive reaction state slot"),
+                        );
+                    }
+
+                    if r.triggers.len() == 1 {
+                        match &r.triggers[0] {
+                            DispatchTriggerSource::Startup | DispatchTriggerSource::Shutdown => {}
+                            DispatchTriggerSource::Port {
+                                canon_port,
+                                is_linear,
+                                is_unit_erased,
+                            } => {
+                                let raw = if *is_linear {
+                                    st.port_values[canon_port.0]
+                                        .take()
+                                        .expect("linear trigger port")
+                                } else {
+                                    st.port_values[canon_port.0]
+                                        .clone()
+                                        .expect("shared trigger port")
+                                };
+                                if !*is_unit_erased {
+                                    if let RtVal::Inr(Some(payload)) = raw {
+                                        args.push(*payload);
+                                    } else {
+                                        unreachable!("checked present non-unit trigger port");
+                                    }
+                                }
+                            }
+                            DispatchTriggerSource::Action {
+                                action_slot,
+                                is_linear,
+                                is_unit_erased,
+                            } => {
+                                let raw = if *is_linear {
+                                    st.action_trigger_values[*action_slot]
+                                        .take()
+                                        .expect("linear trigger action")
+                                } else {
+                                    st.action_trigger_values[*action_slot]
+                                        .clone()
+                                        .expect("shared trigger action")
+                                };
+                                if !*is_unit_erased {
+                                    if let RtVal::Inr(Some(payload)) = raw {
+                                        args.push(*payload);
+                                    } else {
+                                        unreachable!("checked present non-unit trigger action");
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for trig in &r.triggers {
+                            match trig {
+                                DispatchTriggerSource::Startup => args.push(startup_val.clone()),
+                                DispatchTriggerSource::Shutdown => args.push(shutdown_val.clone()),
+                                DispatchTriggerSource::Port {
+                                    canon_port,
+                                    is_linear,
+                                    ..
+                                } => {
+                                    let raw = if *is_linear {
+                                        st.port_values[canon_port.0]
+                                            .take()
+                                            .expect("linear trigger port")
+                                    } else {
+                                        st.port_values[canon_port.0]
+                                            .clone()
+                                            .expect("shared trigger port")
+                                    };
+                                    args.push(raw);
+                                }
+                                DispatchTriggerSource::Action {
+                                    action_slot,
+                                    is_linear,
+                                    ..
+                                } => {
+                                    let raw = if *is_linear {
+                                        st.action_trigger_values[*action_slot]
+                                            .take()
+                                            .expect("linear trigger action")
+                                    } else {
+                                        st.action_trigger_values[*action_slot]
+                                            .clone()
+                                            .expect("shared trigger action")
+                                    };
+                                    args.push(raw);
+                                }
+                            }
+                        }
+                    }
+
+                    for &canon_port in &r.sources {
+                        args.push(
+                            st.port_values[canon_port.0]
+                                .clone()
+                                .expect("unrestricted source port"),
+                        );
+                    }
+
+                    for eff in &r.effects {
+                        if eff.is_multi_writer_shared {
+                            args.push(
+                                st.port_values[eff.canon_port.0]
+                                    .take()
+                                    .expect("multi-writer shared port"),
+                            );
+                        }
+                    }
+
+                    for &a_slot in &r.scheduled_action_slots {
+                        args.push(
+                            st.actq_slots[a_slot]
+                                .take()
+                                .expect("exclusive actq slot"),
+                        );
+                    }
+
+                    st.status[rank] = SlotStatus::Dispatched;
+                    st.active_workers += 1;
+                    break Some((rank, args));
+                }
+
+                let any_pending_below_fault = (0..st.earliest_fault_rank)
+                    .any(|i| matches!(st.status[i], SlotStatus::Pending | SlotStatus::Queued));
+                if !any_pending_below_fault {
+                    break None;
+                }
+                st = cv.wait(st).expect("unpoisoned dispatch mutex");
+            }
+        };
+
+        let Some((rank, args)) = work_item else {
+            return;
+        };
+
+        let r = &plan.reactions[rank];
+
+        // Lock-free worker execution in disjoint reaction-local capability ID lane.
+        let eval_result: Result<(Vec<RtVal>, LaneLedgerDelta), (EvalError, usize)> = (|| {
+            let mut local_state = ExecState::new_for_lane(step_budget, r.reaction_id.0 as u64)
+                .map_err(|e| (e, 0))?;
+            for arg in &args {
+                local_state
+                    .seed_entry_val(arg)
+                    .map_err(|e| (e, local_state.steps()))?;
+            }
+            let outs = eval_proc_in_state_with_parallel_host(
+                &plan.lpvm,
+                &r.proc_name,
+                args,
+                &mut local_state,
+                parallel_host,
+                extern_contracts,
+                contract_mode,
+            )
+            .map_err(|e| (e, local_state.steps()))?;
+            let delta = local_state.take_lane_delta();
+            Ok((outs, delta))
+        })();
+
+        // Commit reaction outputs or fault, update stratified chain masks, and wake peers.
+        let mut st = state_mu.lock().expect("unpoisoned dispatch mutex");
+        st.active_workers -= 1;
+        match eval_result {
+            Ok((outs, delta)) => {
+                let mut out_iter = outs.into_iter();
+                if let Some(s_slot) = r.state_slot {
+                    st.state_slots[s_slot] = Some(out_iter.next().expect("react state output"));
+                }
+                for eff in &r.effects {
+                    st.port_values[eff.canon_port.0] =
+                        Some(out_iter.next().expect("react effect output"));
+                }
+                for &a_slot in &r.scheduled_action_slots {
+                    st.actq_slots[a_slot] = Some(out_iter.next().expect("react actq output"));
+                }
+                st.outcomes[rank] = Some(ReactionExecOutcome::Ok { delta });
+                st.status[rank] = SlotStatus::Completed;
+            }
+            Err((error, steps)) => {
+                st.outcomes[rank] = Some(ReactionExecOutcome::Err { error, steps });
+                st.status[rank] = SlotStatus::Faulted;
+                st.earliest_fault_rank = st.earliest_fault_rank.min(rank);
+            }
+        }
+        mark_completed_and_enqueue(&mut st, plan, r.level, r.chain_id);
+        cv.notify_all();
     }
 }

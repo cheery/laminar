@@ -5223,4 +5223,145 @@ mod tests {
             oob_err[0].violation
         );
     }
+
+    #[test]
+    fn bug_011_large_octagon_negative_cycle_with_i64_min_bounds_returns_bot_without_overflow() {
+        use super::OctDomain;
+
+        // Build a closed 66-variable (`dim = 132`) bounded octagon so pairwise
+        // coherence populates finite entries across all dimensions, matching
+        // large multi-child ADT reactor `step_tag` verification states.
+        let mut base = OctDomain::top();
+        base.add_var_ge("v_0", 0);
+        base.add_var_le("v_0", 1000);
+        base.add_var_ge("v_1", 0);
+        base.add_var_le("v_1", 1000);
+        for idx in 2..66 {
+            let name = format!("v_{idx}");
+            base.add_var_eq(&name, i128::from(idx as i64));
+        }
+        assert!(!base.is_bot());
+
+        // Trigger the exact `check_add_overflow` high-side query:
+        // `-v_0 - v_1 <= -(i64::MAX + 1)` (`v_0 + v_1 >= 2^63`), which forms a
+        // negative cycle of weight `~ -2^64` against `v_0 <= 1000, v_1 <= 1000`.
+        let mut hi_overflow = base.clone();
+        hi_overflow.add_neg_sum_le("v_0", "v_1", -(i128::from(i64::MAX) + 1));
+        assert!(
+            hi_overflow.is_bot(),
+            "unsatisfiable high-side i64 overflow query must reduce cleanly to bot"
+        );
+
+        // Trigger the matching low-side query: `v_0 + v_1 <= i64::MIN - 1`.
+        let mut lo_overflow = base.clone();
+        lo_overflow.add_sum_le("v_0", "v_1", i128::from(i64::MIN) - 1);
+        assert!(
+            lo_overflow.is_bot(),
+            "unsatisfiable low-side i64 overflow query must reduce cleanly to bot"
+        );
+
+        // Extreme `i128` boundary operations must never panic on negation/add/sub.
+        let mut extreme = OctDomain::top();
+        extreme.add_var_ge("e0", i128::MIN);
+        extreme.add_var_le("e0", i128::MAX);
+        extreme.add_diff_eq("e1", "e2", i128::MIN);
+        extreme.add_sum_eq("e3", "e4", i128::MIN);
+        extreme.add_diff_ne("z_var", "a_var", i128::MIN);
+        extreme.add_var_ne("e5", i128::MIN);
+        extreme.add_var_ne("e6", i128::MAX);
+        extreme.add_cmp_normalized(CmpOp::Ge, Some("e7"), i128::MIN, None, i128::MAX);
+        extreme.add_cmp_normalized(CmpOp::Lt, None, i128::MAX, Some("e8"), i128::MIN);
+        let _ = extreme.first_sat_branch(4);
+
+        // End-to-end strict-i64 verification of a 66-variable procedure performing
+        // `add_int` (exercises `check_add_overflow` -> `add_neg_sum_le` on >= 66 vars).
+        let int_ty = PlainType::int();
+        let mut inputs = Vec::with_capacity(66);
+        let mut requires = Vec::with_capacity(68);
+        for idx in 0..66 {
+            let name = format!("x_{idx}");
+            inputs.push(TypedReg::new(name.clone(), int_ty.clone()));
+            if idx < 2 {
+                requires.push(atom(CmpOp::Ge, var(&name), cst(0)));
+                requires.push(atom(CmpOp::Le, var(&name), cst(1000)));
+            } else {
+                requires.push(atom(CmpOp::Eq, var(&name), cst(idx as i64)));
+            }
+        }
+        let proc_ir = LpvmProc::new(
+            "large_strict_add",
+            inputs,
+            vec![TypedReg::new("sum_0", int_ty.clone())],
+            LpvmBody::done(vec![LpvmGoal::PrimOp {
+                op: "add_int".into(),
+                inputs: vec![LpvmVal::reg("x_0"), LpvmVal::reg("x_1")],
+                outputs: vec![TypedReg::new("sum_0", int_ty)],
+            }]),
+        )
+        .with_contracts(ProcContracts {
+            requires,
+            ensures: vec![
+                atom(CmpOp::Ge, var("sum_0"), cst(0)),
+                atom(CmpOp::Le, var("sum_0"), cst(2000)),
+            ],
+            decreases: None,
+        });
+        let module = LpvmModule {
+            procs: vec![proc_ir],
+        };
+        verify_module_with_config(
+            &module,
+            &PrimRegistry::with_builtins(),
+            &VerifyConfig::strict_i64(),
+        )
+        .expect("66-variable strict-i64 addition must verify cleanly without DBM overflow");
+    }
+
+    #[test]
+    fn bug_011_satisfiable_large_octagon_with_i64_extremes_preserves_exact_tight_closure() {
+        use super::OctDomain;
+
+        let mut sat = OctDomain::top();
+        sat.add_var_ge("v_0", 0);
+        sat.add_var_le("v_0", 10_000);
+        for idx in 1..66 {
+            let name = format!("v_{idx}");
+            sat.add_var_eq(&name, i128::from(idx as i64));
+        }
+
+        // Exact i64::MIN / i64::MAX bounds on additional dimensions in the large DBM.
+        let min64 = i128::from(i64::MIN);
+        let max64 = i128::from(i64::MAX);
+        sat.add_var_ge("lo_var", min64);
+        sat.add_var_le("lo_var", min64 + 10);
+        sat.add_var_ge("hi_var", max64 - 10);
+        sat.add_var_le("hi_var", max64);
+        sat.add_diff_eq("lo_alias", "lo_var", 0);
+        sat.add_diff_eq("hi_alias", "hi_var", 0);
+
+        // Tight integer parity (`2 * p <= 1` => `p <= 0`) and `Oct_≠` endpoint tightening (`T06`).
+        sat.add_var_ge("p_a", 0);
+        sat.add_var_ge("p_b", 0);
+        sat.add_diff_eq("p_a", "p_b", 0);
+        sat.add_sum_le("p_a", "p_b", 1);
+
+        sat.add_var_ge("nz", 0);
+        sat.add_var_le("nz", 2);
+        sat.add_var_ne("nz", 0);
+        sat.add_var_ne("nz", 2);
+
+        assert!(!sat.is_bot());
+        assert_eq!(sat.var_bounds("lo_var"), (Some(min64), Some(min64 + 10)));
+        assert_eq!(sat.var_bounds("lo_alias"), (Some(min64), Some(min64 + 10)));
+        assert_eq!(sat.var_bounds("hi_var"), (Some(max64 - 10), Some(max64)));
+        assert_eq!(sat.var_bounds("hi_alias"), (Some(max64 - 10), Some(max64)));
+        assert_eq!(
+            sat.sum_bounds("lo_var", "hi_var"),
+            (Some(min64 + max64 - 10), Some(min64 + max64 + 10))
+        );
+        assert_eq!(sat.var_bounds("p_a"), (Some(0), Some(0)));
+        assert_eq!(sat.var_bounds("p_b"), (Some(0), Some(0)));
+        assert_eq!(sat.var_bounds("nz"), (Some(1), Some(1)));
+        assert!(sat.diseqs().is_empty());
+    }
 }

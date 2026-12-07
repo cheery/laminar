@@ -16,7 +16,9 @@ use laminar_core::{CmpOp, LinTerm, PosTerm, RelAtom};
 pub const DEFAULT_MAX_SPLITS: usize = 16;
 
 /// Overflow-safe internal infinity sentinel for signed DBM entries.
-const INF: i128 = i128::MAX / 4;
+/// Chosen even so `-INF` is invariant under unary parity tightening
+/// `2 * floor(c / 2)` and every finite entry stays in `[-INF, INF - 1]`.
+const INF: i128 = (i128::MAX / 4) & !1;
 
 /// Canonical disequality atom stored in `Δ` (`specs/003-horn-verification.md` §2.2).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -48,10 +50,10 @@ impl Diseq {
         if lhs < rhs {
             Some(Self::Diff { lhs, rhs, diff })
         } else {
-            Some(Self::Diff {
+            diff.checked_neg().map(|neg_diff| Self::Diff {
                 lhs: rhs,
                 rhs: lhs,
-                diff: -diff,
+                diff: neg_diff,
             })
         }
     }
@@ -206,6 +208,7 @@ impl OctDomain {
         if self.is_bot || c >= INF {
             return;
         }
+        let c = c.max(-INF);
         let dim = 2 * self.vars.len();
         if c < self.m[i * dim + j] {
             self.m[i * dim + j] = c;
@@ -225,7 +228,11 @@ impl OctDomain {
     }
 
     fn tighten_var_ge_idx(&mut self, u: usize, c: i128) {
-        self.tighten_raw(Self::neg(u), Self::pos(u), (-c).saturating_mul(2));
+        self.tighten_raw(
+            Self::neg(u),
+            Self::pos(u),
+            c.saturating_neg().saturating_mul(2),
+        );
     }
 
     fn tighten_diff_le_idx(&mut self, lhs: usize, rhs: usize, c: i128) {
@@ -298,7 +305,7 @@ impl OctDomain {
         let u = self.ensure_var(lhs);
         let w = self.ensure_var(rhs);
         self.tighten_diff_le_idx(u, w, c);
-        self.tighten_diff_le_idx(w, u, -c);
+        self.tighten_diff_le_idx(w, u, c.saturating_neg());
         self.close();
     }
 
@@ -352,7 +359,7 @@ impl OctDomain {
         let u = self.ensure_var(lhs);
         let w = self.ensure_var(rhs);
         self.tighten_raw(Self::pos(u), Self::neg(w), c);
-        self.tighten_raw(Self::neg(u), Self::pos(w), -c);
+        self.tighten_raw(Self::neg(u), Self::pos(w), c.saturating_neg());
         self.close();
     }
 
@@ -407,48 +414,132 @@ impl OctDomain {
         if self.is_bot {
             return;
         }
-        // Rewrite `op(v1 + c1, v2 + c2)` as `op(v1 - v2, k)` where `k = c2 - c1`.
-        let k = rhs_c - lhs_c;
         match (lhs_var, rhs_var) {
             (None, None) => {
                 let holds = match op {
-                    CmpOp::Eq => 0 == k,
-                    CmpOp::Ne => 0 != k,
-                    CmpOp::Lt => 0 < k,
-                    CmpOp::Le => 0 <= k,
-                    CmpOp::Gt => 0 > k,
-                    CmpOp::Ge => 0 >= k,
+                    CmpOp::Eq => lhs_c == rhs_c,
+                    CmpOp::Ne => lhs_c != rhs_c,
+                    CmpOp::Lt => lhs_c < rhs_c,
+                    CmpOp::Le => lhs_c <= rhs_c,
+                    CmpOp::Gt => lhs_c > rhs_c,
+                    CmpOp::Ge => lhs_c >= rhs_c,
                 };
                 if !holds {
                     self.make_bot();
                 }
             }
             (Some(v), None) => match op {
-                CmpOp::Le => self.add_var_le(v, k),
-                CmpOp::Lt => self.add_var_le(v, k - 1),
-                CmpOp::Ge => self.add_var_ge(v, k),
-                CmpOp::Gt => self.add_var_ge(v, k + 1),
-                CmpOp::Eq => self.add_var_eq(v, k),
-                CmpOp::Ne => self.add_var_ne(v, k),
+                CmpOp::Le => self.add_var_le(v, rhs_c.saturating_sub(lhs_c)),
+                CmpOp::Lt => {
+                    self.add_var_le(v, rhs_c.saturating_sub(lhs_c).saturating_sub(1));
+                }
+                CmpOp::Ge => {
+                    // `v >= rhs_c - lhs_c` <=> `-2 * v <= 2 * (lhs_c - rhs_c)`
+                    let u = self.ensure_var(v);
+                    self.tighten_raw(
+                        Self::neg(u),
+                        Self::pos(u),
+                        lhs_c.saturating_sub(rhs_c).saturating_mul(2),
+                    );
+                    self.close();
+                }
+                CmpOp::Gt => {
+                    // `v >= rhs_c - lhs_c + 1` <=> `-2 * v <= 2 * (lhs_c - rhs_c - 1)`
+                    let u = self.ensure_var(v);
+                    self.tighten_raw(
+                        Self::neg(u),
+                        Self::pos(u),
+                        lhs_c
+                            .saturating_sub(rhs_c)
+                            .saturating_sub(1)
+                            .saturating_mul(2),
+                    );
+                    self.close();
+                }
+                CmpOp::Eq => {
+                    if let Some(k) = rhs_c.checked_sub(lhs_c) {
+                        self.add_var_eq(v, k);
+                    } else if rhs_c > lhs_c {
+                        self.add_var_ge(v, i128::MAX);
+                    } else {
+                        self.add_var_le(v, i128::MIN);
+                    }
+                }
+                CmpOp::Ne => {
+                    if let Some(k) = rhs_c.checked_sub(lhs_c) {
+                        self.add_var_ne(v, k);
+                    }
+                }
             },
             (None, Some(w)) => {
-                // `op(-w, k)` <=> `op_flipped(w, -k)`
+                // `op(lhs_c, w + rhs_c)` <=> `op_flipped(w, lhs_c - rhs_c)`
                 match op {
-                    CmpOp::Le => self.add_var_ge(w, -k),
-                    CmpOp::Lt => self.add_var_ge(w, -k + 1),
-                    CmpOp::Ge => self.add_var_le(w, -k),
-                    CmpOp::Gt => self.add_var_le(w, -k - 1),
-                    CmpOp::Eq => self.add_var_eq(w, -k),
-                    CmpOp::Ne => self.add_var_ne(w, -k),
+                    CmpOp::Le => {
+                        // `w >= lhs_c - rhs_c` <=> `-2 * w <= 2 * (rhs_c - lhs_c)`
+                        let u = self.ensure_var(w);
+                        self.tighten_raw(
+                            Self::neg(u),
+                            Self::pos(u),
+                            rhs_c.saturating_sub(lhs_c).saturating_mul(2),
+                        );
+                        self.close();
+                    }
+                    CmpOp::Lt => {
+                        // `w >= lhs_c - rhs_c + 1` <=> `-2 * w <= 2 * (rhs_c - lhs_c - 1)`
+                        let u = self.ensure_var(w);
+                        self.tighten_raw(
+                            Self::neg(u),
+                            Self::pos(u),
+                            rhs_c
+                                .saturating_sub(lhs_c)
+                                .saturating_sub(1)
+                                .saturating_mul(2),
+                        );
+                        self.close();
+                    }
+                    CmpOp::Ge => self.add_var_le(w, lhs_c.saturating_sub(rhs_c)),
+                    CmpOp::Gt => {
+                        self.add_var_le(w, lhs_c.saturating_sub(rhs_c).saturating_sub(1));
+                    }
+                    CmpOp::Eq => {
+                        if let Some(nk) = lhs_c.checked_sub(rhs_c) {
+                            self.add_var_eq(w, nk);
+                        } else if lhs_c > rhs_c {
+                            self.add_var_ge(w, i128::MAX);
+                        } else {
+                            self.add_var_le(w, i128::MIN);
+                        }
+                    }
+                    CmpOp::Ne => {
+                        if let Some(nk) = lhs_c.checked_sub(rhs_c) {
+                            self.add_var_ne(w, nk);
+                        }
+                    }
                 }
             }
             (Some(v), Some(w)) => match op {
-                CmpOp::Le => self.add_diff_le(v, w, k),
-                CmpOp::Lt => self.add_diff_le(v, w, k - 1),
-                CmpOp::Ge => self.add_diff_le(w, v, -k),
-                CmpOp::Gt => self.add_diff_le(w, v, -(k + 1)),
-                CmpOp::Eq => self.add_diff_eq(v, w, k),
-                CmpOp::Ne => self.add_diff_ne(v, w, k),
+                CmpOp::Le => self.add_diff_le(v, w, rhs_c.saturating_sub(lhs_c)),
+                CmpOp::Lt => {
+                    self.add_diff_le(v, w, rhs_c.saturating_sub(lhs_c).saturating_sub(1));
+                }
+                CmpOp::Ge => self.add_diff_le(w, v, lhs_c.saturating_sub(rhs_c)),
+                CmpOp::Gt => {
+                    self.add_diff_le(w, v, lhs_c.saturating_sub(rhs_c).saturating_sub(1));
+                }
+                CmpOp::Eq => {
+                    if let Some(k) = rhs_c.checked_sub(lhs_c) {
+                        self.add_diff_eq(v, w, k);
+                    } else if rhs_c > lhs_c {
+                        self.add_diff_le(w, v, i128::MIN);
+                    } else {
+                        self.add_diff_le(v, w, i128::MIN);
+                    }
+                }
+                CmpOp::Ne => {
+                    if let Some(k) = rhs_c.checked_sub(lhs_c) {
+                        self.add_diff_ne(v, w, k);
+                    }
+                }
             },
         }
     }
@@ -486,10 +577,10 @@ impl OctDomain {
                             return;
                         }
                         if lo == Some(val) {
-                            self.tighten_var_ge_idx(u, val + 1);
+                            self.tighten_var_ge_idx(u, val.saturating_add(1));
                             changed = true;
                         } else if hi == Some(val) {
-                            self.tighten_var_le_idx(u, val - 1);
+                            self.tighten_var_le_idx(u, val.saturating_sub(1));
                             changed = true;
                         } else {
                             next_diseqs.insert(Diseq::Unary { var, val });
@@ -511,10 +602,14 @@ impl OctDomain {
                             return;
                         }
                         if lo == Some(diff) {
-                            self.tighten_diff_le_idx(w, u, -(diff + 1));
+                            self.tighten_diff_le_idx(
+                                w,
+                                u,
+                                diff.saturating_add(1).saturating_neg(),
+                            );
                             changed = true;
                         } else if hi == Some(diff) {
-                            self.tighten_diff_le_idx(u, w, diff - 1);
+                            self.tighten_diff_le_idx(u, w, diff.saturating_sub(1));
                             changed = true;
                         } else {
                             next_diseqs.insert(Diseq::Diff { lhs, rhs, diff });
@@ -545,44 +640,47 @@ impl OctDomain {
         }
 
         // 1. All-pairs shortest paths over signed dimensions.
+        //    Short-circuit immediately if any diagonal becomes `< 0` (`⊥`) so a
+        //    negative cycle cannot double exponentially past `i128::MIN` (`BUG-011`).
         for k in 0..dim {
+            if self.m[k * dim + k] < 0 {
+                self.make_bot();
+                return;
+            }
+            let row_k = k * dim;
             for i in 0..dim {
-                let ik = self.m[i * dim + k];
+                let row_i = i * dim;
+                let ik = self.m[row_i + k];
                 if ik >= INF {
                     continue;
                 }
-                let row_i = i * dim;
-                let row_k = k * dim;
                 for j in 0..dim {
                     let kj = self.m[row_k + j];
                     if kj < INF {
-                        let cand = (ik + kj).min(INF);
+                        let cand = ik.saturating_add(kj).clamp(-INF, INF);
                         if cand < self.m[row_i + j] {
                             self.m[row_i + j] = cand;
                         }
                     }
                 }
+                if self.m[row_i + i] < 0 {
+                    self.make_bot();
+                    return;
+                }
             }
         }
 
-        // 2. Detect rational negative cycles.
-        for i in 0..dim {
-            if self.m[i * dim + i] < 0 {
-                self.make_bot();
-                return;
-            }
-        }
-
-        // 3. Unary integer parity tightening: `2 * v_i <= c` => `2 * v_i <= 2 * floor(c / 2)`.
+        // 2. Unary integer parity tightening: `2 * v_i <= c` => `2 * v_i <= 2 * floor(c / 2)`.
         for i in 0..dim {
             let idx = i * dim + (i ^ 1);
             let c = self.m[idx];
             if c < INF {
-                self.m[idx] = 2 * c.div_euclid(2);
+                self.m[idx] = c.div_euclid(2).saturating_mul(2).clamp(-INF, INF);
             }
         }
 
-        // 4. Tight binary coherence: `v_i - v_j <= (M[i, -i] + M[-j, j]) / 2`.
+        // 3. Tight binary coherence: `v_i - v_j <= (M[i, -i] + M[-j, j]) / 2`
+        //    and diagonal re-check for integer parity inconsistency (`T06` / Miné §4.3).
         for i in 0..dim {
             let u_i = self.m[i * dim + (i ^ 1)];
             if u_i >= INF {
@@ -592,17 +690,13 @@ impl OctDomain {
             for j in 0..dim {
                 let u_jb = self.m[(j ^ 1) * dim + j];
                 if u_jb < INF {
-                    let cand = (u_i + u_jb).div_euclid(2);
+                    let cand = u_i.saturating_add(u_jb).div_euclid(2).clamp(-INF, INF);
                     if cand < self.m[row_i + j] {
                         self.m[row_i + j] = cand;
                     }
                 }
             }
-        }
-
-        // 5. Re-check diagonal for integer parity inconsistency (`T06` / Miné §4.3).
-        for i in 0..dim {
-            if self.m[i * dim + i] < 0 {
+            if self.m[row_i + i] < 0 {
                 self.make_bot();
                 return;
             }
@@ -739,7 +833,9 @@ impl OctDomain {
                         }
                     } else if let Some((ref other, off)) = alias {
                         // `other + off != val` <=> `other != val - off`
-                        self.diseqs.insert(Diseq::unary(other.clone(), val - off));
+                        if let Some(nval) = val.checked_sub(off) {
+                            self.diseqs.insert(Diseq::unary(other.clone(), nval));
+                        }
                     }
                 }
                 Diseq::Diff { lhs, rhs, diff } if lhs == var || rhs == var => {
@@ -747,36 +843,44 @@ impl OctDomain {
                         // `var - rhs != diff`
                         if let Some(c) = const_eq {
                             // `c - rhs != diff` <=> `rhs != c - diff`
-                            self.diseqs.insert(Diseq::unary(rhs, c - diff));
+                            if let Some(nval) = c.checked_sub(diff) {
+                                self.diseqs.insert(Diseq::unary(rhs, nval));
+                            }
                         } else if let Some((ref other, off)) = alias {
                             // `(other + off) - rhs != diff` <=> `other - rhs != diff - off`
-                            match Diseq::diff(other.clone(), rhs, diff - off) {
-                                Some(nd) => {
-                                    self.diseqs.insert(nd);
+                            if let Some(ndiff) = diff.checked_sub(off) {
+                                match Diseq::diff(other.clone(), rhs, ndiff) {
+                                    Some(nd) => {
+                                        self.diseqs.insert(nd);
+                                    }
+                                    None if ndiff == 0 => {
+                                        self.make_bot();
+                                        return;
+                                    }
+                                    None => {}
                                 }
-                                None if diff - off == 0 => {
-                                    self.make_bot();
-                                    return;
-                                }
-                                None => {}
                             }
                         }
                     } else {
                         // `lhs - var != diff`
                         if let Some(c) = const_eq {
                             // `lhs - c != diff` <=> `lhs != c + diff`
-                            self.diseqs.insert(Diseq::unary(lhs, c + diff));
+                            if let Some(nval) = c.checked_add(diff) {
+                                self.diseqs.insert(Diseq::unary(lhs, nval));
+                            }
                         } else if let Some((ref other, off)) = alias {
                             // `lhs - (other + off) != diff` <=> `lhs - other != diff + off`
-                            match Diseq::diff(lhs, other.clone(), diff + off) {
-                                Some(nd) => {
-                                    self.diseqs.insert(nd);
+                            if let Some(ndiff) = diff.checked_add(off) {
+                                match Diseq::diff(lhs, other.clone(), ndiff) {
+                                    Some(nd) => {
+                                        self.diseqs.insert(nd);
+                                    }
+                                    None if ndiff == 0 => {
+                                        self.make_bot();
+                                        return;
+                                    }
+                                    None => {}
                                 }
-                                None if diff + off == 0 => {
-                                    self.make_bot();
-                                    return;
-                                }
-                                None => {}
                             }
                         }
                     }
@@ -1208,16 +1312,16 @@ impl OctDomain {
             let (mut br_le, mut br_ge, prefer_le) = match d {
                 Diseq::Unary { var, val } => {
                     let mut le = base.clone();
-                    le.add_var_le(&var, val - 1);
+                    le.add_var_le(&var, val.saturating_sub(1));
                     let mut ge = base;
-                    ge.add_var_ge(&var, val + 1);
+                    ge.add_var_ge(&var, val.saturating_add(1));
                     (le, ge, val >= 1)
                 }
                 Diseq::Diff { lhs, rhs, diff } => {
                     let mut le = base.clone();
-                    le.add_diff_le(&lhs, &rhs, diff - 1);
+                    le.add_diff_le(&lhs, &rhs, diff.saturating_sub(1));
                     let mut ge = base;
-                    ge.add_diff_le(&rhs, &lhs, -(diff + 1));
+                    ge.add_diff_le(&rhs, &lhs, diff.saturating_add(1).saturating_neg());
                     (le, ge, diff >= 1)
                 }
             };
@@ -1303,22 +1407,24 @@ impl OctDomain {
 
         // Only reachable if `> DEFAULT_MAX_SPLITS` residual disequalities remained.
         for delta in 1..=64i128 {
-            let up = pref + delta;
-            if hi.is_none_or(|u| up <= u) {
-                let mut try_up = cur.clone();
-                try_up.add_var_eq(var, up);
-                if !try_up.is_bot {
-                    *cur = try_up;
-                    return Some(up);
+            if let Some(up) = pref.checked_add(delta) {
+                if hi.is_none_or(|u| up <= u) {
+                    let mut try_up = cur.clone();
+                    try_up.add_var_eq(var, up);
+                    if !try_up.is_bot {
+                        *cur = try_up;
+                        return Some(up);
+                    }
                 }
             }
-            let down = pref - delta;
-            if lo.is_none_or(|l| down >= l) {
-                let mut try_down = cur.clone();
-                try_down.add_var_eq(var, down);
-                if !try_down.is_bot {
-                    *cur = try_down;
-                    return Some(down);
+            if let Some(down) = pref.checked_sub(delta) {
+                if lo.is_none_or(|l| down >= l) {
+                    let mut try_down = cur.clone();
+                    try_down.add_var_eq(var, down);
+                    if !try_down.is_bot {
+                        *cur = try_down;
+                        return Some(down);
+                    }
                 }
             }
         }

@@ -15,6 +15,14 @@ Required template for each fault under `## Faults`:
 
 ## Faults
 
+### BUG-011: `OctDomain::tight_close_dbm` panics with `i128` addition overflow on negative cycles in large octagons
+
+- **status**: fixed
+- **symptom**: `OctDomain::tight_close_dbm` (`crates/laminar-verify/src/octagon.rs`) panics with `attempt to add with overflow` during `check_add_overflow` -> `add_neg_sum_le` -> `OctDomain::close` on large closed octagons (`>= ~33` bounded / `~64` total dimensions, such as a 4-child ADT reactor `step_tag` procedure).
+- **repro**: `cargo test --offline -p laminar-verify`
+- **root_cause**: `OctDomain::tight_close_dbm` (`crates/laminar-verify/src/octagon.rs`) ran all `k in 0..dim` Floyd–Warshall iterations before checking negative diagonal entries `self.m[i * dim + i] < 0` in step 2; when a large negative bound (such as `-(i64::MAX + 1) = -2^63` from `check_add_overflow` -> `add_neg_sum_le`) formed a negative cycle in an already densely coherent DBM, repeated `k` iterations exponentially doubled the negative cycle weight past `i128::MIN` and panicked on `ik + kj`; fixed by short-circuiting to `⊥` whenever any diagonal becomes `< 0` inside the `k` loop, using saturating/clamped `[-INF, INF]` arithmetic with even `INF = (i128::MAX / 4) & !1`, and auditing all remaining `i128` arithmetic sites in `crates/laminar-verify/src/octagon.rs`.
+- **regression_test**: `crates/laminar-verify/src/lib.rs`
+
 ### BUG-010: `reduce_known_sums_in_proc` & `Oct_≠` lose symbolic multicast conservation across conditional `1 ⊕ A` ports
 
 - **status**: fixed

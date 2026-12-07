@@ -1,6 +1,6 @@
 //! Multi-file `.lam` module graph (`G_mod`) loader, root-confinement validator,
 //! 3-color DFS cycle detector, direct-export visibility checker, and canonical
-//! `ProgramUnit` linker (`specs/005-module-imports.md` §2–§4).
+//! `ProgramUnit` linker (`specs/005-module-imports.md` §2–§4 & `specs/015-surface-adts.md` §5.1).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -8,18 +8,25 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use laminar_core::{CmpOp, Diagnostic, LinTerm, PosTerm, ProcContracts, RelAtom, Span};
-use laminar_flow::{
-    CallArg, Expr, ExprKind, ExternProcDecl, FlowBody, FlowProcDecl, LensExpr, LensExprKind,
-    ProcParam,
-};
 use laminar_pipeline::{compile_and_verify, CompileOptions, CompiledArtifact};
 
+use crate::adt::{
+    elaborate_adts, is_builtin_base_type, is_builtin_param_type, is_reserved_builtin_type,
+    make_reserved_type_name_diag, UNKNOWN_TYPE_BLIND_SPOT,
+};
 use crate::elaborate::{elaborate_linked_surface, ParsedSurfaceProgram};
 use crate::parser::parse_surface_program;
-use crate::surface::{SurfaceImportDecl, SurfaceProgram, SurfaceReactorDecl, SurfaceTrigger, TopDeclKind};
+use crate::surface::{
+    SurfaceCallArg, SurfaceEnumDecl, SurfaceExpr, SurfaceExprKind, SurfaceExternProcDecl,
+    SurfaceFlowBody, SurfaceFlowProcDecl, SurfaceImportDecl, SurfaceLensExpr, SurfaceLensExprKind,
+    SurfaceMatchPatKind, SurfaceMatchPatPayload, SurfaceParamType, SurfaceProcParam,
+    SurfaceProgram, SurfaceReactorDecl, SurfaceRetType, SurfaceScrutinee, SurfaceStructDecl,
+    SurfaceTrigger, SurfaceType, SurfaceTypeKind, SurfaceVariantInit, SurfaceVariantPayload,
+    TopDeclKind,
+};
 use crate::{
-    E_IMPORT_COLLISION, E_IMPORT_CYCLE, E_IMPORT_EXTERN_MISMATCH, E_IMPORT_INVALID_PATH,
-    E_IMPORT_NOT_FOUND, E_IMPORT_UNKNOWN_SYMBOL,
+    E_ADT_UNKNOWN_TYPE, E_IMPORT_COLLISION, E_IMPORT_CYCLE, E_IMPORT_EXTERN_MISMATCH,
+    E_IMPORT_INVALID_PATH, E_IMPORT_NOT_FOUND, E_IMPORT_UNKNOWN_SYMBOL,
 };
 
 const INVALID_PATH_BLIND_SPOT: &str =
@@ -568,7 +575,7 @@ fn make_cycle_diagnostic(
     .with_repairs([
         format!("Remove `import \"{target_mod}\" exposing (...);` from `{from_mod}`"),
         format!(
-            "extract shared `proc` or `reactor` declarations required by both `{from_mod}` and `{target_mod}` into a leaf module (e.g. `common.lam`) imported by both files"
+            "extract shared `struct`, `enum`, `proc`, or `reactor` declarations required by both `{from_mod}` and `{target_mod}` into a leaf module (e.g. `common.lam`) imported by both files"
         ),
     ])
     .with_blind_spot(CYCLE_BLIND_SPOT)
@@ -626,8 +633,6 @@ impl<'a> GraphLoader<'a> {
                     }
                 };
 
-            // Fast memoized hit if `cand_id` is already known as a canonical `ModuleId`
-            // or was already resolved from an earlier import edge:
             let pre_known_canon = if self.color.contains_key(&cand_id) {
                 Some(cand_id.clone())
             } else {
@@ -710,9 +715,7 @@ impl<'a> GraphLoader<'a> {
                         &chain,
                     ));
                 }
-                Some(DfsColor::Black) => {
-                    // Memoized diamond DAG hit: `target_id` was already parsed and placed in `topo_order`.
-                }
+                Some(DfsColor::Black) => {}
             }
         }
 
@@ -823,9 +826,19 @@ fn relative_posix_path(from_mod: &str, target_mod: &str) -> String {
     rel_parts.join("/")
 }
 
+fn kind_label(kind: TopDeclKind) -> &'static str {
+    match kind {
+        TopDeclKind::Struct => "struct",
+        TopDeclKind::Enum => "enum",
+        TopDeclKind::ExternProc => "extern proc",
+        TopDeclKind::Proc => "proc",
+        TopDeclKind::Reactor => "reactor",
+    }
+}
+
 /// Loads `entry_rel` and its transitive `G_mod` DAG from `loader`, validates
 /// visibility/collisions/extern α-equivalence, rewrites symbols to canonical
-/// mangled names, and elaborates into [`ParsedSurfaceProgram`].
+/// mangled names, runs Stage-1c ADT elaboration, and elaborates into [`ParsedSurfaceProgram`].
 pub fn load_and_elaborate_package(
     entry_rel: &str,
     loader: &dyn SourceLoader,
@@ -918,6 +931,16 @@ pub fn load_and_elaborate_package(
                     if let Some(trans_bind) = target_env.get(&item.name) {
                         let origin_w = &trans_bind.origin_module;
                         let rel_w = relative_posix_path(mod_id, origin_w);
+                        let second_repair =
+                            if matches!(trans_bind.kind, TopDeclKind::Struct | TopDeclKind::Enum) {
+                                format!(
+                                    "define a local wrapper type in `{target_id}` if `{target_id}` intends to expose its own abstraction"
+                                )
+                            } else {
+                                format!(
+                                    "define an explicit wrapper `proc` in `{target_id}` if `{target_id}` intends to expose that operation"
+                                )
+                            };
                         vis_diags.push(
                             Diagnostic::new(
                                 E_IMPORT_UNKNOWN_SYMBOL,
@@ -932,9 +955,7 @@ pub fn load_and_elaborate_package(
                                     "Import `{0}` directly from its defining module: `import \"{rel_w}\" exposing ({0});`",
                                     item.name
                                 ),
-                                format!(
-                                    "define an explicit wrapper `proc` in `{target_id}` if `{target_id}` intends to expose that operation"
-                                ),
+                                second_repair,
                             ])
                             .with_blind_spot(UNKNOWN_SYMBOL_BLIND_SPOT),
                         );
@@ -949,13 +970,13 @@ pub fn load_and_elaborate_package(
                                     E_IMPORT_UNKNOWN_SYMBOL,
                                     item.span.clone(),
                                     format!(
-                                        "Module `{target_id}` declares no top-level `proc`, `extern proc`, or `reactor` named `{}` (`{target_id}` has no top-level declarations).",
+                                        "Module `{target_id}` declares no top-level `struct`, `enum`, `proc`, `extern proc`, or `reactor` named `{}` (`{target_id}` has no top-level declarations).",
                                         item.name
                                     ),
                                 )
                                 .with_repair(format!(
-                                    "Declare `proc {}(...)` or `reactor {}` in `{target_id}`, or remove `{}` from `exposing (...)`",
-                                    item.name, item.name, item.name
+                                    "Declare `struct {}`, `enum {}`, `proc {}(...)`, or `reactor {}` in `{target_id}`, or remove `{}` from `exposing (...)`",
+                                    item.name, item.name, item.name, item.name, item.name
                                 ))
                                 .with_blind_spot(UNKNOWN_SYMBOL_BLIND_SPOT),
                             );
@@ -966,7 +987,7 @@ pub fn load_and_elaborate_package(
                                     E_IMPORT_UNKNOWN_SYMBOL,
                                     item.span.clone(),
                                     format!(
-                                        "Module `{target_id}` declares no top-level `proc`, `extern proc`, or `reactor` named `{}` (available in `{target_id}`: {avail_joined}).",
+                                        "Module `{target_id}` declares no top-level `struct`, `enum`, `proc`, `extern proc`, or `reactor` named `{}` (available in `{target_id}`: {avail_joined}).",
                                         item.name
                                     ),
                                 )
@@ -976,8 +997,8 @@ pub fn load_and_elaborate_package(
                                         item.name
                                     ),
                                     format!(
-                                        "declare `proc {}(...)` in `{target_id}`",
-                                        item.name
+                                        "declare `struct {}`, `enum {}`, or `proc {}(...)` in `{target_id}`",
+                                        item.name, item.name, item.name
                                     ),
                                 ])
                                 .with_blind_spot(UNKNOWN_SYMBOL_BLIND_SPOT),
@@ -1055,23 +1076,30 @@ pub fn load_and_elaborate_package(
                         .with_blind_spot(COLLISION_BLIND_SPOT),
                     );
                 } else {
-                    // Local-vs-local: cross-kind homonyms (`Reactor` vs `Proc`/`ExternProc`)
-                    // fail with `E-IMPORT-COLLISION`, while duplicate `proc`s or duplicate
-                    // `reactor`s pass through to Stage 2 (`specs/005` §4.2).
+                    // Local-vs-local: any collision involving `struct`/`enum`, or cross-kind
+                    // homonyms (`Reactor` vs `Proc`/`ExternProc`), fails with `E-IMPORT-COLLISION`,
+                    // while duplicate `proc`s or duplicate `reactor`s pass through to Stage 2
+                    // (`specs/005` §4.2 & `specs/015` §5.1).
+                    let involves_adt = matches!(prev.kind, TopDeclKind::Struct | TopDeclKind::Enum)
+                        || matches!(td.kind, TopDeclKind::Struct | TopDeclKind::Enum);
                     let prev_is_reactor = prev.kind == TopDeclKind::Reactor;
                     let new_is_reactor = td.kind == TopDeclKind::Reactor;
-                    if prev_is_reactor != new_is_reactor {
+                    if involves_adt || prev_is_reactor != new_is_reactor {
                         vis_diags.push(
                             Diagnostic::new(
                                 E_IMPORT_COLLISION,
                                 td.name_span.clone(),
                                 format!(
-                                    "Local declaration `{}` collides with top-level `{}` declared earlier at `{}`. Procedures and reactors share a single per-file top-level namespace.",
-                                    td.name, td.name, prev.bind_span
+                                    "Local `{}` declaration `{}` collides with top-level `{}` `{}` declared earlier at `{}`. All top-level declarations share a single per-file namespace.",
+                                    kind_label(td.kind),
+                                    td.name,
+                                    kind_label(prev.kind),
+                                    td.name,
+                                    prev.bind_span
                                 ),
                             )
                             .with_repair(format!(
-                                "Rename one of the `{}` declarations so procedures and reactors have distinct names",
+                                "Rename one of the `{}` declarations so top-level names are unique",
                                 td.name
                             ))
                             .with_blind_spot(COLLISION_BLIND_SPOT),
@@ -1104,16 +1132,19 @@ pub fn load_and_elaborate_package(
     }
 
     // Third pass in topological order:
-    // 1. Validate `extern proc` positional α-equivalence across modules (`E-IMPORT-EXTERN-MISMATCH`)
-    // 2. Modularly resolve & rewrite all calls / lens calls / child reactors inside each module `u`
-    // 3. Assemble unified `SurfaceProgram`
-    let mut seen_externs: BTreeMap<String, (String, ExternProcDecl, ProcContracts)> =
+    // 1. Canonicalize `struct`/`enum` definitions and resolve all `SurfaceType`s per module
+    // 2. Validate `extern proc` positional α-equivalence across modules (`E-IMPORT-EXTERN-MISMATCH`)
+    // 3. Modularly resolve & rewrite all calls / lens calls / ADTs / child reactors inside each module `u`
+    // 4. Assemble unified `SurfaceProgram`
+    let mut seen_externs: BTreeMap<String, (String, SurfaceExternProcDecl, ProcContracts)> =
         BTreeMap::new();
-    let mut merged_externs: Vec<ExternProcDecl> = Vec::new();
-    let mut merged_procs: Vec<FlowProcDecl> = Vec::new();
+    let mut merged_structs: Vec<SurfaceStructDecl> = Vec::new();
+    let mut merged_enums: Vec<SurfaceEnumDecl> = Vec::new();
+    let mut merged_externs: Vec<SurfaceExternProcDecl> = Vec::new();
+    let mut merged_procs: Vec<SurfaceFlowProcDecl> = Vec::new();
     let mut merged_contracts: BTreeMap<String, ProcContracts> = BTreeMap::new();
     let mut merged_reactors: Vec<SurfaceReactorDecl> = Vec::new();
-    let mut merged_synth_asserts: BTreeMap<String, ExternProcDecl> = BTreeMap::new();
+    let mut merged_synth_asserts: BTreeMap<String, SurfaceExternProcDecl> = BTreeMap::new();
     let mut link_diags: Vec<Diagnostic> = Vec::new();
 
     for mod_id in &topo_order {
@@ -1126,8 +1157,95 @@ pub fn load_and_elaborate_package(
             .map(|e| e.name.clone())
             .collect();
 
-        // Check & deduplicate `extern proc` declarations (`specs/005` §4.3 item 3):
-        for ext in surf.externs {
+        // Check reserved built-in type names on `struct` and `enum` definitions first:
+        for s in &surf.structs {
+            if is_reserved_builtin_type(&s.display_name) {
+                link_diags.push(make_reserved_type_name_diag(
+                    &s.display_name,
+                    "struct",
+                    &s.name_span,
+                ));
+            }
+        }
+        for e in &surf.enums {
+            if is_reserved_builtin_type(&e.display_name) {
+                link_diags.push(make_reserved_type_name_diag(
+                    &e.display_name,
+                    "enum",
+                    &e.name_span,
+                ));
+            }
+        }
+
+        let mut resolver = ModuleResolver {
+            mod_id,
+            env_u,
+            synth_names: &synth_names,
+            exports_by_mod: &exports_by_mod,
+            diags: &mut link_diags,
+        };
+
+        // Resolve & canonicalize `u`'s `struct` declarations:
+        for mut s_decl in surf.structs {
+            let canon_name = env_u
+                .get(&s_decl.name)
+                .map(|b| b.canonical_name.clone())
+                .unwrap_or_else(|| {
+                    canonical_symbol_name(
+                        mod_id,
+                        &v0_id,
+                        TopDeclKind::Struct,
+                        &s_decl.name,
+                        &v0_reserved,
+                    )
+                });
+            s_decl.name = canon_name;
+            for f in &mut s_decl.fields {
+                resolver.resolve_type(&mut f.ty);
+            }
+            merged_structs.push(s_decl);
+        }
+
+        // Resolve & canonicalize `u`'s `enum` declarations:
+        for mut e_decl in surf.enums {
+            let canon_name = env_u
+                .get(&e_decl.name)
+                .map(|b| b.canonical_name.clone())
+                .unwrap_or_else(|| {
+                    canonical_symbol_name(
+                        mod_id,
+                        &v0_id,
+                        TopDeclKind::Enum,
+                        &e_decl.name,
+                        &v0_reserved,
+                    )
+                });
+            e_decl.name = canon_name;
+            for v in &mut e_decl.variants {
+                match &mut v.payload {
+                    SurfaceVariantPayload::Unit => {}
+                    SurfaceVariantPayload::Tuple(tys) => {
+                        for ty in tys {
+                            resolver.resolve_type(ty);
+                        }
+                    }
+                    SurfaceVariantPayload::Struct(fields) => {
+                        for f in fields {
+                            resolver.resolve_type(&mut f.ty);
+                        }
+                    }
+                }
+            }
+            merged_enums.push(e_decl);
+        }
+
+        // Resolve `extern proc` types BEFORE checking α-equivalence (`specs/015` §5.1 item 4):
+        for mut ext in surf.externs {
+            for p in &mut ext.params {
+                resolver.resolve_param_type(&mut p.ty);
+            }
+            resolver.resolve_ret_type(&mut ext.ret);
+
             let ext_contracts = surf
                 .proc_contracts
                 .remove(&ext.name)
@@ -1135,7 +1253,6 @@ pub fn load_and_elaborate_package(
 
             if let Some((first_mod, first_ext, first_contracts)) = seen_externs.get(&ext.name) {
                 if first_mod == mod_id {
-                    // Same-file duplicate extern: keep for Stage 2 duplicate-proc check.
                     merged_externs.push(ext);
                     continue;
                 }
@@ -1146,7 +1263,7 @@ pub fn load_and_elaborate_package(
                     &ext_contracts,
                 ) {
                     let rel_first = relative_posix_path(mod_id, first_mod);
-                    link_diags.push(
+                    resolver.diags.push(
                         Diagnostic::new(
                             E_IMPORT_EXTERN_MISMATCH,
                             ext.span.clone(),
@@ -1168,7 +1285,6 @@ pub fn load_and_elaborate_package(
                         .with_blind_spot(EXTERN_MISMATCH_BLIND_SPOT),
                     );
                 }
-                // Equivalent `D_1 ≡_α D_2` deduplicates to `D_1`!
             } else {
                 if !ext_contracts.requires.is_empty()
                     || !ext_contracts.ensures.is_empty()
@@ -1195,9 +1311,20 @@ pub fn load_and_elaborate_package(
                 .get(&old_name)
                 .map(|b| b.canonical_name.clone())
                 .unwrap_or_else(|| {
-                    canonical_symbol_name(mod_id, &v0_id, TopDeclKind::Proc, &old_name, &v0_reserved)
+                    canonical_symbol_name(
+                        mod_id,
+                        &v0_id,
+                        TopDeclKind::Proc,
+                        &old_name,
+                        &v0_reserved,
+                    )
                 });
             proc_decl.name = canon_name.clone();
+
+            for p in &mut proc_decl.params {
+                resolver.resolve_param_type(&mut p.ty);
+            }
+            resolver.resolve_ret_type(&mut proc_decl.ret);
 
             if let Some(c) = surf.proc_contracts.remove(&old_name) {
                 merged_contracts.insert(canon_name, c);
@@ -1206,26 +1333,12 @@ pub fn load_and_elaborate_package(
             let mut locals: BTreeSet<String> =
                 proc_decl.params.iter().map(|p| p.name.clone()).collect();
             match &mut proc_decl.body {
-                FlowBody::Plain(expr) => resolve_expr_in_module(
-                    expr,
-                    &mut locals,
-                    false,
-                    mod_id,
-                    env_u,
-                    &synth_names,
-                    &exports_by_mod,
-                    &mut link_diags,
-                ),
-                FlowBody::Lens(lens) => resolve_lens_in_module(
-                    lens,
-                    &locals,
-                    false,
-                    mod_id,
-                    env_u,
-                    &synth_names,
-                    &exports_by_mod,
-                    &mut link_diags,
-                ),
+                SurfaceFlowBody::Plain(expr) => {
+                    resolver.resolve_expr(expr, &mut locals, false);
+                }
+                SurfaceFlowBody::Lens(lens) => {
+                    resolver.resolve_lens(lens, &locals, false);
+                }
             }
             merged_procs.push(proc_decl);
         }
@@ -1248,19 +1361,20 @@ pub fn load_and_elaborate_package(
             r_decl.name = canon_r_name;
 
             if let Some(ref mut st) = r_decl.state {
+                resolver.resolve_type(&mut st.ty);
                 if let Some(ref mut init_e) = st.init_expr {
                     let mut empty_locals = BTreeSet::new();
-                    resolve_expr_in_module(
-                        init_e,
-                        &mut empty_locals,
-                        false,
-                        mod_id,
-                        env_u,
-                        &synth_names,
-                        &exports_by_mod,
-                        &mut link_diags,
-                    );
+                    resolver.resolve_expr(init_e, &mut empty_locals, false);
                 }
+            }
+            for p in &mut r_decl.inputs {
+                resolver.resolve_type(&mut p.ty);
+            }
+            for p in &mut r_decl.outputs {
+                resolver.resolve_type(&mut p.ty);
+            }
+            for a in &mut r_decl.actions {
+                resolver.resolve_type(&mut a.payload_ty);
             }
 
             for child in &mut r_decl.children {
@@ -1268,14 +1382,16 @@ pub fn load_and_elaborate_package(
                     Some(b) if b.kind == TopDeclKind::Reactor => {
                         child.reactor_name = b.canonical_name.clone();
                     }
-                    Some(_) => {
-                        link_diags.push(
+                    Some(b) => {
+                        resolver.diags.push(
                             Diagnostic::new(
                                 "E-REACTOR-UNKNOWN-DEF",
                                 child.span.clone(),
                                 format!(
-                                    "Child `{}` in reactor `{old_r_name}` (`{mod_id}`) references `{}`, which is a procedure rather than a `reactor`.",
-                                    child.instance_name, child.reactor_name
+                                    "Child `{}` in reactor `{old_r_name}` (`{mod_id}`) references `{}`, which is a `{}` rather than a `reactor`.",
+                                    child.instance_name,
+                                    child.reactor_name,
+                                    kind_label(b.kind)
                                 ),
                             )
                             .with_repair(format!(
@@ -1291,7 +1407,7 @@ pub fn load_and_elaborate_package(
                             TopDeclKind::Reactor,
                             &exports_by_mod,
                         );
-                        link_diags.push(
+                        resolver.diags.push(
                             Diagnostic::new(
                                 "E-REACTOR-UNKNOWN-DEF",
                                 child.span.clone(),
@@ -1307,6 +1423,22 @@ pub fn load_and_elaborate_package(
             }
 
             for rxn in &mut r_decl.reactions {
+                if let Some((_, ref mut ft, _)) = rxn.state_clause {
+                    resolver.resolve_type(&mut ft.before);
+                    resolver.resolve_type(&mut ft.after);
+                }
+                for (_, opt_ty) in &mut rxn.sources {
+                    if let Some(ty) = opt_ty {
+                        resolver.resolve_type(ty);
+                    }
+                }
+                for eff in &mut rxn.effects {
+                    resolver.resolve_type(&mut eff.payload_ty);
+                }
+                for act in &mut rxn.actions {
+                    resolver.resolve_type(&mut act.payload_ty);
+                }
+
                 let mut rxn_locals = BTreeSet::new();
                 if let Some((ref st_var, _, _)) = rxn.state_clause {
                     rxn_locals.insert(st_var.clone());
@@ -1324,16 +1456,7 @@ pub fn load_and_elaborate_package(
                 for (sb, _) in &rxn.sources {
                     rxn_locals.insert(sb.param_reg.clone());
                 }
-                resolve_expr_in_module(
-                    &mut rxn.body,
-                    &mut rxn_locals,
-                    true,
-                    mod_id,
-                    env_u,
-                    &synth_names,
-                    &exports_by_mod,
-                    &mut link_diags,
-                );
+                resolver.resolve_expr(&mut rxn.body, &mut rxn_locals, true);
             }
 
             merged_reactors.push(r_decl);
@@ -1350,7 +1473,7 @@ pub fn load_and_elaborate_package(
         .map(|e| e.name.as_str())
         .chain(merged_procs.iter().map(|p| p.name.as_str()))
         .collect();
-    let synthesized_asserts: Vec<ExternProcDecl> = merged_synth_asserts
+    let synthesized_asserts: Vec<SurfaceExternProcDecl> = merged_synth_asserts
         .into_iter()
         .filter(|(name, _)| !declared_ext_or_proc.contains(name.as_str()))
         .map(|(_, decl)| decl)
@@ -1371,7 +1494,7 @@ pub fn load_and_elaborate_package(
             TopDeclKind::Reactor => {
                 entry_reactor_map.insert(sym.clone(), bind.canonical_name.clone());
             }
-            TopDeclKind::ExternProc => {}
+            TopDeclKind::ExternProc | TopDeclKind::Struct | TopDeclKind::Enum => {}
         }
     }
 
@@ -1409,6 +1532,8 @@ pub fn load_and_elaborate_package(
 
     let merged_surface = SurfaceProgram {
         imports: Vec::new(),
+        structs: merged_structs,
+        enums: merged_enums,
         externs: merged_externs,
         procs: merged_procs,
         proc_contracts: merged_contracts,
@@ -1417,8 +1542,14 @@ pub fn load_and_elaborate_package(
         synthesized_asserts,
     };
 
+    // Stage 1c: validate & erase all nominal `struct`/`enum` ADTs into `LoweredSurfaceProgram`.
+    let lowered_surface = elaborate_adts(merged_surface, true).map_err(|mut diags| {
+        sort_diagnostics(&mut diags);
+        diags
+    })?;
+
     elaborate_linked_surface(
-        merged_surface,
+        lowered_surface,
         selected_root_reactor.as_deref(),
         is_multifile,
         &v0_local_procs,
@@ -1464,613 +1595,643 @@ pub fn compile_package(
 // Per-Module AST Lexical Resolution (`Resolve(u, Env_top(u))`)
 // ============================================================================
 
-#[allow(clippy::too_many_arguments)]
-fn resolve_expr_in_module(
-    expr: &mut Expr,
-    locals: &mut BTreeSet<String>,
-    in_reaction: bool,
-    mod_id: &str,
-    env_u: &BTreeMap<String, TopBinding>,
-    synth_names: &BTreeSet<String>,
-    exports_by_mod: &BTreeMap<String, BTreeMap<String, ExportDef>>,
-    diags: &mut Vec<Diagnostic>,
-) {
-    let sp = expr.span.clone();
-    match &mut expr.kind {
-        ExprKind::Unit
-        | ExprKind::Int(_)
-        | ExprKind::Bool(_)
-        | ExprKind::Bytes(_)
-        | ExprKind::Var(_) => {}
+struct ModuleResolver<'a> {
+    mod_id: &'a str,
+    env_u: &'a BTreeMap<String, TopBinding>,
+    synth_names: &'a BTreeSet<String>,
+    exports_by_mod: &'a BTreeMap<String, BTreeMap<String, ExportDef>>,
+    diags: &'a mut Vec<Diagnostic>,
+}
 
-        ExprKind::BinOp { lhs, rhs, .. } | ExprKind::Pair(lhs, rhs) => {
-            resolve_expr_in_module(
-                lhs,
-                locals,
-                in_reaction,
-                mod_id,
-                env_u,
-                synth_names,
-                exports_by_mod,
-                diags,
-            );
-            resolve_expr_in_module(
-                rhs,
-                locals,
-                in_reaction,
-                mod_id,
-                env_u,
-                synth_names,
-                exports_by_mod,
-                diags,
-            );
+impl<'a> ModuleResolver<'a> {
+    fn resolve_param_type(&mut self, pty: &mut SurfaceParamType) {
+        match pty {
+            SurfaceParamType::Value(t) => self.resolve_type(t),
+            SurfaceParamType::Flow(ft) => {
+                self.resolve_type(&mut ft.before);
+                self.resolve_type(&mut ft.after);
+            }
         }
+    }
 
-        ExprKind::Assign { target, value } => {
-            resolve_expr_in_module(
-                value,
-                locals,
-                in_reaction,
-                mod_id,
-                env_u,
-                synth_names,
-                exports_by_mod,
-                diags,
-            );
-            resolve_lens_in_module(
-                target,
-                locals,
-                in_reaction,
-                mod_id,
-                env_u,
-                synth_names,
-                exports_by_mod,
-                diags,
-            );
+    fn resolve_ret_type(&mut self, rty: &mut SurfaceRetType) {
+        match rty {
+            SurfaceRetType::Plain(t) => self.resolve_type(t),
+            SurfaceRetType::Flow(ft) => {
+                self.resolve_type(&mut ft.before);
+                self.resolve_type(&mut ft.after);
+            }
         }
+    }
 
-        ExprKind::Call { callee, args } => {
-            for arg in args {
-                resolve_call_arg_in_module(
-                    arg,
-                    locals,
-                    in_reaction,
-                    mod_id,
-                    env_u,
-                    synth_names,
-                    exports_by_mod,
-                    diags,
-                );
+    fn resolve_type(&mut self, ty: &mut SurfaceType) {
+        let sp = ty.span.clone();
+        match &mut ty.kind {
+            SurfaceTypeKind::Unit
+            | SurfaceTypeKind::Empty
+            | SurfaceTypeKind::Int
+            | SurfaceTypeKind::Bool => {}
+            SurfaceTypeKind::Maybe(inner) | SurfaceTypeKind::Shared(inner) => {
+                self.resolve_type(inner);
             }
-
-            if in_reaction && matches!(callee.as_str(), "send" | "omit" | "set" | "schedule") {
-                return;
+            SurfaceTypeKind::Tensor(l, r) | SurfaceTypeKind::Sum(l, r) => {
+                self.resolve_type(l);
+                self.resolve_type(r);
             }
-            if synth_names.contains(callee.as_str()) {
-                return;
-            }
-            if locals.contains(callee.as_str()) {
-                return;
-            }
-
-            match env_u.get(callee.as_str()) {
-                Some(b) if matches!(b.kind, TopDeclKind::Proc | TopDeclKind::ExternProc) => {
-                    *callee = b.canonical_name.clone();
+            SurfaceTypeKind::Fn { params, ret } => {
+                for p in params {
+                    self.resolve_param_type(p);
                 }
-                Some(_) => {
-                    diags.push(
+                self.resolve_ret_type(ret);
+            }
+            SurfaceTypeKind::Named(name) => {
+                if is_builtin_base_type(name) {
+                    return;
+                }
+                if is_builtin_param_type(name) || name == "Fn" {
+                    let repair = if name == "Fn" {
+                        "Write explicit closure type `Fn(ArgType, RetType)`".to_string()
+                    } else {
+                        format!("Supply a type argument to `{name}` (e.g., `{name}(Int)` or `{name}(Buf)`)")
+                    };
+                    self.diags.push(
                         Diagnostic::new(
-                            "E-FLOW-TYPE-MISMATCH",
+                            E_ADT_UNKNOWN_TYPE,
                             sp,
                             format!(
-                                "Cannot call `{callee}` in `{mod_id}`: `{callee}` is a `reactor` declaration rather than a procedure."
+                                "Built-in type `{name}` requires explicit type argument(s) and cannot be used bare."
                             ),
                         )
-                        .with_repair(format!(
-                            "Invoke a declared or imported `proc` / `extern proc` instead of `reactor {callee}`"
-                        )),
+                        .with_repair(repair)
+                        .with_blind_spot(UNKNOWN_TYPE_BLIND_SPOT),
                     );
+                    return;
                 }
-                None => {
-                    let repairs = suggest_missing_symbol_repairs(
-                        mod_id,
-                        callee,
-                        TopDeclKind::Proc,
-                        exports_by_mod,
-                    );
-                    diags.push(
+                match self.env_u.get(name.as_str()) {
+                    Some(b) if matches!(b.kind, TopDeclKind::Struct | TopDeclKind::Enum) => {
+                        *name = b.canonical_name.clone();
+                    }
+                    Some(b) => {
+                        self.diags.push(
+                            Diagnostic::new(
+                                E_ADT_UNKNOWN_TYPE,
+                                sp,
+                                format!(
+                                    "`{name}` in `{}` is a `{}` declaration rather than a `struct` or `enum` type.",
+                                    self.mod_id,
+                                    kind_label(b.kind)
+                                ),
+                            )
+                            .with_repair(format!(
+                                "Replace `{name}` with a built-in type or a declared/imported `struct` or `enum` type"
+                            ))
+                            .with_blind_spot(UNKNOWN_TYPE_BLIND_SPOT),
+                        );
+                    }
+                    None => {
+                        let repairs = suggest_missing_adt_repairs(
+                            self.mod_id,
+                            name,
+                            None,
+                            self.exports_by_mod,
+                        );
+                        self.diags.push(
+                            Diagnostic::new(
+                                E_ADT_UNKNOWN_TYPE,
+                                sp,
+                                format!(
+                                    "Unknown type `{name}` in `{}` (not a built-in resource or declared/imported `struct`/`enum`).",
+                                    self.mod_id
+                                ),
+                            )
+                            .with_repairs(repairs)
+                            .with_blind_spot(UNKNOWN_TYPE_BLIND_SPOT),
+                        );
+                    }
+                }
+            }
+            SurfaceTypeKind::NamedApp { name, arg } => {
+                if is_builtin_param_type(name) {
+                    self.resolve_type(arg);
+                } else {
+                    self.diags.push(
                         Diagnostic::new(
-                            "E-FLOW-TYPE-MISMATCH",
+                            E_ADT_UNKNOWN_TYPE,
                             sp,
-                            format!("Call to undeclared procedure `{callee}` in `{mod_id}`."),
+                            format!(
+                                "Parameterized type `{name}({arg})` is not supported: only built-in `List(T)`, `Zip(T)`, `ZipNth(T)`, and `Maybe(T)` accept type arguments (generic ADTs are deferred to `OQ-015-1`)."
+                            ),
                         )
-                        .with_repairs(repairs),
+                        .with_repairs([
+                            format!("Define a concrete monomorphic `struct` or `enum` instead of `{name}({arg})`"),
+                            "use `List(T)` or `Maybe(T)` for built-in parameterized containers".to_string(),
+                        ])
+                        .with_blind_spot(UNKNOWN_TYPE_BLIND_SPOT),
                     );
                 }
             }
         }
-
-        ExprKind::Let { name, value, body } => {
-            resolve_expr_in_module(
-                value,
-                locals,
-                in_reaction,
-                mod_id,
-                env_u,
-                synth_names,
-                exports_by_mod,
-                diags,
-            );
-            let inserted = name != "_" && locals.insert(name.clone());
-            resolve_expr_in_module(
-                body,
-                locals,
-                in_reaction,
-                mod_id,
-                env_u,
-                synth_names,
-                exports_by_mod,
-                diags,
-            );
-            if inserted {
-                locals.remove(name);
-            }
-        }
-
-        ExprKind::LetPair {
-            left,
-            right,
-            value,
-            body,
-        } => {
-            resolve_expr_in_module(
-                value,
-                locals,
-                in_reaction,
-                mod_id,
-                env_u,
-                synth_names,
-                exports_by_mod,
-                diags,
-            );
-            let ins_l = left != "_" && locals.insert(left.clone());
-            let ins_r = right != "_" && locals.insert(right.clone());
-            resolve_expr_in_module(
-                body,
-                locals,
-                in_reaction,
-                mod_id,
-                env_u,
-                synth_names,
-                exports_by_mod,
-                diags,
-            );
-            if ins_l {
-                locals.remove(left);
-            }
-            if ins_r {
-                locals.remove(right);
-            }
-        }
-
-        ExprKind::LetPairLens {
-            left,
-            right,
-            scrutinee,
-            body,
-        } => {
-            resolve_lens_in_module(
-                scrutinee,
-                locals,
-                in_reaction,
-                mod_id,
-                env_u,
-                synth_names,
-                exports_by_mod,
-                diags,
-            );
-            let ins_l = left != "_" && locals.insert(left.clone());
-            let ins_r = right != "_" && locals.insert(right.clone());
-            resolve_expr_in_module(
-                body,
-                locals,
-                in_reaction,
-                mod_id,
-                env_u,
-                synth_names,
-                exports_by_mod,
-                diags,
-            );
-            if ins_l {
-                locals.remove(left);
-            }
-            if ins_r {
-                locals.remove(right);
-            }
-        }
-
-        ExprKind::Inl { val, .. } | ExprKind::Inr { val, .. } | ExprKind::PromoteShared(val) => {
-            resolve_expr_in_module(
-                val,
-                locals,
-                in_reaction,
-                mod_id,
-                env_u,
-                synth_names,
-                exports_by_mod,
-                diags,
-            );
-        }
-
-        ExprKind::If {
-            cond,
-            then_br,
-            else_br,
-        } => {
-            resolve_expr_in_module(
-                cond,
-                locals,
-                in_reaction,
-                mod_id,
-                env_u,
-                synth_names,
-                exports_by_mod,
-                diags,
-            );
-            resolve_expr_in_module(
-                then_br,
-                locals,
-                in_reaction,
-                mod_id,
-                env_u,
-                synth_names,
-                exports_by_mod,
-                diags,
-            );
-            resolve_expr_in_module(
-                else_br,
-                locals,
-                in_reaction,
-                mod_id,
-                env_u,
-                synth_names,
-                exports_by_mod,
-                diags,
-            );
-        }
-
-        ExprKind::CaseSum {
-            scrutinee,
-            left_var,
-            left_br,
-            right_var,
-            right_br,
-        } => {
-            resolve_expr_in_module(
-                scrutinee,
-                locals,
-                in_reaction,
-                mod_id,
-                env_u,
-                synth_names,
-                exports_by_mod,
-                diags,
-            );
-            let ins_l = left_var != "_" && locals.insert(left_var.clone());
-            resolve_expr_in_module(
-                left_br,
-                locals,
-                in_reaction,
-                mod_id,
-                env_u,
-                synth_names,
-                exports_by_mod,
-                diags,
-            );
-            if ins_l {
-                locals.remove(left_var);
-            }
-            let ins_r = right_var != "_" && locals.insert(right_var.clone());
-            resolve_expr_in_module(
-                right_br,
-                locals,
-                in_reaction,
-                mod_id,
-                env_u,
-                synth_names,
-                exports_by_mod,
-                diags,
-            );
-            if ins_r {
-                locals.remove(right_var);
-            }
-        }
-
-        ExprKind::CaseSumLens {
-            scrutinee,
-            left_var,
-            left_br,
-            right_var,
-            right_br,
-        } => {
-            resolve_lens_in_module(
-                scrutinee,
-                locals,
-                in_reaction,
-                mod_id,
-                env_u,
-                synth_names,
-                exports_by_mod,
-                diags,
-            );
-            let ins_l = left_var != "_" && locals.insert(left_var.clone());
-            resolve_expr_in_module(
-                left_br,
-                locals,
-                in_reaction,
-                mod_id,
-                env_u,
-                synth_names,
-                exports_by_mod,
-                diags,
-            );
-            if ins_l {
-                locals.remove(left_var);
-            }
-            let ins_r = right_var != "_" && locals.insert(right_var.clone());
-            resolve_expr_in_module(
-                right_br,
-                locals,
-                in_reaction,
-                mod_id,
-                env_u,
-                synth_names,
-                exports_by_mod,
-                diags,
-            );
-            if ins_r {
-                locals.remove(right_var);
-            }
-        }
-
-        ExprKind::Closure {
-            param_name, body, ..
-        } => {
-            let ins = locals.insert(param_name.clone());
-            resolve_expr_in_module(
-                body,
-                locals,
-                in_reaction,
-                mod_id,
-                env_u,
-                synth_names,
-                exports_by_mod,
-                diags,
-            );
-            if ins {
-                locals.remove(param_name);
-            }
-        }
-
-        ExprKind::ApplyClosure { func, arg } => {
-            resolve_expr_in_module(
-                func,
-                locals,
-                in_reaction,
-                mod_id,
-                env_u,
-                synth_names,
-                exports_by_mod,
-                diags,
-            );
-            resolve_call_arg_in_module(
-                arg,
-                locals,
-                in_reaction,
-                mod_id,
-                env_u,
-                synth_names,
-                exports_by_mod,
-                diags,
-            );
-        }
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-fn resolve_call_arg_in_module(
-    arg: &mut CallArg,
-    locals: &mut BTreeSet<String>,
-    in_reaction: bool,
-    mod_id: &str,
-    env_u: &BTreeMap<String, TopBinding>,
-    synth_names: &BTreeSet<String>,
-    exports_by_mod: &BTreeMap<String, BTreeMap<String, ExportDef>>,
-    diags: &mut Vec<Diagnostic>,
-) {
-    match arg {
-        CallArg::Val(e) => resolve_expr_in_module(
-            e,
-            locals,
-            in_reaction,
-            mod_id,
-            env_u,
-            synth_names,
-            exports_by_mod,
-            diags,
-        ),
-        CallArg::Lens(u) => resolve_lens_in_module(
-            u,
-            locals,
-            in_reaction,
-            mod_id,
-            env_u,
-            synth_names,
-            exports_by_mod,
-            diags,
-        ),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn resolve_lens_in_module(
-    lens: &mut LensExpr,
-    locals: &BTreeSet<String>,
-    in_reaction: bool,
-    mod_id: &str,
-    env_u: &BTreeMap<String, TopBinding>,
-    synth_names: &BTreeSet<String>,
-    exports_by_mod: &BTreeMap<String, BTreeMap<String, ExportDef>>,
-    diags: &mut Vec<Diagnostic>,
-) {
-    let sp = lens.span.clone();
-    match &mut lens.kind {
-        LensExprKind::Var(_) => {}
-        LensExprKind::Fst(inner) | LensExprKind::Snd(inner) => {
-            resolve_lens_in_module(
-                inner,
-                locals,
-                in_reaction,
-                mod_id,
-                env_u,
-                synth_names,
-                exports_by_mod,
-                diags,
-            );
-        }
-        LensExprKind::LensLit {
-            get_expr,
-            put_var,
-            put_body,
-            ..
-        } => {
-            let mut g_loc = locals.clone();
-            resolve_expr_in_module(
-                get_expr,
-                &mut g_loc,
-                in_reaction,
-                mod_id,
-                env_u,
-                synth_names,
-                exports_by_mod,
-                diags,
-            );
-            let mut p_loc = locals.clone();
-            p_loc.insert(put_var.clone());
-            resolve_expr_in_module(
-                put_body,
-                &mut p_loc,
-                in_reaction,
-                mod_id,
-                env_u,
-                synth_names,
-                exports_by_mod,
-                diags,
-            );
-        }
-        LensExprKind::CallLens { callee, args } => {
-            let mut a_loc = locals.clone();
-            for arg in args {
-                resolve_call_arg_in_module(
-                    arg,
-                    &mut a_loc,
-                    in_reaction,
-                    mod_id,
-                    env_u,
-                    synth_names,
-                    exports_by_mod,
-                    diags,
+    fn resolve_adt_name(
+        &mut self,
+        name: &mut String,
+        name_span: &Span,
+        expected: TopDeclKind,
+    ) {
+        let role = kind_label(expected);
+        match self.env_u.get(name.as_str()) {
+            Some(b) if b.kind == expected => {
+                *name = b.canonical_name.clone();
+            }
+            Some(b) => {
+                self.diags.push(
+                    Diagnostic::new(
+                        E_ADT_UNKNOWN_TYPE,
+                        name_span.clone(),
+                        format!(
+                            "Expected `{role}` type `{name}` in `{}`, but `{name}` is declared as a `{}`.",
+                            self.mod_id,
+                            kind_label(b.kind)
+                        ),
+                    )
+                    .with_repair(format!("Use a declared or imported `{role}` name here"))
+                    .with_blind_spot(UNKNOWN_TYPE_BLIND_SPOT),
                 );
             }
-            match env_u.get(callee.as_str()) {
-                Some(b) if matches!(b.kind, TopDeclKind::Proc | TopDeclKind::ExternProc) => {
-                    *callee = b.canonical_name.clone();
-                }
-                _ => {
-                    let repairs = suggest_missing_symbol_repairs(
-                        mod_id,
-                        callee,
-                        TopDeclKind::Proc,
-                        exports_by_mod,
-                    );
-                    diags.push(
-                        Diagnostic::new(
-                            "E-FLOW-TYPE-MISMATCH",
-                            sp,
-                            format!("Lens call to undeclared procedure `{callee}` in `{mod_id}`."),
-                        )
-                        .with_repairs(repairs),
-                    );
-                }
+            None => {
+                let repairs = suggest_missing_adt_repairs(
+                    self.mod_id,
+                    name,
+                    Some(expected),
+                    self.exports_by_mod,
+                );
+                self.diags.push(
+                    Diagnostic::new(
+                        E_ADT_UNKNOWN_TYPE,
+                        name_span.clone(),
+                        format!(
+                            "Unknown `{role}` type `{name}` in `{}` (not declared or imported).",
+                            self.mod_id
+                        ),
+                    )
+                    .with_repairs(repairs)
+                    .with_blind_spot(UNKNOWN_TYPE_BLIND_SPOT),
+                );
             }
         }
-        LensExprKind::LetPairLens {
-            left,
-            right,
-            scrutinee,
-            body,
-        } => {
-            resolve_lens_in_module(
-                scrutinee,
-                locals,
-                in_reaction,
-                mod_id,
-                env_u,
-                synth_names,
-                exports_by_mod,
-                diags,
-            );
-            let mut b_loc = locals.clone();
-            b_loc.insert(left.clone());
-            b_loc.insert(right.clone());
-            resolve_lens_in_module(
+    }
+
+    fn resolve_expr(
+        &mut self,
+        expr: &mut SurfaceExpr,
+        locals: &mut BTreeSet<String>,
+        in_reaction: bool,
+    ) {
+        let sp = expr.span.clone();
+        match &mut expr.kind {
+            SurfaceExprKind::Unit
+            | SurfaceExprKind::Int(_)
+            | SurfaceExprKind::Bool(_)
+            | SurfaceExprKind::Bytes(_)
+            | SurfaceExprKind::Var(_) => {}
+
+            SurfaceExprKind::BinOp { lhs, rhs, .. } | SurfaceExprKind::Pair(lhs, rhs) => {
+                self.resolve_expr(lhs, locals, in_reaction);
+                self.resolve_expr(rhs, locals, in_reaction);
+            }
+
+            SurfaceExprKind::Assign { target, value } => {
+                self.resolve_expr(value, locals, in_reaction);
+                self.resolve_lens(target, locals, in_reaction);
+            }
+
+            SurfaceExprKind::Call { callee, args } => {
+                for arg in args {
+                    self.resolve_call_arg(arg, locals, in_reaction);
+                }
+
+                if in_reaction && matches!(callee.as_str(), "send" | "omit" | "set" | "schedule") {
+                    return;
+                }
+                if self.synth_names.contains(callee.as_str()) {
+                    return;
+                }
+                if locals.contains(callee.as_str()) {
+                    return;
+                }
+
+                match self.env_u.get(callee.as_str()) {
+                    Some(b) if matches!(b.kind, TopDeclKind::Proc | TopDeclKind::ExternProc) => {
+                        *callee = b.canonical_name.clone();
+                    }
+                    Some(b) => {
+                        self.diags.push(
+                            Diagnostic::new(
+                                "E-FLOW-TYPE-MISMATCH",
+                                sp,
+                                format!(
+                                    "Cannot call `{callee}` in `{}`: `{callee}` is a `{}` declaration rather than a procedure.",
+                                    self.mod_id,
+                                    kind_label(b.kind)
+                                ),
+                            )
+                            .with_repair(format!(
+                                "Invoke a declared or imported `proc` / `extern proc` instead of `{} {callee}`",
+                                kind_label(b.kind)
+                            )),
+                        );
+                    }
+                    None => {
+                        let repairs = suggest_missing_symbol_repairs(
+                            self.mod_id,
+                            callee,
+                            TopDeclKind::Proc,
+                            self.exports_by_mod,
+                        );
+                        self.diags.push(
+                            Diagnostic::new(
+                                "E-FLOW-TYPE-MISMATCH",
+                                sp,
+                                format!(
+                                    "Call to undeclared procedure `{callee}` in `{}`.",
+                                    self.mod_id
+                                ),
+                            )
+                            .with_repairs(repairs),
+                        );
+                    }
+                }
+            }
+
+            SurfaceExprKind::Let { name, value, body } => {
+                self.resolve_expr(value, locals, in_reaction);
+                let inserted = name != "_" && locals.insert(name.clone());
+                self.resolve_expr(body, locals, in_reaction);
+                if inserted {
+                    locals.remove(name);
+                }
+            }
+
+            SurfaceExprKind::LetPair {
+                left,
+                right,
+                value,
                 body,
-                &b_loc,
-                in_reaction,
-                mod_id,
-                env_u,
-                synth_names,
-                exports_by_mod,
-                diags,
-            );
-        }
-        LensExprKind::IfLens {
-            cond,
-            then_lens,
-            else_lens,
-        } => {
-            let mut c_loc = locals.clone();
-            resolve_expr_in_module(
+            } => {
+                self.resolve_expr(value, locals, in_reaction);
+                let ins_l = left != "_" && locals.insert(left.clone());
+                let ins_r = right != "_" && locals.insert(right.clone());
+                self.resolve_expr(body, locals, in_reaction);
+                if ins_l {
+                    locals.remove(left);
+                }
+                if ins_r {
+                    locals.remove(right);
+                }
+            }
+
+            SurfaceExprKind::LetPairLens {
+                left,
+                right,
+                scrutinee,
+                body,
+            } => {
+                self.resolve_lens(scrutinee, locals, in_reaction);
+                let ins_l = left != "_" && locals.insert(left.clone());
+                let ins_r = right != "_" && locals.insert(right.clone());
+                self.resolve_expr(body, locals, in_reaction);
+                if ins_l {
+                    locals.remove(left);
+                }
+                if ins_r {
+                    locals.remove(right);
+                }
+            }
+
+            SurfaceExprKind::LetStruct {
+                struct_name,
+                struct_span,
+                fields,
+                scrutinee,
+                body,
+                ..
+            } => {
+                match scrutinee {
+                    SurfaceScrutinee::Val(e) => self.resolve_expr(e, locals, in_reaction),
+                    SurfaceScrutinee::Lens(l) => self.resolve_lens(l, locals, in_reaction),
+                }
+                self.resolve_adt_name(struct_name, struct_span, TopDeclKind::Struct);
+                let mut inserted = Vec::new();
+                for fp in fields {
+                    if fp.binding != "_" && locals.insert(fp.binding.clone()) {
+                        inserted.push(fp.binding.clone());
+                    }
+                }
+                self.resolve_expr(body, locals, in_reaction);
+                for b in inserted {
+                    locals.remove(&b);
+                }
+            }
+
+            SurfaceExprKind::Inl { val, right_ty } => {
+                self.resolve_type(right_ty);
+                self.resolve_expr(val, locals, in_reaction);
+            }
+
+            SurfaceExprKind::Inr { left_ty, val } => {
+                self.resolve_type(left_ty);
+                self.resolve_expr(val, locals, in_reaction);
+            }
+
+            SurfaceExprKind::PromoteShared(val) => {
+                self.resolve_expr(val, locals, in_reaction);
+            }
+
+            SurfaceExprKind::If {
                 cond,
-                &mut c_loc,
-                in_reaction,
-                mod_id,
-                env_u,
-                synth_names,
-                exports_by_mod,
-                diags,
-            );
-            resolve_lens_in_module(
-                then_lens,
-                locals,
-                in_reaction,
-                mod_id,
-                env_u,
-                synth_names,
-                exports_by_mod,
-                diags,
-            );
-            resolve_lens_in_module(
-                else_lens,
-                locals,
-                in_reaction,
-                mod_id,
-                env_u,
-                synth_names,
-                exports_by_mod,
-                diags,
-            );
+                then_br,
+                else_br,
+            } => {
+                self.resolve_expr(cond, locals, in_reaction);
+                self.resolve_expr(then_br, locals, in_reaction);
+                self.resolve_expr(else_br, locals, in_reaction);
+            }
+
+            SurfaceExprKind::CaseSum {
+                scrutinee,
+                left_var,
+                left_br,
+                right_var,
+                right_br,
+            } => {
+                self.resolve_expr(scrutinee, locals, in_reaction);
+                let ins_l = left_var != "_" && locals.insert(left_var.clone());
+                self.resolve_expr(left_br, locals, in_reaction);
+                if ins_l {
+                    locals.remove(left_var);
+                }
+                let ins_r = right_var != "_" && locals.insert(right_var.clone());
+                self.resolve_expr(right_br, locals, in_reaction);
+                if ins_r {
+                    locals.remove(right_var);
+                }
+            }
+
+            SurfaceExprKind::CaseSumLens {
+                scrutinee,
+                left_var,
+                left_br,
+                right_var,
+                right_br,
+            } => {
+                self.resolve_lens(scrutinee, locals, in_reaction);
+                let ins_l = left_var != "_" && locals.insert(left_var.clone());
+                self.resolve_expr(left_br, locals, in_reaction);
+                if ins_l {
+                    locals.remove(left_var);
+                }
+                let ins_r = right_var != "_" && locals.insert(right_var.clone());
+                self.resolve_expr(right_br, locals, in_reaction);
+                if ins_r {
+                    locals.remove(right_var);
+                }
+            }
+
+            SurfaceExprKind::Match { scrutinee, arms } => {
+                match scrutinee {
+                    SurfaceScrutinee::Val(e) => self.resolve_expr(e, locals, in_reaction),
+                    SurfaceScrutinee::Lens(l) => self.resolve_lens(l, locals, in_reaction),
+                }
+                for arm in arms {
+                    let mut inserted = Vec::new();
+                    if let SurfaceMatchPatKind::Variant {
+                        enum_name,
+                        enum_span,
+                        payload,
+                        ..
+                    } = &mut arm.pat.kind
+                    {
+                        self.resolve_adt_name(enum_name, enum_span, TopDeclKind::Enum);
+                        match payload {
+                            SurfaceMatchPatPayload::Unit => {}
+                            SurfaceMatchPatPayload::Tuple(binds) => {
+                                for (b, _) in binds {
+                                    if b != "_" && locals.insert(b.clone()) {
+                                        inserted.push(b.clone());
+                                    }
+                                }
+                            }
+                            SurfaceMatchPatPayload::Struct { fields, .. } => {
+                                for fp in fields {
+                                    if fp.binding != "_" && locals.insert(fp.binding.clone()) {
+                                        inserted.push(fp.binding.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    self.resolve_expr(&mut arm.body, locals, in_reaction);
+                    for b in inserted {
+                        locals.remove(&b);
+                    }
+                }
+            }
+
+            SurfaceExprKind::StructLit {
+                name,
+                name_span,
+                fields,
+            } => {
+                self.resolve_adt_name(name, name_span, TopDeclKind::Struct);
+                for f in fields {
+                    self.resolve_expr(&mut f.value, locals, in_reaction);
+                }
+            }
+
+            SurfaceExprKind::EnumLit {
+                enum_name,
+                enum_span,
+                payload,
+                ..
+            } => {
+                self.resolve_adt_name(enum_name, enum_span, TopDeclKind::Enum);
+                match payload {
+                    SurfaceVariantInit::Unit => {}
+                    SurfaceVariantInit::Tuple(args) => {
+                        for a in args {
+                            self.resolve_expr(a, locals, in_reaction);
+                        }
+                    }
+                    SurfaceVariantInit::Struct(fields) => {
+                        for f in fields {
+                            self.resolve_expr(&mut f.value, locals, in_reaction);
+                        }
+                    }
+                }
+            }
+
+            SurfaceExprKind::FieldAccess { target, .. } => {
+                self.resolve_expr(target, locals, in_reaction);
+            }
+
+            SurfaceExprKind::Closure {
+                param_name,
+                param_ty,
+                ret_ty,
+                body,
+            } => {
+                self.resolve_param_type(param_ty);
+                self.resolve_type(ret_ty);
+                let ins = locals.insert(param_name.clone());
+                self.resolve_expr(body, locals, in_reaction);
+                if ins {
+                    locals.remove(param_name);
+                }
+            }
+
+            SurfaceExprKind::ApplyClosure { func, arg } => {
+                self.resolve_expr(func, locals, in_reaction);
+                self.resolve_call_arg(arg, locals, in_reaction);
+            }
         }
+    }
+
+    fn resolve_call_arg(
+        &mut self,
+        arg: &mut SurfaceCallArg,
+        locals: &mut BTreeSet<String>,
+        in_reaction: bool,
+    ) {
+        match arg {
+            SurfaceCallArg::Val(e) => self.resolve_expr(e, locals, in_reaction),
+            SurfaceCallArg::Lens(u) => self.resolve_lens(u, locals, in_reaction),
+        }
+    }
+
+    fn resolve_lens(
+        &mut self,
+        lens: &mut SurfaceLensExpr,
+        locals: &BTreeSet<String>,
+        in_reaction: bool,
+    ) {
+        let sp = lens.span.clone();
+        match &mut lens.kind {
+            SurfaceLensExprKind::Var(_) => {}
+            SurfaceLensExprKind::Fst(inner)
+            | SurfaceLensExprKind::Snd(inner)
+            | SurfaceLensExprKind::FieldProj { base: inner, .. } => {
+                self.resolve_lens(inner, locals, in_reaction);
+            }
+            SurfaceLensExprKind::LensLit {
+                get_expr,
+                put_var,
+                put_ty,
+                put_body,
+            } => {
+                self.resolve_type(put_ty);
+                let mut g_loc = locals.clone();
+                self.resolve_expr(get_expr, &mut g_loc, in_reaction);
+                let mut p_loc = locals.clone();
+                p_loc.insert(put_var.clone());
+                self.resolve_expr(put_body, &mut p_loc, in_reaction);
+            }
+            SurfaceLensExprKind::CallLens { callee, args } => {
+                let mut a_loc = locals.clone();
+                for arg in args {
+                    self.resolve_call_arg(arg, &mut a_loc, in_reaction);
+                }
+                match self.env_u.get(callee.as_str()) {
+                    Some(b) if matches!(b.kind, TopDeclKind::Proc | TopDeclKind::ExternProc) => {
+                        *callee = b.canonical_name.clone();
+                    }
+                    _ => {
+                        let repairs = suggest_missing_symbol_repairs(
+                            self.mod_id,
+                            callee,
+                            TopDeclKind::Proc,
+                            self.exports_by_mod,
+                        );
+                        self.diags.push(
+                            Diagnostic::new(
+                                "E-FLOW-TYPE-MISMATCH",
+                                sp,
+                                format!(
+                                    "Lens call to undeclared procedure `{callee}` in `{}`.",
+                                    self.mod_id
+                                ),
+                            )
+                            .with_repairs(repairs),
+                        );
+                    }
+                }
+            }
+            SurfaceLensExprKind::LetPairLens {
+                left,
+                right,
+                scrutinee,
+                body,
+            } => {
+                self.resolve_lens(scrutinee, locals, in_reaction);
+                let mut b_loc = locals.clone();
+                b_loc.insert(left.clone());
+                b_loc.insert(right.clone());
+                self.resolve_lens(body, &b_loc, in_reaction);
+            }
+            SurfaceLensExprKind::IfLens {
+                cond,
+                then_lens,
+                else_lens,
+            } => {
+                let mut c_loc = locals.clone();
+                self.resolve_expr(cond, &mut c_loc, in_reaction);
+                self.resolve_lens(then_lens, locals, in_reaction);
+                self.resolve_lens(else_lens, locals, in_reaction);
+            }
+        }
+    }
+}
+
+fn suggest_missing_adt_repairs(
+    mod_id: &str,
+    sym: &str,
+    expected: Option<TopDeclKind>,
+    exports_by_mod: &BTreeMap<String, BTreeMap<String, ExportDef>>,
+) -> Vec<String> {
+    let mut candidate_mods = Vec::new();
+    for (other_mod, exps) in exports_by_mod {
+        if other_mod == mod_id {
+            continue;
+        }
+        if let Some(ed) = exps.get(sym) {
+            let matches_kind = match expected {
+                Some(k) => ed.kind == k,
+                None => matches!(ed.kind, TopDeclKind::Struct | TopDeclKind::Enum),
+            };
+            if matches_kind {
+                candidate_mods.push(relative_posix_path(mod_id, other_mod));
+            }
+        }
+    }
+
+    let decl_hint = match expected {
+        Some(TopDeclKind::Struct) => format!("declare `struct {sym} {{ ... }}` in `{mod_id}`"),
+        Some(TopDeclKind::Enum) => format!("declare `enum {sym} {{ ... }}` in `{mod_id}`"),
+        _ => format!("declare `struct {sym} {{ ... }}` or `enum {sym} {{ ... }}` in `{mod_id}`"),
+    };
+
+    if let Some(rel_cand) = candidate_mods.first() {
+        vec![
+            format!(
+                "Add `import \"{rel_cand}\" exposing ({sym});` to the header of `{mod_id}`"
+            ),
+            decl_hint,
+        ]
+    } else {
+        vec![
+            decl_hint,
+            format!("import `{sym}` from its defining module via `import \"...\" exposing ({sym});`"),
+        ]
     }
 }
 
@@ -2091,6 +2252,8 @@ fn suggest_missing_symbol_repairs(
                 TopDeclKind::Proc | TopDeclKind::ExternProc => {
                     matches!(ed.kind, TopDeclKind::Proc | TopDeclKind::ExternProc)
                 }
+                TopDeclKind::Struct => ed.kind == TopDeclKind::Struct,
+                TopDeclKind::Enum => ed.kind == TopDeclKind::Enum,
             };
             if matches_kind {
                 candidate_mods.push(relative_posix_path(mod_id, other_mod));
@@ -2108,6 +2271,8 @@ fn suggest_missing_symbol_repairs(
                 TopDeclKind::Proc | TopDeclKind::ExternProc => {
                     format!("declare `extern proc {sym}(...)` or `proc {sym}(...)` in `{mod_id}`")
                 }
+                TopDeclKind::Struct => format!("declare `struct {sym} {{ ... }}` in `{mod_id}`"),
+                TopDeclKind::Enum => format!("declare `enum {sym} {{ ... }}` in `{mod_id}`"),
             },
         ]
     } else {
@@ -2120,18 +2285,26 @@ fn suggest_missing_symbol_repairs(
                 format!("Declare `extern proc {sym}(...)` or `proc {sym}(...)` in `{mod_id}`"),
                 format!("import `{sym}` from its defining module via `import \"...\" exposing ({sym});`"),
             ],
+            TopDeclKind::Struct => vec![
+                format!("Declare `struct {sym} {{ ... }}` in `{mod_id}`"),
+                format!("import `{sym}` from its defining module via `import \"...\" exposing ({sym});`"),
+            ],
+            TopDeclKind::Enum => vec![
+                format!("Declare `enum {sym} {{ ... }}` in `{mod_id}`"),
+                format!("import `{sym}` from its defining module via `import \"...\" exposing ({sym});`"),
+            ],
         }
     }
 }
 
 // ============================================================================
-// Positional `extern proc` α-Equivalence (`D_1 ≡_α D_2`, `specs/005` §4.3)
+// Positional `extern proc` α-Equivalence (`D_1 ≡_α D_2`, `specs/005` §4.3 & `specs/015` §5.1)
 // ============================================================================
 
 fn check_extern_alpha_mismatch(
-    d1: &ExternProcDecl,
+    d1: &SurfaceExternProcDecl,
     c1: &ProcContracts,
-    d2: &ExternProcDecl,
+    d2: &SurfaceExternProcDecl,
     c2: &ProcContracts,
 ) -> Option<String> {
     if d1.params.len() != d2.params.len() {
@@ -2142,7 +2315,7 @@ fn check_extern_alpha_mismatch(
         ));
     }
     for (idx, (p1, p2)) in d1.params.iter().zip(d2.params.iter()).enumerate() {
-        if p1.ty != p2.ty {
+        if !p1.ty.eq_ignore_span(&p2.ty) {
             return Some(format!(
                 "parameter {} (`$p_{idx}`) expected type `{}`, found `{}`",
                 idx + 1,
@@ -2151,7 +2324,7 @@ fn check_extern_alpha_mismatch(
             ));
         }
     }
-    if d1.ret != d2.ret {
+    if !d1.ret.eq_ignore_span(&d2.ret) {
         return Some(format!(
             "expected return type `{}`, found `{}`",
             d1.ret, d2.ret
@@ -2181,7 +2354,7 @@ fn check_extern_alpha_mismatch(
     None
 }
 
-fn alpha_normalize_atoms(atoms: &[RelAtom], params: &[ProcParam]) -> Vec<RelAtom> {
+fn alpha_normalize_atoms(atoms: &[RelAtom], params: &[SurfaceProcParam]) -> Vec<RelAtom> {
     let mut subst: BTreeMap<String, String> = BTreeMap::new();
     for (j, p) in params.iter().enumerate() {
         subst.insert(p.name.clone(), format!("$p_{j}"));

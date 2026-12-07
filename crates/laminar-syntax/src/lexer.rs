@@ -38,6 +38,7 @@ pub enum Keyword {
     Effects,
     Else,
     Ensures,
+    Enum,
     Exposing,
     Extern,
     Fn,
@@ -53,6 +54,7 @@ pub enum Keyword {
     Lens,
     Let,
     Logical,
+    Match,
     Maybe,
     MinDelay,
     MinSpacing,
@@ -78,6 +80,7 @@ pub enum Keyword {
     Startup,
     State,
     Stateless,
+    Struct,
     Then,
     Triggers,
 }
@@ -103,6 +106,7 @@ impl Keyword {
             "effects" => Some(Self::Effects),
             "else" => Some(Self::Else),
             "ensures" => Some(Self::Ensures),
+            "enum" => Some(Self::Enum),
             "exposing" => Some(Self::Exposing),
             "extern" => Some(Self::Extern),
             "fn" => Some(Self::Fn),
@@ -118,6 +122,7 @@ impl Keyword {
             "lens" => Some(Self::Lens),
             "let" => Some(Self::Let),
             "logical" => Some(Self::Logical),
+            "match" => Some(Self::Match),
             "Maybe" => Some(Self::Maybe),
             "min_delay" => Some(Self::MinDelay),
             "min_spacing" => Some(Self::MinSpacing),
@@ -143,6 +148,7 @@ impl Keyword {
             "startup" => Some(Self::Startup),
             "state" => Some(Self::State),
             "stateless" => Some(Self::Stateless),
+            "struct" => Some(Self::Struct),
             "then" => Some(Self::Then),
             "triggers" => Some(Self::Triggers),
             _ => None,
@@ -168,6 +174,7 @@ impl Keyword {
             Self::Effects => "effects",
             Self::Else => "else",
             Self::Ensures => "ensures",
+            Self::Enum => "enum",
             Self::Exposing => "exposing",
             Self::Extern => "extern",
             Self::Fn => "fn",
@@ -183,6 +190,7 @@ impl Keyword {
             Self::Lens => "lens",
             Self::Let => "let",
             Self::Logical => "logical",
+            Self::Match => "match",
             Self::Maybe => "Maybe",
             Self::MinDelay => "min_delay",
             Self::MinSpacing => "min_spacing",
@@ -208,6 +216,7 @@ impl Keyword {
             Self::Startup => "startup",
             Self::State => "state",
             Self::Stateless => "stateless",
+            Self::Struct => "struct",
             Self::Then => "then",
             Self::Triggers => "triggers",
         }
@@ -228,11 +237,13 @@ pub enum TokenKind {
     /// Unprefixed double-quoted module path literal `"..."` (`specs/005` §1.1).
     ImportPathLit(String),
     // Two-character operators:
-    Arrow,     // ->
-    LeftArrow, // <-
-    FatArrow,  // =>
-    ColonEq,   // :=
-    EqEq,      // ==
+    Arrow,      // ->
+    LeftArrow,  // <-
+    FatArrow,   // =>
+    ColonEq,    // :=
+    ColonColon, // ::
+    DotDot,     // ..
+    EqEq,       // ==
     BangEq,    // !=
     LtEq,      // <=
     GtEq,      // >=
@@ -280,6 +291,8 @@ impl fmt::Display for TokenKind {
             Self::LeftArrow => f.write_str("`<-`"),
             Self::FatArrow => f.write_str("`=>`"),
             Self::ColonEq => f.write_str("`:=`"),
+            Self::ColonColon => f.write_str("`::`"),
+            Self::DotDot => f.write_str("`..`"),
             Self::EqEq => f.write_str("`==`"),
             Self::BangEq => f.write_str("`!=`"),
             Self::LtEq => f.write_str("`<=`"),
@@ -658,6 +671,8 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
             ('<', Some('-')) => Some(TokenKind::LeftArrow),
             ('=', Some('>')) => Some(TokenKind::FatArrow),
             (':', Some('=')) => Some(TokenKind::ColonEq),
+            (':', Some(':')) => Some(TokenKind::ColonColon),
+            ('.', Some('.')) => Some(TokenKind::DotDot),
             ('=', Some('=')) => Some(TokenKind::EqEq),
             ('!', Some('=')) => Some(TokenKind::BangEq),
             ('<', Some('=')) => Some(TokenKind::LtEq),

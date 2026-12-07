@@ -6,13 +6,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use laminar_core::{
     CmpOp, Diagnostic, LinTerm, LpvmBody, LpvmEnd, LpvmGoal, LpvmVal, ParamType, PlainType,
-    PosTerm, ProcContracts, RelAtom, ScalarType, Span,
+    PosTerm, ProcContracts, RelAtom, Span,
 };
 use laminar_flow::{
     BinOp, CallArg, Expr, ExprKind, ExternProcDecl, FlowBody, FlowModule, FlowProcDecl, LensExpr,
     LensExprKind, ProcParam,
 };
-use laminar_lpvm::RtVal;
+use laminar_lpvm::{val_matches_type, RtVal};
 use laminar_pipeline::{
     bridge::{canonicalize_flow_lpvm, inline_nonrecursive_helpers_into},
     CompiledArtifact, ProgramUnit,
@@ -23,9 +23,10 @@ use laminar_reactor::{
     ReactionTarget, ReactorDecl, ReactorModule, StateDecl, TriggerBinding,
 };
 
+use crate::adt::elaborate_adts;
 use crate::surface::{
-    EffectMode, SurfaceInvariant, SurfaceProgram, SurfaceReactionDecl, SurfaceReactorDecl,
-    SurfaceTrigger,
+    EffectMode, LoweredReactionDecl, LoweredReactorDecl, LoweredSurfaceProgram, SurfaceInvariant,
+    SurfaceProgram, SurfaceTrigger,
 };
 use crate::{E_PARSE_MISSING_TILDE, E_PARSE_UNEXPECTED_TOKEN};
 
@@ -40,8 +41,8 @@ const INVARIANT_BLIND_SPOT: &str =
 pub struct ParsedSurfaceProgram {
     /// Unified Flow + Reactor + Contract compilation unit.
     pub unit: ProgramUnit,
-    /// Original (or linked) surface program (retained so `--reactor <Name>` can re-root cleanly).
-    surface: SurfaceProgram,
+    /// Original (or linked) ADT-erased surface program (retained so `--reactor <Name>` can re-root cleanly).
+    surface: LoweredSurfaceProgram,
     /// Canonical `package_root`-relative `ModuleId` of the entry module `v_0` (when known).
     pub entry_module_id: String,
     /// Surface-to-canonical `proc` resolution table for `Env_top(v_0)` (`specs/005` §4.4).
@@ -109,7 +110,15 @@ impl ParsedSurfaceProgram {
                 ))]);
             }
         }
-        elaborate_surface_program(self.surface.clone(), Some(root_reactor))
+        elaborate_linked_surface(
+            self.surface.clone(),
+            Some(root_reactor),
+            self.is_multifile,
+            &self.v0_local_procs,
+            self.entry_module_id.clone(),
+            self.entry_proc_map.clone(),
+            self.entry_reactor_map.clone(),
+        )
     }
 
     /// Constructs the initial persistent state vector `Vec<RtVal>` matching
@@ -152,24 +161,28 @@ pub fn elaborate_surface_program(
         return Err(crate::loader::reject_unloaded_imports(&surface.imports));
     }
 
-    let entry_proc_map: BTreeMap<String, String> = surface
-        .procs
-        .iter()
-        .map(|p| (p.name.clone(), p.name.clone()))
-        .collect();
-    let entry_reactor_map: BTreeMap<String, String> = surface
-        .reactors
-        .iter()
-        .map(|r| (r.name.clone(), r.name.clone()))
-        .collect();
-    let v0_local_procs: Vec<String> = surface.procs.iter().map(|p| p.name.clone()).collect();
     let inferred_entry_id = surface
         .top_decls
         .first()
         .map(|d| d.decl_span.file.clone())
         .unwrap_or_default();
 
-    if surface.reactors.is_empty() {
+    // Stage 1c: validate & erase all nominal `struct`/`enum` ADTs onto unboxed `Tensor`/`Sum`.
+    let lowered = elaborate_adts(surface, false)?;
+
+    let entry_proc_map: BTreeMap<String, String> = lowered
+        .procs
+        .iter()
+        .map(|p| (p.name.clone(), p.name.clone()))
+        .collect();
+    let entry_reactor_map: BTreeMap<String, String> = lowered
+        .reactors
+        .iter()
+        .map(|r| (r.name.clone(), r.name.clone()))
+        .collect();
+    let v0_local_procs: Vec<String> = lowered.procs.iter().map(|p| p.name.clone()).collect();
+
+    if lowered.reactors.is_empty() {
         if let Some(req_root) = explicit_root {
             return Err(vec![Diagnostic::new(
                 "E-REACTOR-UNKNOWN-DEF",
@@ -183,7 +196,7 @@ pub fn elaborate_surface_program(
             ))]);
         }
         return elaborate_linked_surface(
-            surface,
+            lowered,
             None,
             false,
             &v0_local_procs,
@@ -195,10 +208,10 @@ pub fn elaborate_surface_program(
 
     let root_name = explicit_root
         .map(str::to_string)
-        .unwrap_or_else(|| surface.reactors.last().expect("non-empty").name.clone());
+        .unwrap_or_else(|| lowered.reactors.last().expect("non-empty").name.clone());
 
     elaborate_linked_surface(
-        surface,
+        lowered,
         Some(root_name.as_str()),
         false,
         &v0_local_procs,
@@ -209,7 +222,7 @@ pub fn elaborate_surface_program(
 }
 
 pub(crate) fn elaborate_linked_surface(
-    surface: SurfaceProgram,
+    surface: LoweredSurfaceProgram,
     selected_root_reactor: Option<&str>,
     is_multifile: bool,
     v0_local_procs: &[String],
@@ -296,7 +309,7 @@ pub(crate) fn elaborate_linked_surface(
         });
     }
 
-    let surf_by_name: BTreeMap<&str, &SurfaceReactorDecl> = surface
+    let surf_by_name: BTreeMap<&str, &LoweredReactorDecl> = surface
         .reactors
         .iter()
         .map(|r| (r.name.as_str(), r))
@@ -460,32 +473,182 @@ pub(crate) fn elaborate_linked_surface(
     })
 }
 
+#[derive(Clone, Debug)]
+enum ConstStateVal {
+    Unit,
+    Val(RtVal),
+}
+
 fn eval_const_state_init(expr: &Expr, expected_ty: &PlainType) -> Result<RtVal, Box<Diagnostic>> {
-    match (&expr.kind, expected_ty) {
-        (_, ty) if ty.is_unit_erased() && matches!(expr.kind, ExprKind::Unit) => Ok(RtVal::Int(0)),
-        (_, PlainType::Scalar(ScalarType::Int)) => {
-            let v = eval_const_int_expr(expr)?;
-            Ok(RtVal::Int(v))
+    let mut env = BTreeMap::new();
+    let res = eval_const_state_val(expr, Some(expected_ty), &mut env)?;
+    if expected_ty.is_unit_erased() {
+        if matches!(res, ConstStateVal::Unit) {
+            return Ok(RtVal::Int(0));
         }
-        (ExprKind::Bool(b), PlainType::Scalar(ScalarType::Bool)) => Ok(RtVal::Bool(*b)),
-        (ExprKind::Bytes(bytes), ty) if is_shared_bytes_type(ty) => Ok(RtVal::shared_bytes(
+        return Err(make_const_state_init_err(&expr.span, expected_ty));
+    }
+    match res {
+        ConstStateVal::Val(rt_val) if val_matches_type(&rt_val, expected_ty) => Ok(rt_val),
+        _ => Err(make_const_state_init_err(&expr.span, expected_ty)),
+    }
+}
+
+fn eval_const_state_val(
+    expr: &Expr,
+    expected_ty: Option<&PlainType>,
+    env: &mut BTreeMap<String, ConstStateVal>,
+) -> Result<ConstStateVal, Box<Diagnostic>> {
+    match &expr.kind {
+        ExprKind::Unit => Ok(ConstStateVal::Unit),
+        ExprKind::Int(n) => Ok(ConstStateVal::Val(RtVal::Int(*n))),
+        ExprKind::BinOp { .. } => {
+            let v = eval_const_int_expr(expr)?;
+            Ok(ConstStateVal::Val(RtVal::Int(v)))
+        }
+        ExprKind::Bool(b) => Ok(ConstStateVal::Val(RtVal::Bool(*b))),
+        ExprKind::Bytes(bytes) => Ok(ConstStateVal::Val(RtVal::shared_bytes(
             bytes.iter().map(|&b| i64::from(b)).collect::<Vec<_>>(),
-        )),
-        (ExprKind::PromoteShared(inner), ty) if !ty.is_linear() => eval_const_state_init(inner, ty),
-        _ => Err(Box::new(
-            Diagnostic::new(
-                E_PARSE_UNEXPECTED_TOKEN,
-                expr.span.clone(),
-                format!(
-                    "Default reactor `state` initializer must be a constant `{expected_ty}` literal (or initialize linear state in a `triggers: (startup)` reaction)."
-                ),
+        ))),
+        ExprKind::Var(name) => env.get(name).cloned().ok_or_else(|| {
+            make_const_state_init_err(
+                &expr.span,
+                expected_ty.unwrap_or(&PlainType::unit()),
             )
-            .with_repairs([
-                format!("Provide a constant `{expected_ty}` literal initializer (e.g., `0`, `false`, or `b\"...\"`)"),
-                format!("omit `= ...` and construct `{expected_ty}` inside a `triggers: (startup)` reaction with `1 / {expected_ty}`"),
-            ]),
+        }),
+        ExprKind::Let { name, value, body } => {
+            let v = eval_const_state_val(value, None, env)?;
+            let saved = if name != "_" {
+                env.insert(name.clone(), v)
+            } else {
+                None
+            };
+            let res = eval_const_state_val(body, expected_ty, env);
+            if name != "_" {
+                match saved {
+                    Some(prev) => {
+                        env.insert(name.clone(), prev);
+                    }
+                    None => {
+                        env.remove(name);
+                    }
+                }
+            }
+            res
+        }
+        ExprKind::Pair(lhs, rhs) => {
+            let (lt, rt) = match expected_ty {
+                Some(PlainType::Tensor(a, b)) => (Some(a.as_ref()), Some(b.as_ref())),
+                _ => (None, None),
+            };
+            let lv = match eval_const_state_val(lhs, lt, env)? {
+                ConstStateVal::Val(v) => v,
+                ConstStateVal::Unit => {
+                    return Err(make_const_state_init_err(
+                        &lhs.span,
+                        expected_ty.unwrap_or(&PlainType::unit()),
+                    ));
+                }
+            };
+            let rv = match eval_const_state_val(rhs, rt, env)? {
+                ConstStateVal::Val(v) => v,
+                ConstStateVal::Unit => {
+                    return Err(make_const_state_init_err(
+                        &rhs.span,
+                        expected_ty.unwrap_or(&PlainType::unit()),
+                    ));
+                }
+            };
+            Ok(ConstStateVal::Val(RtVal::Pair(Box::new(lv), Box::new(rv))))
+        }
+        ExprKind::Inl { val, .. } => {
+            let left_ty = match expected_ty {
+                Some(PlainType::Sum(l, _)) => Some(l.as_ref()),
+                _ => None,
+            };
+            let inner = eval_const_state_val(val, left_ty, env)?;
+            if left_ty.is_some_and(PlainType::is_unit_erased) {
+                if matches!(inner, ConstStateVal::Unit) {
+                    Ok(ConstStateVal::Val(RtVal::Inl(None)))
+                } else {
+                    Err(make_const_state_init_err(
+                        &val.span,
+                        expected_ty.unwrap_or(&PlainType::unit()),
+                    ))
+                }
+            } else {
+                match inner {
+                    ConstStateVal::Unit => Ok(ConstStateVal::Val(RtVal::Inl(None))),
+                    ConstStateVal::Val(v) => Ok(ConstStateVal::Val(RtVal::Inl(Some(Box::new(v))))),
+                }
+            }
+        }
+        ExprKind::Inr { val, .. } => {
+            let right_ty = match expected_ty {
+                Some(PlainType::Sum(_, r)) => Some(r.as_ref()),
+                _ => None,
+            };
+            let inner = eval_const_state_val(val, right_ty, env)?;
+            if right_ty.is_some_and(PlainType::is_unit_erased) {
+                if matches!(inner, ConstStateVal::Unit) {
+                    Ok(ConstStateVal::Val(RtVal::Inr(None)))
+                } else {
+                    Err(make_const_state_init_err(
+                        &val.span,
+                        expected_ty.unwrap_or(&PlainType::unit()),
+                    ))
+                }
+            } else {
+                match inner {
+                    ConstStateVal::Unit => Ok(ConstStateVal::Val(RtVal::Inr(None))),
+                    ConstStateVal::Val(v) => Ok(ConstStateVal::Val(RtVal::Inr(Some(Box::new(v))))),
+                }
+            }
+        }
+        ExprKind::PromoteShared(inner) => match expected_ty {
+            Some(PlainType::Shared(inner_ty)) if !inner_ty.is_linear() => {
+                if is_shared_bytes_type(expected_ty.expect("shared")) {
+                    eval_const_state_val(inner, expected_ty, env)
+                } else {
+                    match eval_const_state_val(inner, Some(inner_ty), env)? {
+                        ConstStateVal::Val(v) => {
+                            Ok(ConstStateVal::Val(RtVal::Shared(Box::new(v))))
+                        }
+                        ConstStateVal::Unit => Err(make_const_state_init_err(
+                            &expr.span,
+                            expected_ty.unwrap_or(&PlainType::unit()),
+                        )),
+                    }
+                }
+            }
+            Some(ty) if !ty.is_linear() => eval_const_state_val(inner, Some(ty), env),
+            None => eval_const_state_val(inner, None, env),
+            _ => Err(make_const_state_init_err(
+                &expr.span,
+                expected_ty.unwrap_or(&PlainType::unit()),
+            )),
+        },
+        _ => Err(make_const_state_init_err(
+            &expr.span,
+            expected_ty.unwrap_or(&PlainType::unit()),
         )),
     }
+}
+
+fn make_const_state_init_err(span: &Span, expected_ty: &PlainType) -> Box<Diagnostic> {
+    Box::new(
+        Diagnostic::new(
+            E_PARSE_UNEXPECTED_TOKEN,
+            span.clone(),
+            format!(
+                "Default reactor `state` initializer must be a constant `{expected_ty}` literal (or initialize linear state in a `triggers: (startup)` reaction)."
+            ),
+        )
+        .with_repairs([
+            format!("Provide a constant `{expected_ty}` literal initializer (e.g., `0`, `false`, `b\"...\"`, or a constant `struct`/`enum` literal)"),
+            format!("omit `= ...` and construct `{expected_ty}` inside a `triggers: (startup)` reaction with `1 / {expected_ty}`"),
+        ]),
+    )
 }
 
 fn eval_const_int_expr(expr: &Expr) -> Result<i64, Box<Diagnostic>> {
@@ -526,7 +689,7 @@ fn eval_const_int_expr(expr: &Expr) -> Result<i64, Box<Diagnostic>> {
 
 fn elaborate_reactor_invariants(
     hierarchy: &FlattenedHierarchy,
-    surf_by_name: &BTreeMap<&str, &SurfaceReactorDecl>,
+    surf_by_name: &BTreeMap<&str, &LoweredReactorDecl>,
     state_init_by_reactor: &BTreeMap<String, RtVal>,
     initiation_diags: &mut Vec<Diagnostic>,
 ) -> Result<Option<ProcContracts>, Vec<Diagnostic>> {
@@ -574,23 +737,23 @@ fn elaborate_reactor_invariants(
     let mut requires = Vec::new();
     let mut ensures = Vec::new();
 
+    let mut inv_ctx = InvariantResolveCtx {
+        hierarchy,
+        state_bases: &state_bases,
+        init_ints: &init_ints,
+        init_lens: &init_lens,
+        requires: &mut requires,
+        ensures: &mut ensures,
+        initiation_diags,
+        scope_diags: &mut scope_diags,
+    };
+
     for inst in &hierarchy.instances {
         let Some(&surf_decl) = surf_by_name.get(inst.decl_name.as_str()) else {
             continue;
         };
         for inv in &surf_decl.invariants {
-            resolve_single_invariant(
-                hierarchy,
-                inst.id,
-                inv,
-                &state_bases,
-                &init_ints,
-                &init_lens,
-                &mut requires,
-                &mut ensures,
-                initiation_diags,
-                &mut scope_diags,
-            );
+            inv_ctx.resolve_single_invariant(inst.id, inv);
         }
     }
 
@@ -608,20 +771,24 @@ fn elaborate_reactor_invariants(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn resolve_single_invariant(
-    hierarchy: &FlattenedHierarchy,
-    owner_id: InstanceId,
-    inv: &SurfaceInvariant,
-    state_bases: &BTreeMap<InstanceId, String>,
-    init_ints: &BTreeMap<InstanceId, i64>,
-    init_lens: &BTreeMap<InstanceId, i64>,
-    requires: &mut Vec<RelAtom>,
-    ensures: &mut Vec<RelAtom>,
-    initiation_diags: &mut Vec<Diagnostic>,
-    scope_diags: &mut Vec<Diagnostic>,
-) {
-    let owner = &hierarchy.instances[owner_id.0];
+struct InvariantResolveCtx<'a> {
+    hierarchy: &'a FlattenedHierarchy,
+    state_bases: &'a BTreeMap<InstanceId, String>,
+    init_ints: &'a BTreeMap<InstanceId, i64>,
+    init_lens: &'a BTreeMap<InstanceId, i64>,
+    requires: &'a mut Vec<RelAtom>,
+    ensures: &'a mut Vec<RelAtom>,
+    initiation_diags: &'a mut Vec<Diagnostic>,
+    scope_diags: &'a mut Vec<Diagnostic>,
+}
+
+impl<'a> InvariantResolveCtx<'a> {
+    fn resolve_single_invariant(&mut self, owner_id: InstanceId, inv: &SurfaceInvariant) {
+        let hierarchy = self.hierarchy;
+        let state_bases = self.state_bases;
+        let init_ints = self.init_ints;
+        let init_lens = self.init_lens;
+        let owner = &hierarchy.instances[owner_id.0];
 
     let resolve_qvar = |raw: &str, scope_diags: &mut Vec<Diagnostic>| -> Option<InstanceId> {
         let segs: Vec<&str> = raw.split('.').collect();
@@ -689,47 +856,48 @@ fn resolve_single_invariant(
         }
     };
 
-    for atom in &inv.atoms {
-        let before_len = scope_diags.len();
-        let in_atom = map_inv_atom(atom, "_0", state_bases, &resolve_qvar, scope_diags);
-        let out_atom = map_inv_atom(atom, "_out", state_bases, &resolve_qvar, scope_diags);
-        if scope_diags.len() > before_len {
-            continue;
-        }
-        let (Some(req_a), Some(ens_a)) = (in_atom, out_atom) else {
-            continue;
-        };
-
-        // Check Initiation at `(0, 0)` whenever concrete `Int` / `!Bytes` initializers exist.
-        if let Some((holds, witness_desc)) =
-            eval_atom_on_init(atom, init_ints, init_lens, &resolve_qvar)
-        {
-            if !holds {
-                initiation_diags.push(
-                    Diagnostic::new(
-                        "E-VERIFY-POSTCOND-UNMET",
-                        inv.span.clone(),
-                        format!(
-                            "Reactor invariant `{atom}` on `{}` fails initiation at initial tag `(0, 0)` ({witness_desc}).",
-                            owner.decl_name
-                        ),
-                    )
-                    .with_repairs([
-                        format!(
-                            "Adjust initial `state` values so `{atom}` holds at `(0, 0)`"
-                        ),
-                        format!(
-                            "update `invariant {atom};` on reactor `{}` to match initial state",
-                            owner.decl_name
-                        ),
-                    ])
-                    .with_blind_spot(INVARIANT_BLIND_SPOT),
-                );
+        for atom in &inv.atoms {
+            let before_len = self.scope_diags.len();
+            let in_atom = map_inv_atom(atom, "_0", state_bases, &resolve_qvar, self.scope_diags);
+            let out_atom = map_inv_atom(atom, "_out", state_bases, &resolve_qvar, self.scope_diags);
+            if self.scope_diags.len() > before_len {
+                continue;
             }
-        }
+            let (Some(req_a), Some(ens_a)) = (in_atom, out_atom) else {
+                continue;
+            };
 
-        requires.push(req_a);
-        ensures.push(ens_a);
+            // Check Initiation at `(0, 0)` whenever concrete `Int` / `!Bytes` initializers exist.
+            if let Some((holds, witness_desc)) =
+                eval_atom_on_init(atom, init_ints, init_lens, &resolve_qvar)
+            {
+                if !holds {
+                    self.initiation_diags.push(
+                        Diagnostic::new(
+                            "E-VERIFY-POSTCOND-UNMET",
+                            inv.span.clone(),
+                            format!(
+                                "Reactor invariant `{atom}` on `{}` fails initiation at initial tag `(0, 0)` ({witness_desc}).",
+                                owner.decl_name
+                            ),
+                        )
+                        .with_repairs([
+                            format!(
+                                "Adjust initial `state` values so `{atom}` holds at `(0, 0)`"
+                            ),
+                            format!(
+                                "update `invariant {atom};` on reactor `{}` to match initial state",
+                                owner.decl_name
+                            ),
+                        ])
+                        .with_blind_spot(INVARIANT_BLIND_SPOT),
+                    );
+                }
+            }
+
+            self.requires.push(req_a);
+            self.ensures.push(ens_a);
+        }
     }
 }
 
@@ -872,9 +1040,9 @@ enum CapOpKind {
 }
 
 fn elaborate_reaction(
-    r_surf: &SurfaceReactorDecl,
-    rxn: &SurfaceReactionDecl,
-    surf_by_name: &BTreeMap<&str, &SurfaceReactorDecl>,
+    r_surf: &LoweredReactorDecl,
+    rxn: &LoweredReactionDecl,
+    surf_by_name: &BTreeMap<&str, &LoweredReactorDecl>,
     externs: &[ExternProcDecl],
     user_procs: &[FlowProcDecl],
     helper_counter: &mut usize,
@@ -1582,8 +1750,8 @@ fn synthesize_pack_sum_helper(
 }
 
 struct ReactionBodyRewriter<'a> {
-    r_surf: &'a SurfaceReactorDecl,
-    rxn: &'a SurfaceReactionDecl,
+    r_surf: &'a LoweredReactorDecl,
+    rxn: &'a LoweredReactionDecl,
     reactor_ports: BTreeMap<PortRef, PlainType>,
     reactor_actions: BTreeMap<String, PlainType>,
     eff_index: BTreeMap<PortRef, (usize, EffectMode, PlainType)>,
@@ -1596,9 +1764,9 @@ struct ReactionBodyRewriter<'a> {
 
 impl<'a> ReactionBodyRewriter<'a> {
     fn new(
-        r_surf: &'a SurfaceReactorDecl,
-        rxn: &'a SurfaceReactionDecl,
-        surf_by_name: &BTreeMap<&str, &SurfaceReactorDecl>,
+        r_surf: &'a LoweredReactorDecl,
+        rxn: &'a LoweredReactionDecl,
+        surf_by_name: &BTreeMap<&str, &LoweredReactorDecl>,
     ) -> Self {
         let mut reactor_ports = BTreeMap::new();
         for pd in r_surf.inputs.iter().chain(r_surf.outputs.iter()) {
@@ -2402,7 +2570,7 @@ fn ty_mentions_shared_bytes(ty: &PlainType) -> bool {
     }
 }
 
-fn surface_reactors_mention_shared_bytes(reactors: &[SurfaceReactorDecl]) -> bool {
+fn surface_reactors_mention_shared_bytes(reactors: &[LoweredReactorDecl]) -> bool {
     reactors.iter().any(|r| {
         r.state
             .as_ref()

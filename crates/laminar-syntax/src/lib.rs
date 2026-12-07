@@ -1,10 +1,11 @@
 //! `.lam` UTF-8 lexer, zero-backtracking `LL(1)` recursive-descent parser,
-//! multi-file `G_mod` package loader, and unified `ProgramUnit` elaborator
-//! (`specs/004`–`specs/007`).
+//! multi-file `G_mod` package loader, Stage-1c nominal ADT elaborator, and
+//! unified `ProgramUnit` elaborator (`specs/004`–`specs/007`, `specs/015`).
 
 #![forbid(unsafe_code)]
 #![deny(missing_debug_implementations)]
 
+pub mod adt;
 pub mod elaborate;
 pub mod lexer;
 pub mod loader;
@@ -22,9 +23,15 @@ pub use loader::{
 };
 pub use parser::parse_surface_program;
 pub use surface::{
-    EffectMode, SurfaceActionCap, SurfaceEffect, SurfaceExposeItem, SurfaceImportDecl,
-    SurfaceInvariant, SurfaceProgram, SurfaceReactionDecl, SurfaceReactorDecl, SurfaceStateDecl,
-    SurfaceTopDeclMeta, SurfaceTrigger, TopDeclKind,
+    EffectMode, SurfaceActionCap, SurfaceActionDecl, SurfaceCallArg, SurfaceEffect,
+    SurfaceEnumDecl, SurfaceExposeItem, SurfaceExpr, SurfaceExprKind, SurfaceExternProcDecl,
+    SurfaceFieldDecl, SurfaceFieldInit, SurfaceFieldPat, SurfaceFlowBody, SurfaceFlowProcDecl,
+    SurfaceFlowType, SurfaceImportDecl, SurfaceInvariant, SurfaceLensExpr, SurfaceLensExprKind,
+    SurfaceMatchArm, SurfaceMatchPat, SurfaceMatchPatKind, SurfaceMatchPatPayload,
+    SurfaceParamType, SurfacePortDecl, SurfaceProcParam, SurfaceProgram, SurfaceReactionDecl,
+    SurfaceReactorDecl, SurfaceRetType, SurfaceScrutinee, SurfaceStateDecl, SurfaceStructDecl,
+    SurfaceTopDeclMeta, SurfaceTrigger, SurfaceType, SurfaceTypeKind, SurfaceVariantDecl,
+    SurfaceVariantInit, SurfaceVariantPayload, TopDeclKind,
 };
 
 /// Diagnostic code emitted when `~` is omitted on a lens assignment (`:=`),
@@ -73,6 +80,65 @@ pub const E_IMPORT_COLLISION: &str = "E-IMPORT-COLLISION";
 /// Diagnostic code emitted when two modules declare `extern proc f` with non-α-equivalent
 /// signatures or `requires`/`ensures` contracts (`specs/005-module-imports.md` §4.3).
 pub const E_IMPORT_EXTERN_MISMATCH: &str = "E-IMPORT-EXTERN-MISMATCH";
+
+/// Diagnostic code emitted when a `struct`/`enum` declares a reserved built-in type name
+/// (`Buf`, `Bytes`, `Handle`, `OpenHandle`, `ClosedReceipt`, `List`, `Zip`, `ZipNth`, `Fn`)
+/// (`specs/015-surface-adts.md` §3.1 & §6).
+pub const E_ADT_RESERVED_TYPE_NAME: &str = "E-ADT-RESERVED-TYPE-NAME";
+
+/// Diagnostic code emitted when an `enum` declares `0` variants (`specs/015-surface-adts.md` §6).
+pub const E_ADT_EMPTY_ENUM: &str = "E-ADT-EMPTY-ENUM";
+
+/// Diagnostic code emitted when a field name repeats in a `struct` decl, struct variant decl,
+/// struct/variant literal, or struct/variant pattern (`specs/015-surface-adts.md` §6).
+pub const E_ADT_DUPLICATE_FIELD: &str = "E-ADT-DUPLICATE-FIELD";
+
+/// Diagnostic code emitted when a variant name repeats in an `enum` decl (`specs/015-surface-adts.md` §6).
+pub const E_ADT_DUPLICATE_VARIANT: &str = "E-ADT-DUPLICATE-VARIANT";
+
+/// Diagnostic code emitted when `G_adt` contains a direct, mutual, or container ADT cycle
+/// (`specs/015-surface-adts.md` §3.2 & §6).
+pub const E_ADT_RECURSIVE_TYPE: &str = "E-ADT-RECURSIVE-TYPE";
+
+/// Diagnostic code emitted on an undeclared/unimported ADT name or wrong declaration kind
+/// (`specs/015-surface-adts.md` §3.1 & §6).
+pub const E_ADT_UNKNOWN_TYPE: &str = "E-ADT-UNKNOWN-TYPE";
+
+/// Diagnostic code emitted when a field name is absent from the target `struct` or struct variant
+/// (`specs/015-surface-adts.md` §6).
+pub const E_ADT_UNKNOWN_FIELD: &str = "E-ADT-UNKNOWN-FIELD";
+
+/// Diagnostic code emitted when a variant name is absent from the target `enum`
+/// (`specs/015-surface-adts.md` §6).
+pub const E_ADT_UNKNOWN_VARIANT: &str = "E-ADT-UNKNOWN-VARIANT";
+
+/// Diagnostic code emitted on missing required fields (without `..`) or payload form mismatch
+/// (unit vs tuple vs named-field) (`specs/015-surface-adts.md` §6).
+pub const E_ADT_FIELD_MISMATCH: &str = "E-ADT-FIELD-MISMATCH";
+
+/// Diagnostic code emitted when tuple-variant constructor/pattern arity disagrees with declaration
+/// (`specs/015-surface-adts.md` §6).
+pub const E_ADT_ARITY_MISMATCH: &str = "E-ADT-ARITY-MISMATCH";
+
+/// Diagnostic code emitted when a `match` expression leaves one or more `enum` variants uncovered
+/// (`specs/015-surface-adts.md` §4.3 & §6).
+pub const E_ADT_NONEXHAUSTIVE_MATCH: &str = "E-ADT-NONEXHAUSTIVE-MATCH";
+
+/// Diagnostic code emitted on duplicate `match` variant arms, arms after `_`, or redundant `_`
+/// (`specs/015-surface-adts.md` §4.3 & §6).
+pub const E_ADT_REDUNDANT_ARM: &str = "E-ADT-REDUNDANT-ARM";
+
+/// Diagnostic code emitted when owned `.field`, owned `let S { f: _ }` / `..`, or owned `match` `_`
+/// would silently drop a linear field or variant payload (`specs/015-surface-adts.md` §3.4 & §6).
+pub const E_ADT_LINEAR_FIELD_DROP: &str = "E-ADT-LINEAR-FIELD-DROP";
+
+/// Diagnostic code emitted when `!` sharing modality is applied to a linear ADT
+/// (`specs/015-surface-adts.md` §3.3 & §6).
+pub const E_ADT_LINEAR_SHARED: &str = "E-ADT-LINEAR-SHARED";
+
+/// Diagnostic code emitted on nominal ADT type mismatches, `.field` on non-struct, `~u.unit_field`,
+/// `match` on non-enum, wrong `Enum::V`, or type-changing `~s.f := v` (`specs/015-surface-adts.md` §6).
+pub const E_ADT_TYPE_MISMATCH: &str = "E-ADT-TYPE-MISMATCH";
 
 /// Lexes, parses, and elaborates a UTF-8 `.lam` source file into a
 /// [`ParsedSurfaceProgram`].

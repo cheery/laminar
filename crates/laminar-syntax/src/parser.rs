@@ -1,25 +1,24 @@
 //! Zero-backtracking `LL(1)` recursive-descent parser for `.lam`
-//! (`specs/004-surface-and-pipeline.md` §3).
+//! (`specs/004-surface-and-pipeline.md` §3, `specs/005-module-imports.md` §1,
+//! and `specs/015-surface-adts.md` §2).
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use laminar_core::{
-    CmpOp, Diagnostic, FlowType, LinTerm, ParamType, PlainType, PosTerm, ProcContracts, RelAtom,
-    RetType, Span, VarExpr,
-};
-use laminar_flow::{
-    BinOp, CallArg, Expr, ExprKind, ExternProcDecl, FlowBody, FlowProcDecl, LensExpr,
-    LensExprKind, ProcParam,
-};
-use laminar_reactor::{
-    ActionDecl, ChildDecl, Connection, PortDecl, PortRef, Priority, SourceBinding, SpacingPolicy,
-};
+use laminar_core::{CmpOp, Diagnostic, LinTerm, PosTerm, ProcContracts, RelAtom, Span, VarExpr};
+use laminar_flow::BinOp;
+use laminar_reactor::{ChildDecl, Connection, PortRef, Priority, SourceBinding, SpacingPolicy};
 
 use crate::lexer::{lex, Keyword, Token, TokenKind};
 use crate::surface::{
-    EffectMode, SurfaceActionCap, SurfaceEffect, SurfaceExposeItem, SurfaceImportDecl,
-    SurfaceInvariant, SurfaceProgram, SurfaceReactionDecl, SurfaceReactorDecl, SurfaceStateDecl,
-    SurfaceTopDeclMeta, SurfaceTrigger, TopDeclKind,
+    EffectMode, SurfaceActionCap, SurfaceActionDecl, SurfaceCallArg, SurfaceEffect,
+    SurfaceEnumDecl, SurfaceExposeItem, SurfaceExpr, SurfaceExprKind, SurfaceExternProcDecl,
+    SurfaceFieldDecl, SurfaceFieldInit, SurfaceFieldPat, SurfaceFlowBody, SurfaceFlowProcDecl,
+    SurfaceFlowType, SurfaceImportDecl, SurfaceInvariant, SurfaceLensExpr, SurfaceLensExprKind,
+    SurfaceMatchArm, SurfaceMatchPat, SurfaceMatchPatKind, SurfaceMatchPatPayload,
+    SurfaceParamType, SurfacePortDecl, SurfaceProcParam, SurfaceProgram, SurfaceReactionDecl,
+    SurfaceReactorDecl, SurfaceRetType, SurfaceScrutinee, SurfaceStateDecl, SurfaceStructDecl,
+    SurfaceTopDeclMeta, SurfaceTrigger, SurfaceType, SurfaceVariantDecl, SurfaceVariantInit,
+    SurfaceVariantPayload, TopDeclKind,
 };
 use crate::{E_PARSE_CURRIED_FN, E_PARSE_MISSING_TILDE, E_PARSE_UNEXPECTED_TOKEN};
 
@@ -44,7 +43,7 @@ enum ContractTargetCtx<'a> {
     ProcPlain,
     ProcLens,
     ReactorInvariant,
-    Extern(&'a RetType),
+    Extern(&'a SurfaceRetType),
 }
 
 struct Parser<'a> {
@@ -232,6 +231,8 @@ impl<'a> Parser<'a> {
             imports.push(self.parse_import_decl()?);
         }
 
+        let mut structs = Vec::new();
+        let mut enums = Vec::new();
         let mut externs = Vec::new();
         let mut procs = Vec::new();
         let mut proc_contracts: BTreeMap<String, ProcContracts> = BTreeMap::new();
@@ -239,6 +240,30 @@ impl<'a> Parser<'a> {
         let mut top_decls = Vec::new();
 
         while self.peek() != &TokenKind::Eof {
+            if self.peek() == &TokenKind::Kw(Keyword::Struct) {
+                let s_decl = self.parse_struct_decl()?;
+                top_decls.push(SurfaceTopDeclMeta {
+                    kind: TopDeclKind::Struct,
+                    name: s_decl.name.clone(),
+                    name_span: s_decl.name_span.clone(),
+                    decl_span: s_decl.span.clone(),
+                });
+                structs.push(s_decl);
+                continue;
+            }
+
+            if self.peek() == &TokenKind::Kw(Keyword::Enum) {
+                let e_decl = self.parse_enum_decl()?;
+                top_decls.push(SurfaceTopDeclMeta {
+                    kind: TopDeclKind::Enum,
+                    name: e_decl.name.clone(),
+                    name_span: e_decl.name_span.clone(),
+                    decl_span: e_decl.span.clone(),
+                });
+                enums.push(e_decl);
+                continue;
+            }
+
             if self.peek() == &TokenKind::Kw(Keyword::Reactor) {
                 let (r_decl, r_name_span) = self.parse_reactor_decl()?;
                 top_decls.push(SurfaceTopDeclMeta {
@@ -263,7 +288,7 @@ impl<'a> Parser<'a> {
                             "`import` declarations are only permitted in the file header before any top-level declarations.".to_string(),
                         )
                         .with_repair(
-                            "Move `import \"...\" exposing (...);` to the file header above all `extern proc`, `proc`, and `reactor` declarations",
+                            "Move `import \"...\" exposing (...);` to the file header above all `struct`, `enum`, `extern proc`, `proc`, and `reactor` declarations",
                         )
                         .with_blind_spot(UNEXPECTED_TOKEN_BLIND_SPOT),
                     ));
@@ -302,14 +327,14 @@ impl<'a> Parser<'a> {
                 }
                 _ => {
                     let expected = if leading_raw.is_empty() {
-                        "`extern proc`, `proc`, contract clause (`requires`/`ensures`/`decreases`), or `reactor`"
+                        "`struct`, `enum`, `extern proc`, `proc`, contract clause (`requires`/`ensures`/`decreases`), or `reactor`"
                     } else {
                         "`extern proc` or `proc` declaration after contract clause(s)"
                     };
                     return Err(self.unexpected(
                         expected,
                         [
-                            "Start top-level declarations with `proc name(...) -> Ret { ... }`, `extern proc name(...) -> Ret;`, or `reactor Name { ... }`".to_string(),
+                            "Start top-level declarations with `struct Name { ... }`, `enum Name { ... }`, `proc name(...) -> Ret { ... }`, `extern proc name(...) -> Ret;`, or `reactor Name { ... }`".to_string(),
                         ],
                     ));
                 }
@@ -325,26 +350,26 @@ impl<'a> Parser<'a> {
         let mut synthesized_asserts = Vec::new();
         for (op_name, sp) in &self.needed_assert_ops {
             if !declared_names.contains(op_name.as_str()) {
-                synthesized_asserts.push(ExternProcDecl::plain(
+                synthesized_asserts.push(SurfaceExternProcDecl::plain(
                     op_name.clone(),
                     vec![
-                        ProcParam::value("lhs", PlainType::int(), sp.clone()),
-                        ProcParam::value("rhs", PlainType::int(), sp.clone()),
+                        SurfaceProcParam::value("lhs", SurfaceType::int(sp.clone()), sp.clone()),
+                        SurfaceProcParam::value("rhs", SurfaceType::int(sp.clone()), sp.clone()),
                     ],
-                    PlainType::unit(),
+                    SurfaceType::unit(sp.clone()),
                     sp.clone(),
                 ));
             }
         }
         if let Some(ref sp) = self.needed_div_op {
             if !declared_names.contains("div_int") {
-                synthesized_asserts.push(ExternProcDecl::plain(
+                synthesized_asserts.push(SurfaceExternProcDecl::plain(
                     "div_int",
                     vec![
-                        ProcParam::value("lhs", PlainType::int(), sp.clone()),
-                        ProcParam::value("rhs", PlainType::int(), sp.clone()),
+                        SurfaceProcParam::value("lhs", SurfaceType::int(sp.clone()), sp.clone()),
+                        SurfaceProcParam::value("rhs", SurfaceType::int(sp.clone()), sp.clone()),
                     ],
-                    PlainType::int(),
+                    SurfaceType::int(sp.clone()),
                     sp.clone(),
                 ));
             }
@@ -352,12 +377,95 @@ impl<'a> Parser<'a> {
 
         Ok(SurfaceProgram {
             imports,
+            structs,
+            enums,
             externs,
             procs,
             proc_contracts,
             reactors,
             top_decls,
             synthesized_asserts,
+        })
+    }
+
+    fn parse_struct_decl(&mut self) -> ParseResult<SurfaceStructDecl> {
+        let st_tok = self.expect_kw(Keyword::Struct)?;
+        let (name, name_span) = self.expect_ident("struct type name")?;
+        let _ = self.expect(&TokenKind::LBrace, "`{` opening `struct` fields")?;
+        let fields = self.parse_field_decl_list()?;
+        let rb = self.expect(&TokenKind::RBrace, "`}` closing `struct` declaration")?;
+        Ok(SurfaceStructDecl {
+            display_name: name.clone(),
+            name,
+            name_span,
+            fields,
+            span: st_tok.span.merge(&rb.span),
+        })
+    }
+
+    fn parse_field_decl_list(&mut self) -> ParseResult<Vec<SurfaceFieldDecl>> {
+        let mut fields = Vec::new();
+        while self.peek() != &TokenKind::RBrace && self.peek() != &TokenKind::Eof {
+            let (f_name, f_name_span) = self.expect_ident("field name")?;
+            let _ = self.expect(&TokenKind::Colon, "`:` after field name")?;
+            let (f_ty, f_ty_span) = self.parse_plain_type()?;
+            self.reject_curried_arrow("struct field type", &f_ty.to_string())?;
+            fields.push(SurfaceFieldDecl {
+                name: f_name,
+                name_span: f_name_span.clone(),
+                ty: f_ty,
+                span: f_name_span.merge(&f_ty_span),
+            });
+            if self.eat(&TokenKind::Comma).is_none() {
+                break;
+            }
+        }
+        Ok(fields)
+    }
+
+    fn parse_enum_decl(&mut self) -> ParseResult<SurfaceEnumDecl> {
+        let en_tok = self.expect_kw(Keyword::Enum)?;
+        let (name, name_span) = self.expect_ident("enum type name")?;
+        let _ = self.expect(&TokenKind::LBrace, "`{` opening `enum` variants")?;
+        let mut variants = Vec::new();
+        while self.peek() != &TokenKind::RBrace && self.peek() != &TokenKind::Eof {
+            let (v_name, v_name_span) = self.expect_ident("enum variant name")?;
+            let (payload, end_span) = if self.eat(&TokenKind::LParen).is_some() {
+                let mut elem_tys = Vec::new();
+                while self.peek() != &TokenKind::RParen && self.peek() != &TokenKind::Eof {
+                    let (t, _) = self.parse_plain_type()?;
+                    self.reject_curried_arrow("enum variant payload type", &t.to_string())?;
+                    elem_tys.push(t);
+                    if self.eat(&TokenKind::Comma).is_none() {
+                        break;
+                    }
+                }
+                let rp = self.expect(&TokenKind::RParen, "`)` closing tuple variant payload")?;
+                (SurfaceVariantPayload::Tuple(elem_tys), rp.span)
+            } else if self.eat(&TokenKind::LBrace).is_some() {
+                let v_fields = self.parse_field_decl_list()?;
+                let rb = self.expect(&TokenKind::RBrace, "`}` closing struct variant payload")?;
+                (SurfaceVariantPayload::Struct(v_fields), rb.span)
+            } else {
+                (SurfaceVariantPayload::Unit, v_name_span.clone())
+            };
+            variants.push(SurfaceVariantDecl {
+                name: v_name,
+                name_span: v_name_span.clone(),
+                payload,
+                span: v_name_span.merge(&end_span),
+            });
+            if self.eat(&TokenKind::Comma).is_none() {
+                break;
+            }
+        }
+        let rb = self.expect(&TokenKind::RBrace, "`}` closing `enum` declaration")?;
+        Ok(SurfaceEnumDecl {
+            display_name: name.clone(),
+            name,
+            name_span,
+            variants,
+            span: en_tok.span.merge(&rb.span),
         })
     }
 
@@ -421,7 +529,7 @@ impl<'a> Parser<'a> {
     fn parse_extern_decl(
         &mut self,
         mut raw_clauses: Vec<RawContractClause>,
-    ) -> ParseResult<(ExternProcDecl, Span, ProcContracts)> {
+    ) -> ParseResult<(SurfaceExternProcDecl, Span, ProcContracts)> {
         let ext_tok = self.expect_kw(Keyword::Extern)?;
         let _ = self.expect_kw(Keyword::Proc)?;
         let (name, name_span) = self.expect_ident("external procedure name")?;
@@ -454,7 +562,7 @@ impl<'a> Parser<'a> {
         let semi = self.expect(&TokenKind::Semi, "`;`")?;
         let span = ext_tok.span.merge(&semi.span);
         let contracts = Self::finalize_contracts(raw_clauses, ContractTargetCtx::Extern(&ret))?;
-        let decl = ExternProcDecl {
+        let decl = SurfaceExternProcDecl {
             name,
             params,
             ret,
@@ -466,7 +574,7 @@ impl<'a> Parser<'a> {
     fn parse_proc_decl(
         &mut self,
         mut raw_clauses: Vec<RawContractClause>,
-    ) -> ParseResult<(FlowProcDecl, Span, ProcContracts)> {
+    ) -> ParseResult<(SurfaceFlowProcDecl, Span, ProcContracts)> {
         let proc_tok = self.expect_kw(Keyword::Proc)?;
         let (name, name_span) = self.expect_ident("procedure name")?;
         let _ = self.expect(&TokenKind::LParen, "`(`")?;
@@ -489,16 +597,20 @@ impl<'a> Parser<'a> {
         }
 
         let (body, end_span, ctx_kind) = match &ret {
-            RetType::Plain(_) => {
+            SurfaceRetType::Plain(_) => {
                 let (expr, blk_span) = self.parse_block(&local_vars)?;
-                (FlowBody::Plain(expr), blk_span, ContractTargetCtx::ProcPlain)
+                (
+                    SurfaceFlowBody::Plain(expr),
+                    blk_span,
+                    ContractTargetCtx::ProcPlain,
+                )
             }
-            RetType::Flow(_) => {
+            SurfaceRetType::Flow(_) => {
                 let lbrace = self.expect(&TokenKind::LBrace, "`{`")?;
                 let lens = self.parse_lens_expr(&local_vars)?;
                 let rbrace = self.expect(&TokenKind::RBrace, "`}`")?;
                 (
-                    FlowBody::Lens(lens),
+                    SurfaceFlowBody::Lens(lens),
                     lbrace.span.merge(&rbrace.span),
                     ContractTargetCtx::ProcLens,
                 )
@@ -507,7 +619,7 @@ impl<'a> Parser<'a> {
 
         let span = proc_tok.span.merge(&end_span);
         let contracts = Self::finalize_contracts(raw_clauses, ctx_kind)?;
-        let decl = FlowProcDecl {
+        let decl = SurfaceFlowProcDecl {
             name,
             params,
             ret,
@@ -517,7 +629,7 @@ impl<'a> Parser<'a> {
         Ok((decl, name_span, contracts))
     }
 
-    fn parse_param_list(&mut self) -> ParseResult<Vec<ProcParam>> {
+    fn parse_param_list(&mut self) -> ParseResult<Vec<SurfaceProcParam>> {
         let mut params = Vec::new();
         let mut seen = BTreeSet::new();
         while self.peek() != &TokenKind::RParen && self.peek() != &TokenKind::Eof {
@@ -534,7 +646,7 @@ impl<'a> Parser<'a> {
                 .with_repair(format!("Give each parameter a distinct identifier instead of repeating `{p_name}`"))
                 .with_blind_spot(UNEXPECTED_TOKEN_BLIND_SPOT)));
             }
-            params.push(ProcParam::new(p_name, p_ty, full_span));
+            params.push(SurfaceProcParam::new(p_name, p_ty, full_span));
             if self.eat(&TokenKind::Comma).is_none() {
                 break;
             }
@@ -543,20 +655,20 @@ impl<'a> Parser<'a> {
     }
 
     // =========================================================================
-    // §3.2 Types (`PlainType`, `FlowType`, `ParamType`, `RetType`)
+    // §3.2 Types (`SurfaceType`, `SurfaceFlowType`, `SurfaceParamType`, `SurfaceRetType`)
     // =========================================================================
 
     fn parse_ret_type_for_header(
         &mut self,
         proc_name: &str,
-        params: &[ProcParam],
-    ) -> ParseResult<RetType> {
-        let (before, _) = self.parse_plain_type()?;
+        params: &[SurfaceProcParam],
+    ) -> ParseResult<SurfaceRetType> {
+        let (before, s1) = self.parse_plain_type()?;
         let ret = if self.eat(&TokenKind::Slash).is_some() {
-            let (after, _) = self.parse_plain_type()?;
-            RetType::Flow(FlowType::new(before, after))
+            let (after, s2) = self.parse_plain_type()?;
+            SurfaceRetType::Flow(SurfaceFlowType::new(before, after, s1.merge(&s2)))
         } else {
-            RetType::Plain(before)
+            SurfaceRetType::Plain(before)
         };
 
         if self.peek() == &TokenKind::Arrow {
@@ -597,40 +709,49 @@ impl<'a> Parser<'a> {
         Ok(ret)
     }
 
-    fn parse_ret_type(&mut self, context: &str) -> ParseResult<(RetType, Span)> {
+    fn parse_ret_type(&mut self, context: &str) -> ParseResult<(SurfaceRetType, Span)> {
         let (before, s1) = self.parse_plain_type()?;
         let (ret, span) = if self.eat(&TokenKind::Slash).is_some() {
             let (after, s2) = self.parse_plain_type()?;
-            (RetType::Flow(FlowType::new(before, after)), s1.merge(&s2))
+            let sp = s1.merge(&s2);
+            (
+                SurfaceRetType::Flow(SurfaceFlowType::new(before, after, sp.clone())),
+                sp,
+            )
         } else {
-            (RetType::Plain(before), s1)
+            (SurfaceRetType::Plain(before), s1)
         };
         self.reject_curried_arrow(context, &ret.to_string())?;
         Ok((ret, span))
     }
 
-    fn parse_param_type(&mut self, context: &str) -> ParseResult<(ParamType, Span)> {
+    fn parse_param_type(&mut self, context: &str) -> ParseResult<(SurfaceParamType, Span)> {
         let (before, s1) = self.parse_plain_type()?;
         let (pty, span) = if self.eat(&TokenKind::Slash).is_some() {
             let (after, s2) = self.parse_plain_type()?;
-            (ParamType::Flow(FlowType::new(before, after)), s1.merge(&s2))
+            let sp = s1.merge(&s2);
+            (
+                SurfaceParamType::Flow(SurfaceFlowType::new(before, after, sp.clone())),
+                sp,
+            )
         } else {
-            (ParamType::Value(before), s1)
+            (SurfaceParamType::Value(before), s1)
         };
         self.reject_curried_arrow(context, &pty.to_string())?;
         Ok((pty, span))
     }
 
-    fn parse_flow_type(&mut self, context: &str) -> ParseResult<(FlowType, Span)> {
+    fn parse_flow_type(&mut self, context: &str) -> ParseResult<(SurfaceFlowType, Span)> {
         let (before, s1) = self.parse_plain_type()?;
         let _ = self.expect(
             &TokenKind::Slash,
             "`/` in flow lens type `Before / After`",
         )?;
         let (after, s2) = self.parse_plain_type()?;
-        let ft = FlowType::new(before, after);
+        let sp = s1.merge(&s2);
+        let ft = SurfaceFlowType::new(before, after, sp.clone());
         self.reject_curried_arrow(context, &ft.to_string())?;
-        Ok((ft, s1.merge(&s2)))
+        Ok((ft, sp))
     }
 
     fn reject_curried_arrow(&mut self, context: &str, lhs_ty: &str) -> ParseResult<()> {
@@ -662,7 +783,7 @@ impl<'a> Parser<'a> {
         res
     }
 
-    fn parse_plain_type(&mut self) -> ParseResult<(PlainType, Span)> {
+    fn parse_plain_type(&mut self) -> ParseResult<(SurfaceType, Span)> {
         let (first, first_span) = self.parse_tensor_type()?;
         let mut items = vec![(first, first_span)];
         while matches!(self.peek(), TokenKind::Plus | TokenKind::SumSym) {
@@ -672,13 +793,13 @@ impl<'a> Parser<'a> {
         let mut iter = items.into_iter().rev();
         let (mut acc_ty, mut acc_span) = iter.next().expect("non-empty");
         for (lhs_ty, lhs_span) in iter {
-            acc_ty = PlainType::sum(lhs_ty, acc_ty);
             acc_span = lhs_span.merge(&acc_span);
+            acc_ty = SurfaceType::sum(lhs_ty, acc_ty, acc_span.clone());
         }
         Ok((acc_ty, acc_span))
     }
 
-    fn parse_tensor_type(&mut self) -> ParseResult<(PlainType, Span)> {
+    fn parse_tensor_type(&mut self) -> ParseResult<(SurfaceType, Span)> {
         let (first, first_span) = self.parse_prefix_type()?;
         let mut items = vec![(first, first_span)];
         while matches!(self.peek(), TokenKind::Star | TokenKind::TensorSym) {
@@ -688,56 +809,62 @@ impl<'a> Parser<'a> {
         let mut iter = items.into_iter().rev();
         let (mut acc_ty, mut acc_span) = iter.next().expect("non-empty");
         for (lhs_ty, lhs_span) in iter {
-            acc_ty = PlainType::tensor(lhs_ty, acc_ty);
             acc_span = lhs_span.merge(&acc_span);
+            acc_ty = SurfaceType::tensor(lhs_ty, acc_ty, acc_span.clone());
         }
         Ok((acc_ty, acc_span))
     }
 
-    fn parse_prefix_type(&mut self) -> ParseResult<(PlainType, Span)> {
+    fn parse_prefix_type(&mut self) -> ParseResult<(SurfaceType, Span)> {
         if let Some(bang) = self.eat(&TokenKind::Bang) {
             let (inner, inner_span) = self.parse_prefix_type()?;
-            return Ok((PlainType::shared(inner), bang.span.merge(&inner_span)));
+            let sp = bang.span.merge(&inner_span);
+            return Ok((SurfaceType::shared(inner, sp.clone()), sp));
         }
         self.parse_atom_type()
     }
 
-    fn parse_atom_type(&mut self) -> ParseResult<(PlainType, Span)> {
+    fn parse_atom_type(&mut self) -> ParseResult<(SurfaceType, Span)> {
         match self.peek().clone() {
             TokenKind::IntLit(1) => {
                 let tok = self.advance();
-                Ok((PlainType::unit(), tok.span))
+                let sp = tok.span;
+                Ok((SurfaceType::unit(sp.clone()), sp))
             }
             TokenKind::IntLit(0) => {
                 let tok = self.advance();
-                Ok((PlainType::Empty, tok.span))
+                let sp = tok.span;
+                Ok((SurfaceType::empty(sp.clone()), sp))
             }
             TokenKind::Kw(Keyword::Int) => {
                 let tok = self.advance();
-                Ok((PlainType::int(), tok.span))
+                let sp = tok.span;
+                Ok((SurfaceType::int(sp.clone()), sp))
             }
             TokenKind::Kw(Keyword::Bool) => {
                 let tok = self.advance();
-                Ok((PlainType::bool_ty(), tok.span))
+                let sp = tok.span;
+                Ok((SurfaceType::bool_ty(sp.clone()), sp))
             }
             TokenKind::Kw(Keyword::Maybe) => {
                 let start = self.advance().span;
                 let _ = self.expect(&TokenKind::LParen, "`(` after `Maybe`")?;
                 let (inner, _) = self.parse_plain_type()?;
                 let end = self.expect(&TokenKind::RParen, "`)`")?.span;
-                Ok((
-                    PlainType::sum(PlainType::unit(), inner),
-                    start.merge(&end),
-                ))
+                let sp = start.merge(&end);
+                Ok((SurfaceType::maybe(inner, sp.clone()), sp))
             }
             TokenKind::Ident(ref name) if name == "Fn" => {
                 let start = self.advance().span;
-                let _ = self.expect(&TokenKind::LParen, "`(` after `Fn`")?;
+                if self.eat(&TokenKind::LParen).is_none() {
+                    return Ok((SurfaceType::named("Fn", start.clone()), start));
+                }
                 let params = self.parse_fn_param_spec()?;
                 let _ = self.expect(&TokenKind::Comma, "`,` separating `Fn` parameters and return type")?;
                 let (ret, _) = self.parse_ret_type("`Fn` return type")?;
                 let end = self.expect(&TokenKind::RParen, "`)` closing `Fn(...)`")?.span;
-                Ok((PlainType::func(params, ret), start.merge(&end)))
+                let sp = start.merge(&end);
+                Ok((SurfaceType::func(params, ret, sp.clone()), sp))
             }
             TokenKind::Ident(name) => {
                 let start = self.advance().span;
@@ -757,17 +884,15 @@ impl<'a> Parser<'a> {
                         .with_blind_spot(UNEXPECTED_TOKEN_BLIND_SPOT)));
                     }
                     let end = self.expect(&TokenKind::RParen, "`)`")?.span;
-                    Ok((
-                        PlainType::resource(format!("{name}({arg_ty})")),
-                        start.merge(&end),
-                    ))
+                    let sp = start.merge(&end);
+                    Ok((SurfaceType::named_app(name, arg_ty, sp.clone()), sp))
                 } else {
-                    Ok((PlainType::resource(name), start))
+                    Ok((SurfaceType::named(name, start.clone()), start))
                 }
             }
             TokenKind::LParen => {
                 let start = self.advance().span;
-                let (inner, _) = self.parse_plain_type()?;
+                let (mut inner, _) = self.parse_plain_type()?;
                 if self.peek() == &TokenKind::Slash {
                     return Err(Box::new(Diagnostic::new(
                         E_PARSE_UNEXPECTED_TOKEN,
@@ -780,17 +905,19 @@ impl<'a> Parser<'a> {
                     .with_blind_spot(UNEXPECTED_TOKEN_BLIND_SPOT)));
                 }
                 let end = self.expect(&TokenKind::RParen, "`)`")?.span;
-                Ok((inner, start.merge(&end)))
+                let sp = start.merge(&end);
+                inner.span = sp.clone();
+                Ok((inner, sp))
             }
             _ => Err(self.unexpected(
-                "type (`1`, `0`, `Int`, `Bool`, `!T`, `Maybe(T)`, `Fn(...)`, or resource name)",
-                ["Write an explicit Laminar type such as `Int`, `Bool`, `1`, `Buf`, `!Bytes`, or `List(Buf)`".to_string()],
+                "type (`1`, `0`, `Int`, `Bool`, `!T`, `Maybe(T)`, `Fn(...)`, resource, or `struct`/`enum` name)",
+                ["Write an explicit Laminar type such as `Int`, `Bool`, `1`, `Buf`, `!Bytes`, `List(Buf)`, or a declared `struct`/`enum`".to_string()],
             )),
         }
     }
 
     /// Deterministic zero-backtracking `FnParamSpec` factorization (`specs/004` §3.2).
-    fn parse_fn_param_spec(&mut self) -> ParseResult<Vec<ParamType>> {
+    fn parse_fn_param_spec(&mut self) -> ParseResult<Vec<SurfaceParamType>> {
         if self.peek() == &TokenKind::LParen && self.peek_next() == &TokenKind::RParen {
             let _ = self.advance();
             let _ = self.advance();
@@ -799,11 +926,12 @@ impl<'a> Parser<'a> {
 
         if self.peek() == &TokenKind::LParen {
             let _ = self.advance();
-            let (first_plain, _) = self.parse_plain_type()?;
+            let (first_plain, s1) = self.parse_plain_type()?;
 
             if self.eat(&TokenKind::Slash).is_some() {
-                let (after, _) = self.parse_plain_type()?;
-                let first_param = ParamType::Flow(FlowType::new(first_plain, after));
+                let (after, s2) = self.parse_plain_type()?;
+                let first_param =
+                    SurfaceParamType::Flow(SurfaceFlowType::new(first_plain, after, s1.merge(&s2)));
                 self.reject_curried_arrow("`Fn` parameter type", &first_param.to_string())?;
                 if self.eat(&TokenKind::Comma).is_some() {
                     let mut params = vec![first_param];
@@ -823,7 +951,7 @@ impl<'a> Parser<'a> {
 
             if self.eat(&TokenKind::Comma).is_some() {
                 self.reject_curried_arrow("`Fn` parameter type", &first_plain.to_string())?;
-                let mut params = vec![ParamType::Value(first_plain)];
+                let mut params = vec![SurfaceParamType::Value(first_plain)];
                 while self.peek() != &TokenKind::RParen && self.peek() != &TokenKind::Eof {
                     let (pt, _) = self.parse_param_type("`Fn` parameter type")?;
                     params.push(pt);
@@ -845,7 +973,10 @@ impl<'a> Parser<'a> {
             let first_tensor = tensor_items
                 .into_iter()
                 .rev()
-                .reduce(|acc, lhs| PlainType::tensor(lhs, acc))
+                .reduce(|acc, lhs| {
+                    let sp = lhs.span.merge(&acc.span);
+                    SurfaceType::tensor(lhs, acc, sp)
+                })
                 .expect("non-empty");
 
             let mut sum_items = vec![first_tensor];
@@ -856,14 +987,18 @@ impl<'a> Parser<'a> {
             let full_plain = sum_items
                 .into_iter()
                 .rev()
-                .reduce(|acc, lhs| PlainType::sum(lhs, acc))
+                .reduce(|acc, lhs| {
+                    let sp = lhs.span.merge(&acc.span);
+                    SurfaceType::sum(lhs, acc, sp)
+                })
                 .expect("non-empty");
 
             let single_param = if self.eat(&TokenKind::Slash).is_some() {
-                let (after, _) = self.parse_plain_type()?;
-                ParamType::Flow(FlowType::new(full_plain, after))
+                let (after, s2) = self.parse_plain_type()?;
+                let sp = full_plain.span.merge(&s2);
+                SurfaceParamType::Flow(SurfaceFlowType::new(full_plain, after, sp))
             } else {
-                ParamType::Value(full_plain)
+                SurfaceParamType::Value(full_plain)
             };
             self.reject_curried_arrow("`Fn` parameter type", &single_param.to_string())?;
             return Ok(vec![single_param]);
@@ -940,10 +1075,10 @@ impl<'a> Parser<'a> {
         if raw == "result" {
             match ctx {
                 ContractTargetCtx::ProcLens => "focus".to_string(),
-                ContractTargetCtx::Extern(RetType::Flow(_)) => "focus".to_string(),
+                ContractTargetCtx::Extern(SurfaceRetType::Flow(_)) => "focus".to_string(),
                 ContractTargetCtx::ProcPlain
                 | ContractTargetCtx::ReactorInvariant
-                | ContractTargetCtx::Extern(RetType::Plain(_)) => "result".to_string(),
+                | ContractTargetCtx::Extern(SurfaceRetType::Plain(_)) => "result".to_string(),
             }
         } else {
             raw.to_string()
@@ -1270,10 +1405,10 @@ impl<'a> Parser<'a> {
     }
 
     // =========================================================================
-    // §3.4 Value Expressions, Statement Blocks, and Flow Lenses
+    // §3.4 Value Expressions, Statement Blocks, ADTs, and Flow Lenses
     // =========================================================================
 
-    fn parse_block(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<(Expr, Span)> {
+    fn parse_block(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<(SurfaceExpr, Span)> {
         let lbrace = self.expect(&TokenKind::LBrace, "`{`")?;
         let mut scoped_vars = local_vars.clone();
         let body = self.parse_block_items(&mut scoped_vars)?;
@@ -1282,9 +1417,9 @@ impl<'a> Parser<'a> {
         Ok((body, full_span))
     }
 
-    fn parse_block_items(&mut self, local_vars: &mut BTreeSet<String>) -> ParseResult<Expr> {
+    fn parse_block_items(&mut self, local_vars: &mut BTreeSet<String>) -> ParseResult<SurfaceExpr> {
         if self.peek() == &TokenKind::RBrace {
-            return Ok(Expr::unit(self.cur().span.clone()));
+            return Ok(SurfaceExpr::unit(self.cur().span.clone()));
         }
 
         if self.peek() == &TokenKind::Kw(Keyword::Let) {
@@ -1307,7 +1442,7 @@ impl<'a> Parser<'a> {
                     }
                     let rest = self.parse_block_items(local_vars)?;
                     let sp = let_tok.span.merge(&rest.span);
-                    return Ok(Expr::let_pair_lens(left, right, scrut, rest, sp));
+                    return Ok(SurfaceExpr::let_pair_lens(left, right, scrut, rest, sp));
                 }
 
                 let val = self.parse_expr(local_vars)?;
@@ -1320,7 +1455,40 @@ impl<'a> Parser<'a> {
                 }
                 let rest = self.parse_block_items(local_vars)?;
                 let sp = let_tok.span.merge(&rest.span);
-                return Ok(Expr::let_pair(left, right, val, rest, sp));
+                return Ok(SurfaceExpr::let_pair(left, right, val, rest, sp));
+            }
+
+            if self.peek_is_ident_or_proj() && self.peek_next() == &TokenKind::LBrace {
+                let (struct_name, struct_span) = self.expect_ident("struct name")?;
+                let _ = self.expect(&TokenKind::LBrace, "`{` opening struct pattern")?;
+                let (fields, has_rest, rest_span) = self.parse_field_pat_list()?;
+                let _ = self.expect(&TokenKind::RBrace, "`}` closing struct pattern")?;
+                let _ = self.expect(&TokenKind::Eq, "`=`")?;
+                let scrutinee = if self.peek() == &TokenKind::Tilde {
+                    SurfaceScrutinee::Lens(Box::new(self.parse_lens_ref(local_vars)?))
+                } else {
+                    SurfaceScrutinee::Val(Box::new(self.parse_expr(local_vars)?))
+                };
+                self.expect_stmt_sep()?;
+                for fp in &fields {
+                    if fp.binding != "_" {
+                        local_vars.insert(fp.binding.clone());
+                    }
+                }
+                let rest = self.parse_block_items(local_vars)?;
+                let sp = let_tok.span.merge(&rest.span);
+                return Ok(SurfaceExpr::new(
+                    SurfaceExprKind::LetStruct {
+                        struct_name,
+                        struct_span,
+                        fields,
+                        has_rest,
+                        rest_span,
+                        scrutinee,
+                        body: Box::new(rest),
+                    },
+                    sp,
+                ));
             }
 
             let (name, _) = self.expect_bind_ident("variable binding")?;
@@ -1332,20 +1500,20 @@ impl<'a> Parser<'a> {
             }
             let rest = self.parse_block_items(local_vars)?;
             let sp = let_tok.span.merge(&rest.span);
-            return Ok(Expr::let_in(name, val, rest, sp));
+            return Ok(SurfaceExpr::let_in(name, val, rest, sp));
         }
 
         if self.peek() == &TokenKind::Kw(Keyword::Assert) {
             let kw = self.advance();
-            let lhs = self.parse_add_expr(local_vars)?;
+            let lhs = self.parse_add_expr(local_vars, true)?;
             let op = self.expect_cmp_op()?;
-            let rhs = self.parse_add_expr(local_vars)?;
+            let rhs = self.parse_add_expr(local_vars, true)?;
             let semi = self.expect(&TokenKind::Semi, "`;` after `assert`")?;
             let call_span = kw.span.merge(&semi.span);
             let assert_call = self.make_assert_call(op, lhs, rhs, call_span.clone());
             let rest = self.parse_block_items(local_vars)?;
             let sp = call_span.merge(&rest.span);
-            return Ok(Expr::let_in("_", assert_call, rest, sp));
+            return Ok(SurfaceExpr::let_in("_", assert_call, rest, sp));
         }
 
         if self.peek() == &TokenKind::Kw(Keyword::AssertCmp) {
@@ -1361,26 +1529,29 @@ impl<'a> Parser<'a> {
             let assert_call = self.make_assert_call(op, lhs, rhs, call_span.clone());
             let rest = self.parse_block_items(local_vars)?;
             let sp = call_span.merge(&rest.span);
-            return Ok(Expr::let_in("_", assert_call, rest, sp));
+            return Ok(SurfaceExpr::let_in("_", assert_call, rest, sp));
         }
 
         let expr = self.parse_expr(local_vars)?;
         if let Some(semi) = self.eat(&TokenKind::Semi) {
             let rest = self.parse_block_items(local_vars)?;
             let sp = expr.span.merge(&semi.span).merge(&rest.span);
-            return Ok(Expr::let_in("_", expr, rest, sp));
+            return Ok(SurfaceExpr::let_in("_", expr, rest, sp));
         }
 
-        // Braced `if` / `case` items followed by further block items without a trailing `;`:
+        // Braced `if` / `case` / `match` items followed by further block items without a trailing `;`:
         if self.peek() != &TokenKind::RBrace
             && matches!(
                 expr.kind,
-                ExprKind::If { .. } | ExprKind::CaseSum { .. } | ExprKind::CaseSumLens { .. }
+                SurfaceExprKind::If { .. }
+                    | SurfaceExprKind::CaseSum { .. }
+                    | SurfaceExprKind::CaseSumLens { .. }
+                    | SurfaceExprKind::Match { .. }
             )
         {
             let rest = self.parse_block_items(local_vars)?;
             let sp = expr.span.merge(&rest.span);
-            return Ok(Expr::let_in("_", expr, rest, sp));
+            return Ok(SurfaceExpr::let_in("_", expr, rest, sp));
         }
 
         Ok(expr)
@@ -1397,7 +1568,13 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn make_assert_call(&mut self, op: CmpOp, lhs: Expr, rhs: Expr, span: Span) -> Expr {
+    fn make_assert_call(
+        &mut self,
+        op: CmpOp,
+        lhs: SurfaceExpr,
+        rhs: SurfaceExpr,
+        span: Span,
+    ) -> SurfaceExpr {
         let callee = match op {
             CmpOp::Eq => "assert_eq",
             CmpOp::Ne => "assert_ne",
@@ -1409,29 +1586,48 @@ impl<'a> Parser<'a> {
         self.needed_assert_ops
             .entry(callee.to_string())
             .or_insert_with(|| span.clone());
-        Expr::call(callee, vec![CallArg::Val(lhs), CallArg::Val(rhs)], span)
+        SurfaceExpr::call(
+            callee,
+            vec![SurfaceCallArg::Val(lhs), SurfaceCallArg::Val(rhs)],
+            span,
+        )
     }
 
-    fn parse_expr(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<Expr> {
+    fn parse_expr(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<SurfaceExpr> {
+        self.parse_expr_with(local_vars, true)
+    }
+
+    fn parse_expr_no_struct_lit(
+        &mut self,
+        local_vars: &BTreeSet<String>,
+    ) -> ParseResult<SurfaceExpr> {
+        self.parse_expr_with(local_vars, false)
+    }
+
+    fn parse_expr_with(
+        &mut self,
+        local_vars: &BTreeSet<String>,
+        allow_struct_lit: bool,
+    ) -> ParseResult<SurfaceExpr> {
         if self.peek() == &TokenKind::Tilde {
             let target = self.parse_lens_ref(local_vars)?;
             let _ = self.expect(
                 &TokenKind::ColonEq,
                 "`:=` after `~` lens in value expression position",
             )?;
-            let value = self.parse_expr(local_vars)?;
+            let value = self.parse_expr_with(local_vars, allow_struct_lit)?;
             let sp = target.span.merge(&value.span);
-            return Ok(Expr::assign(target, value, sp));
+            return Ok(SurfaceExpr::assign(target, value, sp));
         }
 
         let lhs_byte_start = self.cur().byte_start;
-        let lhs = self.parse_or_expr(local_vars)?;
+        let lhs = self.parse_or_expr(local_vars, allow_struct_lit)?;
         let lhs_byte_end = self.tokens[self.pos.saturating_sub(1)].byte_end;
 
         if self.peek() == &TokenKind::ColonEq {
             let _ = self.advance();
             let rhs_start = self.cur().byte_start;
-            let rhs_res = self.parse_expr(local_vars);
+            let rhs_res = self.parse_expr_with(local_vars, allow_struct_lit);
             let rhs_end = self.tokens[self.pos.saturating_sub(1)].byte_end;
             let lhs_src = self.slice(lhs_byte_start, lhs_byte_end);
             let rhs_src = if rhs_res.is_ok() && rhs_end >= rhs_start {
@@ -1465,28 +1661,40 @@ impl<'a> Parser<'a> {
         Ok(lhs)
     }
 
-    fn parse_or_expr(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<Expr> {
-        let mut lhs = self.parse_and_expr(local_vars)?;
+    fn parse_or_expr(
+        &mut self,
+        local_vars: &BTreeSet<String>,
+        allow_struct_lit: bool,
+    ) -> ParseResult<SurfaceExpr> {
+        let mut lhs = self.parse_and_expr(local_vars, allow_struct_lit)?;
         while self.eat(&TokenKind::PipePipe).is_some() {
-            let rhs = self.parse_and_expr(local_vars)?;
+            let rhs = self.parse_and_expr(local_vars, allow_struct_lit)?;
             let sp = lhs.span.merge(&rhs.span);
-            lhs = Expr::bin_op(BinOp::Or, lhs, rhs, sp);
+            lhs = SurfaceExpr::bin_op(BinOp::Or, lhs, rhs, sp);
         }
         Ok(lhs)
     }
 
-    fn parse_and_expr(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<Expr> {
-        let mut lhs = self.parse_cmp_expr(local_vars)?;
+    fn parse_and_expr(
+        &mut self,
+        local_vars: &BTreeSet<String>,
+        allow_struct_lit: bool,
+    ) -> ParseResult<SurfaceExpr> {
+        let mut lhs = self.parse_cmp_expr(local_vars, allow_struct_lit)?;
         while self.eat(&TokenKind::AmpAmp).is_some() {
-            let rhs = self.parse_cmp_expr(local_vars)?;
+            let rhs = self.parse_cmp_expr(local_vars, allow_struct_lit)?;
             let sp = lhs.span.merge(&rhs.span);
-            lhs = Expr::bin_op(BinOp::And, lhs, rhs, sp);
+            lhs = SurfaceExpr::bin_op(BinOp::And, lhs, rhs, sp);
         }
         Ok(lhs)
     }
 
-    fn parse_cmp_expr(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<Expr> {
-        let lhs = self.parse_add_expr(local_vars)?;
+    fn parse_cmp_expr(
+        &mut self,
+        local_vars: &BTreeSet<String>,
+        allow_struct_lit: bool,
+    ) -> ParseResult<SurfaceExpr> {
+        let lhs = self.parse_add_expr(local_vars, allow_struct_lit)?;
         let bin = match self.peek() {
             TokenKind::EqEq => Some(BinOp::Eq),
             TokenKind::BangEq => Some(BinOp::Ne),
@@ -1498,16 +1706,20 @@ impl<'a> Parser<'a> {
         };
         if let Some(op) = bin {
             let _ = self.advance();
-            let rhs = self.parse_add_expr(local_vars)?;
+            let rhs = self.parse_add_expr(local_vars, allow_struct_lit)?;
             let sp = lhs.span.merge(&rhs.span);
-            Ok(Expr::bin_op(op, lhs, rhs, sp))
+            Ok(SurfaceExpr::bin_op(op, lhs, rhs, sp))
         } else {
             Ok(lhs)
         }
     }
 
-    fn parse_add_expr(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<Expr> {
-        let mut lhs = self.parse_mul_expr(local_vars)?;
+    fn parse_add_expr(
+        &mut self,
+        local_vars: &BTreeSet<String>,
+        allow_struct_lit: bool,
+    ) -> ParseResult<SurfaceExpr> {
+        let mut lhs = self.parse_mul_expr(local_vars, allow_struct_lit)?;
         loop {
             let op = match self.peek() {
                 TokenKind::Plus => Some(BinOp::Add),
@@ -1516,29 +1728,33 @@ impl<'a> Parser<'a> {
             };
             let Some(bin) = op else { break };
             let _ = self.advance();
-            let rhs = self.parse_mul_expr(local_vars)?;
+            let rhs = self.parse_mul_expr(local_vars, allow_struct_lit)?;
             let sp = lhs.span.merge(&rhs.span);
-            lhs = Expr::bin_op(bin, lhs, rhs, sp);
+            lhs = SurfaceExpr::bin_op(bin, lhs, rhs, sp);
         }
         Ok(lhs)
     }
 
-    fn parse_mul_expr(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<Expr> {
-        let mut lhs = self.parse_prefix_expr(local_vars)?;
+    fn parse_mul_expr(
+        &mut self,
+        local_vars: &BTreeSet<String>,
+        allow_struct_lit: bool,
+    ) -> ParseResult<SurfaceExpr> {
+        let mut lhs = self.parse_prefix_expr(local_vars, allow_struct_lit)?;
         loop {
             if self.eat(&TokenKind::Star).is_some() {
-                let rhs = self.parse_prefix_expr(local_vars)?;
+                let rhs = self.parse_prefix_expr(local_vars, allow_struct_lit)?;
                 let sp = lhs.span.merge(&rhs.span);
-                lhs = Expr::bin_op(BinOp::Mul, lhs, rhs, sp);
+                lhs = SurfaceExpr::bin_op(BinOp::Mul, lhs, rhs, sp);
             } else if self.eat(&TokenKind::Slash).is_some() {
-                let rhs = self.parse_prefix_expr(local_vars)?;
+                let rhs = self.parse_prefix_expr(local_vars, allow_struct_lit)?;
                 let sp = lhs.span.merge(&rhs.span);
                 if self.needed_div_op.is_none() {
                     self.needed_div_op = Some(sp.clone());
                 }
-                lhs = Expr::call(
+                lhs = SurfaceExpr::call(
                     "div_int",
-                    vec![CallArg::Val(lhs), CallArg::Val(rhs)],
+                    vec![SurfaceCallArg::Val(lhs), SurfaceCallArg::Val(rhs)],
                     sp,
                 );
             } else {
@@ -1548,11 +1764,15 @@ impl<'a> Parser<'a> {
         Ok(lhs)
     }
 
-    fn parse_prefix_expr(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<Expr> {
+    fn parse_prefix_expr(
+        &mut self,
+        local_vars: &BTreeSet<String>,
+        allow_struct_lit: bool,
+    ) -> ParseResult<SurfaceExpr> {
         if let Some(bang) = self.eat(&TokenKind::Bang) {
-            let inner = self.parse_prefix_expr(local_vars)?;
+            let inner = self.parse_prefix_expr(local_vars, allow_struct_lit)?;
             let sp = bang.span.merge(&inner.span);
-            return Ok(Expr::promote_shared(inner, sp));
+            return Ok(SurfaceExpr::promote_shared(inner, sp));
         }
 
         if let Some(minus) = self.eat(&TokenKind::Minus) {
@@ -1573,22 +1793,47 @@ impl<'a> Parser<'a> {
                     })?;
                     -v
                 };
-                return Ok(Expr::int(signed, sp));
+                return Ok(SurfaceExpr::int(signed, sp));
             }
-            let inner = self.parse_prefix_expr(local_vars)?;
+            let inner = self.parse_prefix_expr(local_vars, allow_struct_lit)?;
             let sp = minus.span.merge(&inner.span);
-            return Ok(Expr::bin_op(
+            return Ok(SurfaceExpr::bin_op(
                 BinOp::Sub,
-                Expr::int(0, minus.span),
+                SurfaceExpr::int(0, minus.span),
                 inner,
                 sp,
             ));
         }
 
-        self.parse_primary_expr(local_vars)
+        self.parse_postfix_expr(local_vars, allow_struct_lit)
     }
 
-    fn parse_primary_expr(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<Expr> {
+    fn parse_postfix_expr(
+        &mut self,
+        local_vars: &BTreeSet<String>,
+        allow_struct_lit: bool,
+    ) -> ParseResult<SurfaceExpr> {
+        let mut expr = self.parse_primary_expr(local_vars, allow_struct_lit)?;
+        while self.eat(&TokenKind::Dot).is_some() {
+            let (field, field_span) = self.expect_ident("field name after `.`")?;
+            let sp = expr.span.merge(&field_span);
+            expr = SurfaceExpr::new(
+                SurfaceExprKind::FieldAccess {
+                    target: Box::new(expr),
+                    field,
+                    field_span,
+                },
+                sp,
+            );
+        }
+        Ok(expr)
+    }
+
+    fn parse_primary_expr(
+        &mut self,
+        local_vars: &BTreeSet<String>,
+        allow_struct_lit: bool,
+    ) -> ParseResult<SurfaceExpr> {
         match self.peek().clone() {
             // Missing `~` traps on lens-only keywords in value position:
             TokenKind::Kw(kw @ (Keyword::Fst | Keyword::Snd))
@@ -1611,7 +1856,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Kw(kw @ (Keyword::Fst | Keyword::Snd)) => {
                 let tok = self.advance();
-                Ok(Expr::var(kw.as_str(), tok.span))
+                Ok(SurfaceExpr::var(kw.as_str(), tok.span))
             }
             TokenKind::Kw(Keyword::Lens) => {
                 let tok = self.advance();
@@ -1629,8 +1874,9 @@ impl<'a> Parser<'a> {
             TokenKind::LParen => {
                 let lp = self.advance();
                 if let Some(rp) = self.eat(&TokenKind::RParen) {
-                    return Ok(Expr::unit(lp.span.merge(&rp.span)));
+                    return Ok(SurfaceExpr::unit(lp.span.merge(&rp.span)));
                 }
+                // Inside `(...)`, struct literals are always unambiguous (`allow_struct_lit = true`).
                 let first = self.parse_expr(local_vars)?;
                 if self.eat(&TokenKind::Comma).is_some() {
                     let mut elems = vec![first];
@@ -1646,7 +1892,7 @@ impl<'a> Parser<'a> {
                     let mut acc = it.next().expect("at least 1");
                     for e in it {
                         let sp = e.span.merge(&acc.span);
-                        acc = Expr::pair(e, acc, sp);
+                        acc = SurfaceExpr::pair(e, acc, sp);
                     }
                     acc.span = full_sp;
                     Ok(acc)
@@ -1660,17 +1906,17 @@ impl<'a> Parser<'a> {
 
             TokenKind::IntLit(_) => {
                 let (v, sp) = self.expect_int_i64("integer literal")?;
-                Ok(Expr::int(v, sp))
+                Ok(SurfaceExpr::int(v, sp))
             }
 
             TokenKind::BoolLit(b) => {
                 let tok = self.advance();
-                Ok(Expr::bool_lit(b, tok.span))
+                Ok(SurfaceExpr::bool_lit(b, tok.span))
             }
 
             TokenKind::ByteLit(bytes) => {
                 let tok = self.advance();
-                Ok(Expr::bytes(bytes, tok.span))
+                Ok(SurfaceExpr::bytes(bytes, tok.span))
             }
 
             TokenKind::ImportPathLit(raw) => {
@@ -1690,9 +1936,10 @@ impl<'a> Parser<'a> {
 
             TokenKind::Kw(Keyword::If) => self.parse_if_expr(local_vars),
             TokenKind::Kw(Keyword::Case) => self.parse_case_expr(local_vars),
+            TokenKind::Kw(Keyword::Match) => self.parse_match_expr(local_vars),
             TokenKind::Kw(Keyword::Fn) => self.parse_closure_expr(local_vars),
 
-            // Also support inline `let x = v in body` in expression position (`specs/001` compatibility):
+            // Inline `let ... in body` in expression position (`specs/001` & `specs/015` compatibility):
             TokenKind::Kw(Keyword::Let) => {
                 let let_tok = self.advance();
                 let mut scoped = local_vars.clone();
@@ -1711,9 +1958,9 @@ impl<'a> Parser<'a> {
                         if right != "_" {
                             scoped.insert(right.clone());
                         }
-                        let body = self.parse_expr(&scoped)?;
+                        let body = self.parse_expr_with(&scoped, allow_struct_lit)?;
                         let sp = let_tok.span.merge(&body.span);
-                        return Ok(Expr::let_pair_lens(left, right, scrut, body, sp));
+                        return Ok(SurfaceExpr::let_pair_lens(left, right, scrut, body, sp));
                     }
                     let val = self.parse_expr(&scoped)?;
                     let _ = self.expect_kw(Keyword::In)?;
@@ -1723,9 +1970,41 @@ impl<'a> Parser<'a> {
                     if right != "_" {
                         scoped.insert(right.clone());
                     }
-                    let body = self.parse_expr(&scoped)?;
+                    let body = self.parse_expr_with(&scoped, allow_struct_lit)?;
                     let sp = let_tok.span.merge(&body.span);
-                    return Ok(Expr::let_pair(left, right, val, body, sp));
+                    return Ok(SurfaceExpr::let_pair(left, right, val, body, sp));
+                }
+                if self.peek_is_ident_or_proj() && self.peek_next() == &TokenKind::LBrace {
+                    let (struct_name, struct_span) = self.expect_ident("struct name")?;
+                    let _ = self.expect(&TokenKind::LBrace, "`{` opening struct pattern")?;
+                    let (fields, has_rest, rest_span) = self.parse_field_pat_list()?;
+                    let _ = self.expect(&TokenKind::RBrace, "`}` closing struct pattern")?;
+                    let _ = self.expect(&TokenKind::Eq, "`=`")?;
+                    let scrutinee = if self.peek() == &TokenKind::Tilde {
+                        SurfaceScrutinee::Lens(Box::new(self.parse_lens_ref(&scoped)?))
+                    } else {
+                        SurfaceScrutinee::Val(Box::new(self.parse_expr(&scoped)?))
+                    };
+                    let _ = self.expect_kw(Keyword::In)?;
+                    for fp in &fields {
+                        if fp.binding != "_" {
+                            scoped.insert(fp.binding.clone());
+                        }
+                    }
+                    let body = self.parse_expr_with(&scoped, allow_struct_lit)?;
+                    let sp = let_tok.span.merge(&body.span);
+                    return Ok(SurfaceExpr::new(
+                        SurfaceExprKind::LetStruct {
+                            struct_name,
+                            struct_span,
+                            fields,
+                            has_rest,
+                            rest_span,
+                            scrutinee,
+                            body: Box::new(body),
+                        },
+                        sp,
+                    ));
                 }
                 let (name, _) = self.expect_bind_ident("variable binding")?;
                 let _ = self.expect(&TokenKind::Eq, "`=`")?;
@@ -1734,9 +2013,9 @@ impl<'a> Parser<'a> {
                 if name != "_" {
                     scoped.insert(name.clone());
                 }
-                let body = self.parse_expr(&scoped)?;
+                let body = self.parse_expr_with(&scoped, allow_struct_lit)?;
                 let sp = let_tok.span.merge(&body.span);
-                Ok(Expr::let_in(name, val, body, sp))
+                Ok(SurfaceExpr::let_in(name, val, body, sp))
             }
 
             TokenKind::Kw(Keyword::Inl) => {
@@ -1746,12 +2025,12 @@ impl<'a> Parser<'a> {
                 let _ = self.expect(&TokenKind::RBracket, "`]`")?;
                 let _ = self.expect(&TokenKind::LParen, "`(`")?;
                 let val = if self.peek() == &TokenKind::RParen {
-                    Expr::unit(self.cur().span.clone())
+                    SurfaceExpr::unit(self.cur().span.clone())
                 } else {
                     self.parse_expr(local_vars)?
                 };
                 let rp = self.expect(&TokenKind::RParen, "`)`")?;
-                Ok(Expr::inl(val, right_ty, kw.span.merge(&rp.span)))
+                Ok(SurfaceExpr::inl(val, right_ty, kw.span.merge(&rp.span)))
             }
 
             TokenKind::Kw(Keyword::Inr) => {
@@ -1761,12 +2040,12 @@ impl<'a> Parser<'a> {
                 let _ = self.expect(&TokenKind::RBracket, "`]`")?;
                 let _ = self.expect(&TokenKind::LParen, "`(`")?;
                 let val = if self.peek() == &TokenKind::RParen {
-                    Expr::unit(self.cur().span.clone())
+                    SurfaceExpr::unit(self.cur().span.clone())
                 } else {
                     self.parse_expr(local_vars)?
                 };
                 let rp = self.expect(&TokenKind::RParen, "`)`")?;
-                Ok(Expr::inr(left_ty, val, kw.span.merge(&rp.span)))
+                Ok(SurfaceExpr::inr(left_ty, val, kw.span.merge(&rp.span)))
             }
 
             TokenKind::Kw(Keyword::None) => {
@@ -1775,7 +2054,11 @@ impl<'a> Parser<'a> {
                 let (right_ty, _) = self.parse_plain_type()?;
                 let rb = self.expect(&TokenKind::RBracket, "`]`")?;
                 let sp = kw.span.merge(&rb.span);
-                Ok(Expr::inl(Expr::unit(sp.clone()), right_ty, sp))
+                Ok(SurfaceExpr::inl(
+                    SurfaceExpr::unit(sp.clone()),
+                    right_ty,
+                    sp,
+                ))
             }
 
             TokenKind::Kw(Keyword::Some) => {
@@ -1783,7 +2066,12 @@ impl<'a> Parser<'a> {
                 let _ = self.expect(&TokenKind::LParen, "`(` after `some`")?;
                 let val = self.parse_expr(local_vars)?;
                 let rp = self.expect(&TokenKind::RParen, "`)`")?;
-                Ok(Expr::inr(PlainType::unit(), val, kw.span.merge(&rp.span)))
+                let sp = kw.span.merge(&rp.span);
+                Ok(SurfaceExpr::inr(
+                    SurfaceType::unit(kw.span),
+                    val,
+                    sp,
+                ))
             }
 
             TokenKind::Kw(Keyword::Apply) => {
@@ -1793,23 +2081,75 @@ impl<'a> Parser<'a> {
                 let _ = self.expect(&TokenKind::Comma, "`,`")?;
                 let arg = self.parse_call_arg(local_vars)?;
                 let rp = self.expect(&TokenKind::RParen, "`)`")?;
-                Ok(Expr::apply_closure(func, arg, kw.span.merge(&rp.span)))
+                Ok(SurfaceExpr::apply_closure(
+                    func,
+                    arg,
+                    kw.span.merge(&rp.span),
+                ))
             }
 
             TokenKind::Ident(name) => {
                 let id_tok = self.advance();
-                if self.eat(&TokenKind::LParen).is_some() {
+                if self.eat(&TokenKind::ColonColon).is_some() {
+                    let (variant_name, variant_span) =
+                        self.expect_ident("enum variant name after `::`")?;
+                    let (payload, end_span) = if self.eat(&TokenKind::LParen).is_some() {
+                        let mut args = Vec::new();
+                        while self.peek() != &TokenKind::RParen && self.peek() != &TokenKind::Eof {
+                            args.push(self.parse_expr(local_vars)?);
+                            if self.eat(&TokenKind::Comma).is_none() {
+                                break;
+                            }
+                        }
+                        let rp = self.expect(&TokenKind::RParen, "`)` closing variant arguments")?;
+                        (SurfaceVariantInit::Tuple(args), rp.span)
+                    } else if allow_struct_lit && self.eat(&TokenKind::LBrace).is_some() {
+                        let fields = self.parse_field_init_list(local_vars)?;
+                        let rb =
+                            self.expect(&TokenKind::RBrace, "`}` closing struct variant literal")?;
+                        (SurfaceVariantInit::Struct(fields), rb.span)
+                    } else {
+                        (SurfaceVariantInit::Unit, variant_span.clone())
+                    };
+                    let sp = id_tok.span.merge(&end_span);
+                    Ok(SurfaceExpr::new(
+                        SurfaceExprKind::EnumLit {
+                            enum_name: name,
+                            enum_span: id_tok.span,
+                            variant_name,
+                            variant_span,
+                            payload,
+                        },
+                        sp,
+                    ))
+                } else if allow_struct_lit && self.eat(&TokenKind::LBrace).is_some() {
+                    let fields = self.parse_field_init_list(local_vars)?;
+                    let rb = self.expect(&TokenKind::RBrace, "`}` closing struct literal")?;
+                    let sp = id_tok.span.merge(&rb.span);
+                    Ok(SurfaceExpr::new(
+                        SurfaceExprKind::StructLit {
+                            name,
+                            name_span: id_tok.span,
+                            fields,
+                        },
+                        sp,
+                    ))
+                } else if self.eat(&TokenKind::LParen).is_some() {
                     let mut args = self.parse_call_arg_list(local_vars)?;
                     let rp = self.expect(&TokenKind::RParen, "`)`")?;
                     let sp = id_tok.span.merge(&rp.span);
                     if local_vars.contains(&name) && args.len() == 1 {
                         let arg = args.remove(0);
-                        Ok(Expr::apply_closure(Expr::var(name, id_tok.span), arg, sp))
+                        Ok(SurfaceExpr::apply_closure(
+                            SurfaceExpr::var(name, id_tok.span),
+                            arg,
+                            sp,
+                        ))
                     } else {
-                        Ok(Expr::call(name, args, sp))
+                        Ok(SurfaceExpr::call(name, args, sp))
                     }
                 } else {
-                    Ok(Expr::var(name, id_tok.span))
+                    Ok(SurfaceExpr::var(name, id_tok.span))
                 }
             }
 
@@ -1828,14 +2168,83 @@ impl<'a> Parser<'a> {
 
             _ => Err(self.unexpected(
                 "expression",
-                ["Write a value expression (`x`, `42`, `f(x)`, `if ... { ... } else { ... }`, or `{ ... }`)".to_string()],
+                ["Write a value expression (`x`, `42`, `f(x)`, `Struct { ... }`, `Enum::Variant`, `match ... { ... }`, `if ... { ... } else { ... }`, or `{ ... }`)".to_string()],
             )),
         }
     }
 
-    fn parse_if_expr(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<Expr> {
+    fn parse_field_init_list(
+        &mut self,
+        local_vars: &BTreeSet<String>,
+    ) -> ParseResult<Vec<SurfaceFieldInit>> {
+        let mut fields = Vec::new();
+        while self.peek() != &TokenKind::RBrace && self.peek() != &TokenKind::Eof {
+            let (f_name, f_name_span) = self.expect_ident("field name")?;
+            let (value, span) = if self.eat(&TokenKind::Colon).is_some() {
+                let v = self.parse_expr(local_vars)?;
+                let sp = f_name_span.merge(&v.span);
+                (v, sp)
+            } else {
+                let v = SurfaceExpr::var(f_name.clone(), f_name_span.clone());
+                (v, f_name_span.clone())
+            };
+            fields.push(SurfaceFieldInit {
+                name: f_name,
+                name_span: f_name_span,
+                value,
+                span,
+            });
+            if self.eat(&TokenKind::Comma).is_none() {
+                break;
+            }
+        }
+        Ok(fields)
+    }
+
+    fn parse_field_pat_list(
+        &mut self,
+    ) -> ParseResult<(Vec<SurfaceFieldPat>, bool, Option<Span>)> {
+        let mut fields = Vec::new();
+        if let Some(dd) = self.eat(&TokenKind::DotDot) {
+            let _ = self.eat(&TokenKind::Comma);
+            return Ok((fields, true, Some(dd.span)));
+        }
+        let mut has_rest = false;
+        let mut rest_span = None;
+        while self.peek() != &TokenKind::RBrace && self.peek() != &TokenKind::Eof {
+            let (field_name, field_span) = self.expect_ident("field name in pattern")?;
+            let (binding, binding_span) = if self.eat(&TokenKind::Colon).is_some() {
+                self.expect_bind_ident("field binding variable")?
+            } else {
+                (field_name.clone(), field_span.clone())
+            };
+            let sp = field_span.merge(&binding_span);
+            fields.push(SurfaceFieldPat {
+                field_name,
+                field_span,
+                binding,
+                binding_span,
+                span: sp,
+            });
+            if self.eat(&TokenKind::Comma).is_none() {
+                break;
+            }
+            if self.peek() == &TokenKind::RBrace {
+                break;
+            }
+            if let Some(dd) = self.eat(&TokenKind::DotDot) {
+                has_rest = true;
+                rest_span = Some(dd.span);
+                let _ = self.eat(&TokenKind::Comma);
+                break;
+            }
+        }
+        Ok((fields, has_rest, rest_span))
+    }
+
+    fn parse_if_expr(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<SurfaceExpr> {
         let if_tok = self.expect_kw(Keyword::If)?;
-        let cond = self.parse_expr(local_vars)?;
+        let cond = self.parse_expr_no_struct_lit(local_vars)?;
         let _ = self.eat_kw(Keyword::Then);
         let (then_br, then_sp) = self.parse_block(local_vars)?;
         let else_br = if self.eat_kw(Keyword::Else).is_some() {
@@ -1845,13 +2254,13 @@ impl<'a> Parser<'a> {
                 self.parse_block(local_vars)?.0
             }
         } else {
-            Expr::unit(Span::point(&then_sp.file, then_sp.end_line, then_sp.end_col))
+            SurfaceExpr::unit(Span::point(&then_sp.file, then_sp.end_line, then_sp.end_col))
         };
         let sp = if_tok.span.merge(&else_br.span);
-        Ok(Expr::if_expr(cond, then_br, else_br, sp))
+        Ok(SurfaceExpr::if_expr(cond, then_br, else_br, sp))
     }
 
-    fn parse_case_expr(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<Expr> {
+    fn parse_case_expr(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<SurfaceExpr> {
         let case_tok = self.expect_kw(Keyword::Case)?;
         let scrutinee_is_lens = self.peek() == &TokenKind::Tilde;
         let lens_scrut = if scrutinee_is_lens {
@@ -1860,7 +2269,7 @@ impl<'a> Parser<'a> {
             None
         };
         let val_scrut = if !scrutinee_is_lens {
-            Some(self.parse_expr(local_vars)?)
+            Some(self.parse_expr_no_struct_lit(local_vars)?)
         } else {
             None
         };
@@ -1928,11 +2337,11 @@ impl<'a> Parser<'a> {
         let rb = self.expect(&TokenKind::RBrace, "`}` closing `case`")?;
         let sp = case_tok.span.merge(&rb.span);
         if let Some(ls) = lens_scrut {
-            Ok(Expr::case_sum_lens(
+            Ok(SurfaceExpr::case_sum_lens(
                 ls, left_var, left_br, right_var, right_br, sp,
             ))
         } else {
-            Ok(Expr::case_sum(
+            Ok(SurfaceExpr::case_sum(
                 val_scrut.expect("value scrutinee"),
                 left_var,
                 left_br,
@@ -1943,7 +2352,117 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_closure_expr(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<Expr> {
+    fn parse_match_expr(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<SurfaceExpr> {
+        let match_tok = self.expect_kw(Keyword::Match)?;
+        let scrutinee = if self.peek() == &TokenKind::Tilde {
+            SurfaceScrutinee::Lens(Box::new(self.parse_lens_ref(local_vars)?))
+        } else {
+            SurfaceScrutinee::Val(Box::new(self.parse_expr_no_struct_lit(local_vars)?))
+        };
+
+        let _ = self.expect(&TokenKind::LBrace, "`{` opening `match` arms")?;
+        let mut arms = Vec::new();
+        while self.peek() != &TokenKind::RBrace && self.peek() != &TokenKind::Eof {
+            let pat = self.parse_match_pat()?;
+            let _ = self.expect(&TokenKind::FatArrow, "`=>` after `match` arm pattern")?;
+            let mut arm_scope = local_vars.clone();
+            Self::insert_match_pat_locals(&pat, &mut arm_scope);
+            let body_starts_with_brace = self.peek() == &TokenKind::LBrace;
+            let body = self.parse_expr(&arm_scope)?;
+            let arm_span = pat.span.merge(&body.span);
+            arms.push(SurfaceMatchArm {
+                pat,
+                body,
+                span: arm_span,
+            });
+            if self.eat(&TokenKind::Comma).is_none()
+                && (!body_starts_with_brace || self.peek() == &TokenKind::RBrace)
+            {
+                break;
+            }
+        }
+
+        let rb = self.expect(&TokenKind::RBrace, "`}` closing `match` expression")?;
+        let sp = match_tok.span.merge(&rb.span);
+        Ok(SurfaceExpr::new(
+            SurfaceExprKind::Match { scrutinee, arms },
+            sp,
+        ))
+    }
+
+    fn parse_match_pat(&mut self) -> ParseResult<SurfaceMatchPat> {
+        if let Some(us) = self.eat(&TokenKind::Underscore) {
+            return Ok(SurfaceMatchPat {
+                kind: SurfaceMatchPatKind::Wildcard,
+                span: us.span,
+            });
+        }
+
+        let (enum_name, enum_span) = self.expect_ident("enum type name or `_` in `match` arm")?;
+        let _ = self.expect(&TokenKind::ColonColon, "`::` in `Enum::Variant` pattern")?;
+        let (variant_name, variant_span) = self.expect_ident("enum variant name after `::`")?;
+
+        let (payload, end_span) = if self.eat(&TokenKind::LParen).is_some() {
+            let mut bindings = Vec::new();
+            while self.peek() != &TokenKind::RParen && self.peek() != &TokenKind::Eof {
+                bindings.push(self.expect_bind_ident("variant payload binding")?);
+                if self.eat(&TokenKind::Comma).is_none() {
+                    break;
+                }
+            }
+            let rp = self.expect(&TokenKind::RParen, "`)` closing tuple variant pattern")?;
+            (SurfaceMatchPatPayload::Tuple(bindings), rp.span)
+        } else if self.eat(&TokenKind::LBrace).is_some() {
+            let (fields, has_rest, rest_span) = self.parse_field_pat_list()?;
+            let rb = self.expect(&TokenKind::RBrace, "`}` closing struct variant pattern")?;
+            (
+                SurfaceMatchPatPayload::Struct {
+                    fields,
+                    has_rest,
+                    rest_span,
+                },
+                rb.span,
+            )
+        } else {
+            (SurfaceMatchPatPayload::Unit, variant_span.clone())
+        };
+
+        let sp = enum_span.merge(&end_span);
+        Ok(SurfaceMatchPat {
+            kind: SurfaceMatchPatKind::Variant {
+                enum_name,
+                enum_span,
+                variant_name,
+                variant_span,
+                payload,
+            },
+            span: sp,
+        })
+    }
+
+    fn insert_match_pat_locals(pat: &SurfaceMatchPat, scope: &mut BTreeSet<String>) {
+        if let SurfaceMatchPatKind::Variant { payload, .. } = &pat.kind {
+            match payload {
+                SurfaceMatchPatPayload::Unit => {}
+                SurfaceMatchPatPayload::Tuple(bindings) => {
+                    for (b, _) in bindings {
+                        if b != "_" {
+                            scope.insert(b.clone());
+                        }
+                    }
+                }
+                SurfaceMatchPatPayload::Struct { fields, .. } => {
+                    for fp in fields {
+                        if fp.binding != "_" {
+                            scope.insert(fp.binding.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn parse_closure_expr(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<SurfaceExpr> {
         let fn_tok = self.expect_kw(Keyword::Fn)?;
         let _ = self.expect(&TokenKind::LParen, "`(` after `fn`")?;
         let (param_name, _) = self.expect_ident("closure parameter name")?;
@@ -1957,7 +2476,7 @@ impl<'a> Parser<'a> {
         let mut scoped = local_vars.clone();
         scoped.insert(param_name.clone());
         let (body, blk_span) = self.parse_block(&scoped)?;
-        Ok(Expr::closure(
+        Ok(SurfaceExpr::closure(
             param_name,
             param_ty,
             ret_ty,
@@ -1969,7 +2488,7 @@ impl<'a> Parser<'a> {
     fn parse_call_arg_list(
         &mut self,
         local_vars: &BTreeSet<String>,
-    ) -> ParseResult<Vec<CallArg>> {
+    ) -> ParseResult<Vec<SurfaceCallArg>> {
         let mut args = Vec::new();
         while self.peek() != &TokenKind::RParen && self.peek() != &TokenKind::Eof {
             args.push(self.parse_call_arg(local_vars)?);
@@ -1980,22 +2499,27 @@ impl<'a> Parser<'a> {
         Ok(args)
     }
 
-    fn parse_call_arg(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<CallArg> {
+    fn parse_call_arg(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<SurfaceCallArg> {
         if self.peek() == &TokenKind::Tilde {
-            Ok(CallArg::Lens(self.parse_lens_ref(local_vars)?))
+            Ok(SurfaceCallArg::Lens(self.parse_lens_ref(local_vars)?))
         } else {
-            Ok(CallArg::Val(self.parse_expr(local_vars)?))
+            Ok(SurfaceCallArg::Val(self.parse_expr(local_vars)?))
         }
     }
 
-    fn parse_lens_ref(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<LensExpr> {
+    fn parse_lens_ref(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<SurfaceLensExpr> {
         let tilde = self.expect(&TokenKind::Tilde, "`~` lens sigil")?;
-        let mut atom = self.parse_lens_atom(local_vars)?;
-        atom.span = tilde.span.merge(&atom.span);
-        Ok(atom)
+        let mut base = self.parse_lens_base(local_vars)?;
+        base.span = tilde.span.merge(&base.span);
+        while self.eat(&TokenKind::Dot).is_some() {
+            let (field, field_span) = self.expect_ident("field or child port name")?;
+            let sp = base.span.merge(&field_span);
+            base = SurfaceLensExpr::field_proj(base, field, field_span, sp);
+        }
+        Ok(base)
     }
 
-    fn parse_lens_atom(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<LensExpr> {
+    fn parse_lens_base(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<SurfaceLensExpr> {
         match self.peek().clone() {
             TokenKind::Kw(kw @ (Keyword::Fst | Keyword::Snd))
                 if self.peek_next() == &TokenKind::LParen =>
@@ -2022,57 +2546,46 @@ impl<'a> Parser<'a> {
                 let rp = self.expect(&TokenKind::RParen, "`)`")?;
                 let sp = start.merge(&rp.span);
                 if kw == Keyword::Fst {
-                    Ok(LensExpr::fst(inner, sp))
+                    Ok(SurfaceLensExpr::fst(inner, sp))
                 } else {
-                    Ok(LensExpr::snd(inner, sp))
+                    Ok(SurfaceLensExpr::snd(inner, sp))
                 }
             }
             TokenKind::Kw(kw @ (Keyword::Fst | Keyword::Snd)) => {
                 let id_tok = self.advance();
-                let name = kw.as_str();
-                if self.eat(&TokenKind::Dot).is_some() {
-                    let (port, p_sp) = self.expect_ident("child port name")?;
-                    Ok(LensExpr::var(
-                        format!("{name}.{port}"),
-                        id_tok.span.merge(&p_sp),
-                    ))
-                } else {
-                    Ok(LensExpr::var(name, id_tok.span))
-                }
+                Ok(SurfaceLensExpr::var(kw.as_str(), id_tok.span))
             }
             TokenKind::Ident(name) => {
                 let id_tok = self.advance();
-                if self.eat(&TokenKind::Dot).is_some() {
-                    let (port, p_sp) = self.expect_ident("child port name")?;
-                    Ok(LensExpr::var(
-                        format!("{name}.{port}"),
-                        id_tok.span.merge(&p_sp),
-                    ))
-                } else if self.eat(&TokenKind::LParen).is_some() {
+                if self.eat(&TokenKind::LParen).is_some() {
                     let args = self.parse_call_arg_list(local_vars)?;
                     let rp = self.expect(&TokenKind::RParen, "`)`")?;
-                    Ok(LensExpr::call_lens(name, args, id_tok.span.merge(&rp.span)))
+                    Ok(SurfaceLensExpr::call_lens(
+                        name,
+                        args,
+                        id_tok.span.merge(&rp.span),
+                    ))
                 } else {
-                    Ok(LensExpr::var(name, id_tok.span))
+                    Ok(SurfaceLensExpr::var(name, id_tok.span))
                 }
             }
             TokenKind::LParen => {
                 let lp = self.advance();
                 let inner = self.parse_lens_expr(local_vars)?;
                 let rp = self.expect(&TokenKind::RParen, "`)`")?;
-                Ok(LensExpr {
+                Ok(SurfaceLensExpr {
                     kind: inner.kind,
                     span: lp.span.merge(&rp.span),
                 })
             }
             _ => Err(self.unexpected(
                 "lens target after `~` (`x`, `fst(~p)`, `snd(~p)`, `f(...)`, or `(lens ...)`)",
-                ["Write a variable or lens expression after `~` (e.g., `~b`, `~fst(~p)`, or `~nth_buf(~xs, i)`)".to_string()],
+                ["Write a variable or lens expression after `~` (e.g., `~b`, `~f.body`, `~fst(~p)`, or `~nth_buf(~xs, i)`)".to_string()],
             )),
         }
     }
 
-    fn parse_lens_expr(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<LensExpr> {
+    fn parse_lens_expr(&mut self, local_vars: &BTreeSet<String>) -> ParseResult<SurfaceLensExpr> {
         match self.peek().clone() {
             TokenKind::Tilde => self.parse_lens_ref(local_vars),
             TokenKind::Kw(kw @ (Keyword::Fst | Keyword::Snd)) => {
@@ -2098,9 +2611,9 @@ impl<'a> Parser<'a> {
                 let rp = self.expect(&TokenKind::RParen, "`)`")?;
                 let sp = start.merge(&rp.span);
                 if kw == Keyword::Fst {
-                    Ok(LensExpr::fst(inner, sp))
+                    Ok(SurfaceLensExpr::fst(inner, sp))
                 } else {
-                    Ok(LensExpr::snd(inner, sp))
+                    Ok(SurfaceLensExpr::snd(inner, sp))
                 }
             }
             TokenKind::Kw(Keyword::Lens) => {
@@ -2111,7 +2624,7 @@ impl<'a> Parser<'a> {
                 let (put_ty, _) = self.parse_plain_type()?;
                 let _ = self.expect(&TokenKind::RParen, "`)`")?;
                 let _ = self.expect(&TokenKind::LeftArrow, "`<-` in `lens (v: T) <- get_expr`")?;
-                let get_expr = self.parse_expr(local_vars)?;
+                let get_expr = self.parse_expr_no_struct_lit(local_vars)?;
                 let mut put_scope = local_vars.clone();
                 put_scope.insert(put_var.clone());
                 let put_body = if self.eat_kw(Keyword::In).is_some() {
@@ -2120,7 +2633,9 @@ impl<'a> Parser<'a> {
                     self.parse_block(&put_scope)?.0
                 };
                 let sp = kw.span.merge(&put_body.span);
-                Ok(LensExpr::lens_lit(get_expr, put_var, put_ty, put_body, sp))
+                Ok(SurfaceLensExpr::lens_lit(
+                    get_expr, put_var, put_ty, put_body, sp,
+                ))
             }
             TokenKind::Kw(Keyword::Let) => {
                 let let_tok = self.advance();
@@ -2141,10 +2656,13 @@ impl<'a> Parser<'a> {
                 }
                 let scrut = self.parse_lens_ref(local_vars)?;
                 self.expect_stmt_sep()?;
-                let body = self.parse_lens_expr(local_vars)?;
+                let mut next_locals = local_vars.clone();
+                next_locals.insert(left.clone());
+                next_locals.insert(right.clone());
+                let body = self.parse_lens_expr(&next_locals)?;
                 let sp = let_tok.span.merge(&body.span);
-                Ok(LensExpr {
-                    kind: LensExprKind::LetPairLens {
+                Ok(SurfaceLensExpr {
+                    kind: SurfaceLensExprKind::LetPairLens {
                         left,
                         right,
                         scrutinee: Box::new(scrut),
@@ -2155,7 +2673,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Kw(Keyword::If) => {
                 let if_tok = self.expect_kw(Keyword::If)?;
-                let cond = self.parse_expr(local_vars)?;
+                let cond = self.parse_expr_no_struct_lit(local_vars)?;
                 let _ = self.eat_kw(Keyword::Then);
                 let then_lens = if self.eat(&TokenKind::LBrace).is_some() {
                     let l = self.parse_lens_expr(local_vars)?;
@@ -2173,7 +2691,7 @@ impl<'a> Parser<'a> {
                     self.parse_lens_expr(local_vars)?
                 };
                 let sp = if_tok.span.merge(&else_lens.span);
-                Ok(LensExpr::if_lens(cond, then_lens, else_lens, sp))
+                Ok(SurfaceLensExpr::if_lens(cond, then_lens, else_lens, sp))
             }
             _ => Err(Box::new(Diagnostic::new(
                 E_PARSE_MISSING_TILDE,
@@ -2217,7 +2735,7 @@ impl<'a> Parser<'a> {
                             st_tok.span,
                             format!("Reactor `{name}` declares multiple `state` fields (`Reactor⁰` uses a single carrier `state s : T;`)."),
                         )
-                        .with_repair("Combine multiple state components into a product type `state s : A * B;`")
+                        .with_repair("Combine multiple state components into a `struct` or product type `state s : A * B;`")
                         .with_blind_spot(UNEXPECTED_TOKEN_BLIND_SPOT)));
                     }
                     let (s_name, _) = self.expect_ident("state variable name")?;
@@ -2244,7 +2762,11 @@ impl<'a> Parser<'a> {
                     let (p_ty, _) = self.parse_plain_type()?;
                     self.reject_curried_arrow("input port type", &p_ty.to_string())?;
                     let semi = self.expect(&TokenKind::Semi, "`;`")?;
-                    inputs.push(PortDecl::new(p_name, p_ty, kw.span.merge(&semi.span)));
+                    inputs.push(SurfacePortDecl {
+                        name: p_name,
+                        ty: p_ty,
+                        span: kw.span.merge(&semi.span),
+                    });
                 }
                 TokenKind::Kw(Keyword::Output) => {
                     let kw = self.advance();
@@ -2253,7 +2775,11 @@ impl<'a> Parser<'a> {
                     let (p_ty, _) = self.parse_plain_type()?;
                     self.reject_curried_arrow("output port type", &p_ty.to_string())?;
                     let semi = self.expect(&TokenKind::Semi, "`;`")?;
-                    outputs.push(PortDecl::new(p_name, p_ty, kw.span.merge(&semi.span)));
+                    outputs.push(SurfacePortDecl {
+                        name: p_name,
+                        ty: p_ty,
+                        span: kw.span.merge(&semi.span),
+                    });
                 }
                 TokenKind::Kw(Keyword::Logical | Keyword::Physical) => {
                     let is_logical = self.peek() == &TokenKind::Kw(Keyword::Logical);
@@ -2392,18 +2918,16 @@ impl<'a> Parser<'a> {
 
                     let semi = self.expect(&TokenKind::Semi, "`;`")?;
                     let sp = orig_tok.span.merge(&semi.span);
-                    let mut decl = if is_logical {
-                        ActionDecl::logical(a_name, a_ty, sp)
-                    } else {
-                        ActionDecl::physical(a_name, a_ty, sp)
-                    }
-                    .with_min_delay(min_delay)
-                    .with_min_spacing(min_spacing)
-                    .with_policy(policy);
-                    if let Some(cap) = capacity {
-                        decl = decl.with_capacity(cap);
-                    }
-                    actions.push(decl);
+                    actions.push(SurfaceActionDecl {
+                        name: a_name,
+                        is_logical,
+                        payload_ty: a_ty,
+                        min_delay,
+                        min_spacing,
+                        policy,
+                        capacity,
+                        span: sp,
+                    });
                 }
                 TokenKind::Kw(Keyword::Child) => {
                     let kw = self.advance();
@@ -2655,7 +3179,7 @@ impl<'a> Parser<'a> {
         let _ = self.expect(&TokenKind::Arrow, "`->`")?;
         let (ret_ty, ret_sp) = self.parse_plain_type()?;
         self.reject_curried_arrow("reaction return type", &ret_ty.to_string())?;
-        if !ret_ty.is_unit_erased() {
+        if !ret_ty.is_unit() {
             return Err(Box::new(Diagnostic::new(
                 E_PARSE_UNEXPECTED_TOKEN,
                 ret_sp,

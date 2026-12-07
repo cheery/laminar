@@ -12,15 +12,11 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Ready
 
-### C-040: Wire `laminar run --threads <N>` and C99 epoch-reclamation CLI e2e checks
-- **depends_on**: `C-037`, `C-038`, `C-039`
-- **owns**: `crates/laminar-cli/src/`, `crates/laminar-cli/tests/cli_e2e.rs`
-- **effort**: `light`
-- **because**: Exposing multi-worker reactor scheduling (`C-038`) and verifying bounded-memory C99 reactor execution (`C-039`) alongside the checked-in `examples` corpus (`C-037`) completes Horizon 5 end-to-end in the `laminar` CLI.
-- **postcondition**: `laminar run` supports `--threads <N>` with deterministic exit code `2` on invalid thread counts and identical stdout across `1`, `2`, and `4` workers, and `crates/laminar-cli/tests/cli_e2e.rs` locks both multi-threaded `laminar run` equivalence and multi-thousand-step C99 epoch-reclamation bounded-heap execution.
-- **verify**: `cargo test --offline && ./gate && ./gate --self-test`
+_Empty — Horizon 5 complete (`C-035`–`C-040`); consult `docs/roadmap.md` to stage Horizon-6 cards._
 
 ## Done
+
+- `C-040`: Wire `laminar run --threads <N>` (`1..=256`, deterministic exit code `2` on invalid values/subcommands, Stage-5.5 parallel host diagnostics, `1/2/4`-worker byte-identical stdout) and multi-thousand-step `laminar emit-c --strict-i64` bounded-heap `LAMINAR_TRACE_EPOCHS` e2e checks into `crates/laminar-cli/src/lib.rs` and `crates/laminar-cli/tests/cli_e2e.rs` (`7/7` unit + `4/4` binary e2e + `6/6` gallery; `216/216` workspace tests, `2026-12-07`).
 
 - `C-039`: Implement tag-epoch `!Bytes` slab reclamation (`lam_rt_epoch_reclaim`, `lam_mark_<slug>`, `lam_bytes_compact`, `LAMINAR_TRACE_EPOCHS`, `lam_rt_step_depth` re-entrancy trap, zero GC/refcounting on linear types) in `crates/laminar-codegen/` with multi-thousand-step `cc -std=c99 -Wall -Wextra -Werror -pedantic -O2` bounded-memory oracle tests (`7/7` unit + `19/19` oracle tests, `2026-12-07`).
 - `C-038`: Implement `#![forbid(unsafe_code)]` multi-worker `std::thread::scope` reactor scheduler over stratified 64-bit `γ_N` chain masks (`StratifiedPendingMasks`, `ParallelHostView: Send + Sync`, `ParallelTagPlan`, `E-FFI-NOT-THREAD-SAFE`, `E-FFI-PARALLEL-EFFECT-RACE`, `E-SCHED-INVALID-THREADS`, deterministic `earliest_fault_rank`) across `crates/laminar-lpvm/`, `crates/laminar-reactor/`, and `crates/laminar-pipeline/` (`20/20` lpvm + `32/32` reactor + `29/29` pipeline tests, `2026-12-07`).

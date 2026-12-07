@@ -1,7 +1,7 @@
 //! Command-line driver for the `laminar` compiler, verifier, `LPVM_L` / ISO C99
 //! emitters, and deterministic Flow / Reactor execution engine
 //! (`specs/004-surface-and-pipeline.md` §5, `specs/011-fixed-width-overflow.md` §1.2,
-//! and `specs/012-c99-codegen.md` §5).
+//! `specs/012-c99-codegen.md` §5, and `specs/013-parallel-reactor-scheduler.md` §5.2).
 
 #![forbid(unsafe_code)]
 #![deny(missing_debug_implementations)]
@@ -20,8 +20,9 @@ use laminar_core::{format_byte_literal, Diagnostic, Span};
 use laminar_lpvm::{ContractBlame, EvalError, HostRegistry, RtVal};
 use laminar_pipeline::{
     bridge::lifecycle_proc_name, compile_and_verify, port_absent, render_diagnostics,
-    run_proc_with_host, validate_host_bindings, CompileOptions, CompiledArtifact, DiagnosticFormat,
-    ReactorSim, ReactorSimError, DEFAULT_STEP_BUDGET,
+    run_proc_with_host, validate_host_bindings, validate_parallel_host_bindings, CompileOptions,
+    CompiledArtifact, DiagnosticFormat, ReactorSim, ReactorSimError, DEFAULT_SCHEDULER_THREADS,
+    DEFAULT_STEP_BUDGET, MAX_SCHEDULER_THREADS,
 };
 use laminar_reactor::{
     ActionNodeId, ActionOrigin, FlattenedHierarchy, PortNodeId, SpacingPolicy, Tag, TriggerRef,
@@ -150,6 +151,7 @@ enum ParsedCommand {
         package_root: Option<String>,
         reactor: String,
         steps: usize,
+        threads: usize,
         strict_i64: bool,
         diag_fmt: DiagnosticFormat,
     },
@@ -181,7 +183,7 @@ impl ParsedCommand {
 }
 
 const USAGE_SUMMARY: &str =
-    "usage: laminar <check|verify|emit-lpvm|emit-c|run> <file.lam> [--package-root <dir>] [--strict-i64] [--diagnostics=text|json] [options]";
+    "usage: laminar <check|verify|emit-lpvm|emit-c|run> <file.lam> [--package-root <dir>] [--strict-i64] [--threads <N>] [--diagnostics=text|json] [options]";
 
 /// Executes `laminar` against the host filesystem for `args` (excluding `argv[0]`),
 /// enforcing `package_root` confinement (`specs/005-module-imports.md` §2.1).
@@ -342,6 +344,12 @@ fn ffi_eval_span(artifact: &CompiledArtifact, err: &EvalError) -> Span {
                 .procs
                 .iter()
                 .find(|p| p.name == v.proc_name)
+                .or_else(|| {
+                    artifact
+                        .parallel_plan
+                        .as_ref()
+                        .and_then(|plan| plan.lpvm.procs.iter().find(|p| p.name == v.proc_name))
+                })
                 .map(|p| p.span.clone())
                 .or_else(|| artifact.extern_spans.get(&v.extern_name).cloned())
                 .unwrap_or_else(|| Span::synthetic(v.proc_name.clone())),
@@ -496,6 +504,7 @@ fn execute_parsed_command(
         ParsedCommand::RunReactor {
             reactor,
             steps,
+            threads,
             strict_i64,
             diag_fmt,
             ..
@@ -511,6 +520,12 @@ fn execute_parsed_command(
                 return CliOutcome::diagnostics(diags, diag_fmt);
             }
 
+            if threads >= 2 {
+                if let Err(diags) = validate_parallel_host_bindings(&artifact, host) {
+                    return CliOutcome::diagnostics(diags, diag_fmt);
+                }
+            }
+
             let Some(verified) = &artifact.verified_reactors else {
                 return CliOutcome::cli_error(format!(
                     "module `{entry_id}` does not contain reactor `{reactor}`"
@@ -518,9 +533,14 @@ fn execute_parsed_command(
             };
 
             let init_states = parsed.initial_states_for(&artifact);
-            let mut sim = match ReactorSim::new(&artifact, init_states, DEFAULT_STEP_BUDGET) {
-                Ok(s) => s.with_max_tag_steps(steps),
+            let mut sim = match ReactorSim::new(&artifact, init_states, DEFAULT_STEP_BUDGET)
+                .and_then(|s| s.with_max_tag_steps(steps).with_threads(threads))
+            {
+                Ok(s) => s,
                 Err(e) => {
+                    if let Some(diag) = e.to_diagnostic(Span::synthetic(reactor.clone())) {
+                        return CliOutcome::diagnostics(vec![diag], diag_fmt);
+                    }
                     return CliOutcome::cli_error(format!(
                         "cannot initialize reactor `{reactor}`: {e}"
                     ));
@@ -537,12 +557,15 @@ fn execute_parsed_command(
 
             let trace = match sim.run_timed_with_host(stimuli, host) {
                 Ok(t) => t,
+                Err(ReactorSimError::ParallelHostRejected { diagnostics }) => {
+                    return CliOutcome::diagnostics(diagnostics, diag_fmt);
+                }
                 Err(e) => {
                     let sp = match &e {
                         ReactorSimError::Eval { source, .. } => ffi_eval_span(&artifact, source),
                         _ => Span::synthetic(reactor.clone()),
                     };
-                    if let Some(diag) = e.to_ffi_diagnostic(sp) {
+                    if let Some(diag) = e.to_diagnostic(sp) {
                         return CliOutcome::diagnostics(vec![diag], diag_fmt);
                     }
                     return CliOutcome::cli_error(format!(
@@ -1295,6 +1318,7 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCommand, String> {
             let mut raw_args: Vec<String> = Vec::new();
             let mut reactor: Option<String> = None;
             let mut steps: Option<usize> = None;
+            let mut threads: Option<usize> = None;
             let mut strict_i64 = false;
             let mut diag_fmt = DiagnosticFormat::Text;
             let mut idx = 1usize;
@@ -1354,6 +1378,27 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCommand, String> {
                         .get(idx)
                         .ok_or_else(|| "missing step count after `--steps`".to_string())?;
                     steps = Some(parse_steps_usize(val)?);
+                } else if let Some(t_val) = arg.strip_prefix("--threads=") {
+                    if subcmd != "run" {
+                        return Err(
+                            "--threads is only valid with laminar run --reactor <Name>".to_string(),
+                        );
+                    }
+                    if t_val.is_empty() {
+                        return Err("missing thread count after --threads".to_string());
+                    }
+                    threads = Some(parse_threads_usize(t_val)?);
+                } else if arg == "--threads" {
+                    if subcmd != "run" {
+                        return Err(
+                            "--threads is only valid with laminar run --reactor <Name>".to_string(),
+                        );
+                    }
+                    idx += 1;
+                    let val = args
+                        .get(idx)
+                        .ok_or_else(|| "missing thread count after --threads".to_string())?;
+                    threads = Some(parse_threads_usize(val)?);
                 } else if arg.starts_with('-') {
                     return Err(format!("unknown option `{arg}` for `laminar {subcmd}`"));
                 } else if file.is_none() {
@@ -1403,6 +1448,12 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCommand, String> {
                                 .to_string(),
                         );
                     }
+                    if threads.is_some() {
+                        return Err(
+                            "--threads is only valid with --reactor <Name>, not --entry <proc>"
+                                .to_string(),
+                        );
+                    }
                     Ok(ParsedCommand::RunProc {
                         file,
                         package_root,
@@ -1442,6 +1493,7 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCommand, String> {
                         package_root,
                         reactor: r_name,
                         steps: steps.unwrap_or(DEFAULT_REACTOR_RUN_STEPS),
+                        threads: threads.unwrap_or(DEFAULT_SCHEDULER_THREADS),
                         strict_i64,
                         diag_fmt,
                     })
@@ -1485,6 +1537,15 @@ fn parse_diag_format(raw: &str) -> Result<DiagnosticFormat, String> {
 fn parse_steps_usize(raw: &str) -> Result<usize, String> {
     raw.parse::<usize>()
         .map_err(|_| format!("invalid `--steps {raw}` (expected non-negative integer)"))
+}
+
+fn parse_threads_usize(raw: &str) -> Result<usize, String> {
+    match raw.parse::<usize>() {
+        Ok(n) if (1..=MAX_SCHEDULER_THREADS).contains(&n) => Ok(n),
+        _ => Err(format!(
+            "invalid --threads {raw} (expected positive integer in 1..={MAX_SCHEDULER_THREADS})"
+        )),
+    }
 }
 
 /// Parses a CLI `--arg <lit>` value (`42`, `-5`, `true`, `false`, `b"..."`,
@@ -2711,5 +2772,525 @@ proc write_ninety_nine(xs: List(Buf) / List(Buf), i: Int) -> 1 {
         ]);
         assert_eq!(wrong_arg.exit_code, 1, "{wrong_arg:?}");
         assert!(wrong_arg.stdout.contains("FAIL [E-CODEGEN-UNSUPPORTED]"));
+    }
+
+    #[test]
+    fn spec_013_parallel_threads_flag_validation_equivalence_and_host_diagnostics() {
+        use std::sync::{Arc, Mutex};
+
+        use laminar_core::Span;
+        use laminar_lpvm::{HostBuf, HostPurity, HostRegistry, SharedBytes};
+        use laminar_pipeline::{
+            render_diagnostics, DiagnosticFormat, ReactorSimError, E_SCHED_INVALID_THREADS,
+            MAX_SCHEDULER_THREADS,
+        };
+
+        let virtual_fs = BTreeMap::from([
+            (
+                "multicast_router.lam",
+                "\
+extern proc alloc_buf(seed: Int) -> Buf;
+extern proc append_int(b: Buf / Buf, x: Int) -> 1;
+extern proc freeze_buf(b: Buf) -> !Bytes;
+extern proc len_bytes(s: !Bytes) -> Int;
+
+reactor Framer {
+  output frame : !Bytes;
+  reaction emit stateless (
+    triggers: (startup),
+    effects:  (frame : OutShare(!Bytes))
+  ) -> 1 {
+    let b = alloc_buf(7);
+    append_int(~b, 42);
+    set(~frame, freeze_buf(b));
+  }
+}
+
+reactor SlowAux {
+  state ticks : Int = 0;
+  output aux_out : Int;
+  reaction work priority 1 (
+    state:    ticks : Int / Int,
+    triggers: (startup),
+    effects:  (aux_out : OutShare(Int))
+  ) -> 1 {
+    ~ticks := ticks + 1;
+    set(~aux_out, ticks);
+  }
+}
+
+reactor Hasher {
+  input  inp : !Bytes;
+  output out : Int;
+  reaction run stateless (
+    triggers: (p : inp),
+    effects:  (out : OutShare(Int))
+  ) -> 1 {
+    let n = len_bytes(p);
+    set(~out, n * 10);
+  }
+}
+
+reactor Metrics {
+  input  inp : !Bytes;
+  output out : Int;
+  reaction run stateless (
+    triggers: (p : inp),
+    effects:  (out : OutShare(Int))
+  ) -> 1 {
+    let n = len_bytes(p);
+    set(~out, n + 100);
+  }
+}
+
+reactor Aggregator {
+  state  total : Int = 0;
+  input  a     : Int;
+  input  b     : Int;
+  output sum   : Int;
+  reaction combine priority 1 (
+    state:    total : Int / Int,
+    triggers: (xa : a, xb : b),
+    effects:  (sum : OutShare(Int))
+  ) -> 1 {
+    let va = case xa { inl(_) => 0, inr(v) => v };
+    let vb = case xb { inl(_) => 0, inr(v) => v };
+    ~total := total + va + vb;
+    set(~sum, total);
+  }
+}
+
+reactor Router {
+  output sum : Int;
+  output aux : Int;
+  child framer  = Framer;
+  child slow    = SlowAux;
+  child hasher  = Hasher;
+  child metrics = Metrics;
+  child agg     = Aggregator;
+  connect framer.frame -> hasher.inp;
+  connect framer.frame -> metrics.inp;
+  connect hasher.out   -> agg.a;
+  connect metrics.out  -> agg.b;
+  connect agg.sum      -> sum;
+  connect slow.aux_out -> aux;
+}
+",
+            ),
+            (
+                "math.lam",
+                "\
+proc add_one(x: Int) -> Int {
+  x + 1
+}
+",
+            ),
+            (
+                "parallel_host_pipeline.lam",
+                "\
+extern proc alloc_buf(seed: Int) -> Buf;
+extern proc crc32_buf(b: Buf / Buf) -> Int
+  ensures 0 <= result && len(post(b)) == len(b);
+extern proc freeze_buf(b: Buf) -> !Bytes;
+extern proc score_bytes(pkt: !Bytes) -> Int
+  ensures 0 <= result;
+extern proc emit_summary(total: Int) -> 1;
+
+reactor LeftBranch {
+  output out : Int;
+  reaction run stateless (
+    triggers: (startup),
+    effects:  (out : OutShare(Int))
+  ) -> 1 {
+    let b = alloc_buf(17);
+    let c = crc32_buf(~b);
+    let _frozen = freeze_buf(b);
+    set(~out, c);
+  }
+}
+
+reactor RightBranch {
+  output out : Int;
+  reaction run stateless (
+    triggers: (startup),
+    effects:  (out : OutShare(Int))
+  ) -> 1 {
+    set(~out, score_bytes(b\"LAM\\x01\"));
+  }
+}
+
+reactor Sink {
+  state last : Int = 0;
+  input a    : Int;
+  input b    : Int;
+  output sum : Int;
+  reaction finish priority 1 (
+    state:    last : Int / Int,
+    triggers: (xa : a, xb : b),
+    effects:  (sum : OutShare(Int))
+  ) -> 1 {
+    let va = case xa { inl(_) => 0, inr(v) => v };
+    let vb = case xb { inl(_) => 0, inr(v) => v };
+    let total = va + vb;
+    emit_summary(total);
+    ~last := total;
+    set(~sum, total);
+  }
+}
+
+reactor Pipeline {
+  output sum : Int;
+  child left  = LeftBranch;
+  child right = RightBranch;
+  child sink  = Sink;
+  connect left.out  -> sink.a;
+  connect right.out -> sink.b;
+  connect sink.sum  -> sum;
+}
+",
+            ),
+            (
+                "effect_race.lam",
+                "\
+extern proc record_audit_seq(seq: Int) -> Int;
+
+reactor WorkerA {
+  state last : Int = 0;
+  reaction run priority 1 (
+    state:    last : Int / Int,
+    triggers: (startup)
+  ) -> 1 {
+    ~last := record_audit_seq(10);
+  }
+}
+
+reactor WorkerB {
+  state last : Int = 0;
+  reaction run priority 1 (
+    state:    last : Int / Int,
+    triggers: (startup)
+  ) -> 1 {
+    ~last := record_audit_seq(20);
+  }
+}
+
+reactor RacyPair {
+  child a = WorkerA;
+  child b = WorkerB;
+}
+",
+            ),
+        ]);
+
+        let load_v = |p: &str| {
+            virtual_fs
+                .get(p)
+                .map(|s| (*s).to_string())
+                .ok_or_else(|| format!("missing virtual file `{p}`"))
+        };
+
+        // 1. NEG-03 CLI `--threads` validation -> deterministic exit code `2` on `stderr`,
+        //    empty `stdout` in both text and json diagnostic modes.
+        let invalid_cases: &[(&[&str], &str)] = &[
+            (
+                &["run", "multicast_router.lam", "--reactor", "Router", "--threads", "0"],
+                "CLI ERROR: invalid --threads 0 (expected positive integer in 1..=256)\n",
+            ),
+            (
+                &["run", "multicast_router.lam", "--reactor", "Router", "--threads=0", "--diagnostics=json"],
+                "CLI ERROR: invalid --threads 0 (expected positive integer in 1..=256)\n",
+            ),
+            (
+                &["run", "multicast_router.lam", "--reactor", "Router", "--threads", "257"],
+                "CLI ERROR: invalid --threads 257 (expected positive integer in 1..=256)\n",
+            ),
+            (
+                &["run", "multicast_router.lam", "--reactor", "Router", "--threads", "512", "--diagnostics=text"],
+                "CLI ERROR: invalid --threads 512 (expected positive integer in 1..=256)\n",
+            ),
+            (
+                &["run", "multicast_router.lam", "--reactor", "Router", "--threads", "abc"],
+                "CLI ERROR: invalid --threads abc (expected positive integer in 1..=256)\n",
+            ),
+            (
+                &["run", "multicast_router.lam", "--reactor", "Router", "--threads", "-1", "--diagnostics=json"],
+                "CLI ERROR: invalid --threads -1 (expected positive integer in 1..=256)\n",
+            ),
+            (
+                &["run", "multicast_router.lam", "--reactor", "Router", "--threads"],
+                "CLI ERROR: missing thread count after --threads\n",
+            ),
+            (
+                &["run", "multicast_router.lam", "--reactor", "Router", "--threads="],
+                "CLI ERROR: missing thread count after --threads\n",
+            ),
+            (
+                &["run", "math.lam", "--entry", "add_one", "--arg", "41", "--threads", "2"],
+                "CLI ERROR: --threads is only valid with --reactor <Name>, not --entry <proc>\n",
+            ),
+            (
+                &["run", "math.lam", "--entry", "add_one", "--arg", "41", "--threads=2", "--diagnostics=json"],
+                "CLI ERROR: --threads is only valid with --reactor <Name>, not --entry <proc>\n",
+            ),
+            (
+                &["emit-c", "multicast_router.lam", "--reactor", "Router", "--threads", "2"],
+                "CLI ERROR: --threads is only valid with laminar run --reactor <Name>\n",
+            ),
+            (
+                &["emit-c", "multicast_router.lam", "--threads=2"],
+                "CLI ERROR: --threads is only valid with laminar run --reactor <Name>\n",
+            ),
+            (
+                &["check", "multicast_router.lam", "--threads", "2"],
+                "CLI ERROR: unknown option `--threads` for `laminar check`\n",
+            ),
+            (
+                &["verify", "multicast_router.lam", "--threads", "2"],
+                "CLI ERROR: unknown option `--threads` for `laminar verify`\n",
+            ),
+            (
+                &["emit-lpvm", "multicast_router.lam", "--threads", "2"],
+                "CLI ERROR: unknown option `--threads` for `laminar emit-lpvm`\n",
+            ),
+        ];
+
+        for &(args, expected_stderr) in invalid_cases {
+            let out = run_cli(args, load_v);
+            assert_eq!(out.exit_code, 2, "expected exit 2 for {args:?}, got {out:?}");
+            assert!(out.stdout.is_empty(), "expected empty stdout for {args:?}");
+            assert_eq!(
+                out.stderr, expected_stderr,
+                "unexpected stderr for {args:?}"
+            );
+        }
+
+        // Verify Rust API `ReactorSimError::InvalidThreadCount::to_diagnostic` renders `E-SCHED-INVALID-THREADS`
+        // in both text and JSON formats (`specs/013` §5.1 / `NEG-03`).
+        let invalid_err = ReactorSimError::InvalidThreadCount {
+            requested: 0,
+            max_supported: MAX_SCHEDULER_THREADS,
+        };
+        let invalid_diag = invalid_err
+            .to_diagnostic(Span::point("<reactor>", 1, 1))
+            .expect("InvalidThreadCount must produce diagnostic");
+        assert_eq!(invalid_diag.code, E_SCHED_INVALID_THREADS);
+        assert!(render_diagnostics(std::slice::from_ref(&invalid_diag), DiagnosticFormat::Text)
+            .starts_with("FAIL [E-SCHED-INVALID-THREADS]"));
+        assert!(render_diagnostics(&[invalid_diag], DiagnosticFormat::JsonLines)
+            .starts_with("{\"code\":\"E-SCHED-INVALID-THREADS\""));
+
+        // 2. POS-01: Diamond `!Bytes` multicast `Router` produces byte-identical stdout across
+        //    omitted default, `--threads 1`, `--threads=1`, `--threads 2`, `--threads=4`, `--threads 256`.
+        let expected_router_stdout = "\
+OK: Router completed 1 tag step(s) through (0, 0)
+  state slow.ticks = 1
+  state agg.total = 122
+  last output aux = Present(1)
+  last output sum = Present(122)
+  live_bufs = 0, leaked = 0
+";
+        for args in [
+            &["run", "multicast_router.lam", "--reactor", "Router", "--steps", "4"][..],
+            &["run", "multicast_router.lam", "--reactor", "Router", "--steps", "4", "--threads", "1"][..],
+            &["run", "multicast_router.lam", "--reactor", "Router", "--steps", "4", "--threads=1"][..],
+            &["run", "multicast_router.lam", "--reactor", "Router", "--steps", "4", "--threads", "2"][..],
+            &["run", "multicast_router.lam", "--reactor", "Router", "--steps", "4", "--threads=4"][..],
+            &["run", "multicast_router.lam", "--reactor", "Router", "--steps", "4", "--threads", "256"][..],
+        ] {
+            let out = run_cli(args, load_v);
+            assert_eq!(out.exit_code, 0, "failed for {args:?}: {out:?}");
+            assert!(out.stderr.is_empty());
+            assert_eq!(out.stdout, expected_router_stdout, "mismatch for {args:?}");
+        }
+
+        // 3. POS-03: Concurrent `Sync` `PureObserver`/`Pure` + single chained `EffectRoot` sink
+        //    via `run_cli_with_host` across `--threads 1`, `--threads 2`, `--threads 4`.
+        let emitted: Arc<Mutex<Vec<i64>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut sync_host = HostRegistry::new();
+        sync_host
+            .register_sync_buf_lens_to_int(
+                "crc32_buf",
+                HostPurity::PureObserver {
+                    carrier_in: 0,
+                    carrier_out: 1,
+                },
+                |_ctx, buf: &mut HostBuf<'_>| {
+                    let sum: i64 = buf.as_slice().iter().map(|&w| w.abs()).sum();
+                    Ok(sum)
+                },
+            )
+            .expect("register sync crc32_buf");
+        sync_host
+            .register_sync_shared_bytes_to_int(
+                "score_bytes",
+                HostPurity::Pure,
+                |_ctx, pkt: SharedBytes| Ok(pkt.len() as i64 * 10),
+            )
+            .expect("register sync score_bytes");
+        let emitted_cl = Arc::clone(&emitted);
+        sync_host
+            .register_sync_int_to_unit("emit_summary", move |_ctx, total: i64| {
+                emitted_cl.lock().expect("unpoisoned").push(total);
+                Ok(())
+            })
+            .expect("register sync emit_summary");
+
+        let mut prev_out: Option<String> = None;
+        for t in ["1", "2", "4"] {
+            let out = super::run_cli_with_host(
+                [
+                    "run",
+                    "parallel_host_pipeline.lam",
+                    "--reactor",
+                    "Pipeline",
+                    "--steps",
+                    "2",
+                    "--threads",
+                    t,
+                ],
+                load_v,
+                &mut sync_host,
+            );
+            assert_eq!(out.exit_code, 0, "threads={t}: {out:?}");
+            assert!(out.stderr.is_empty());
+            assert!(out.stdout.contains("state sink.last = 57"));
+            assert!(out.stdout.contains("last output sum = Present(57)"));
+            if let Some(prev) = &prev_out {
+                assert_eq!(&out.stdout, prev);
+            } else {
+                prev_out = Some(out.stdout);
+            }
+        }
+        assert_eq!(*emitted.lock().expect("unpoisoned"), vec![57, 57, 57]);
+
+        // 4. NEG-01 (`E-FFI-NOT-THREAD-SAFE`): `!Sync` local host callback works on `--threads 1`,
+        //    rejected before step `0` on `--threads 2` in both text and JSON modes (exit code `1`).
+        let mut local_host = HostRegistry::new();
+        local_host
+            .register_buf_lens_to_int("crc32_buf", |_ctx, buf: &mut HostBuf<'_>| {
+                Ok(buf.as_slice().iter().sum())
+            })
+            .expect("register local crc32_buf");
+        local_host
+            .register_sync_shared_bytes_to_int(
+                "score_bytes",
+                HostPurity::Pure,
+                |_ctx, pkt: SharedBytes| Ok(pkt.len() as i64 * 10),
+            )
+            .expect("register sync score_bytes");
+        local_host
+            .register_sync_int_to_unit("emit_summary", |_ctx, _total: i64| Ok(()))
+            .expect("register sync emit_summary");
+
+        let local_t1 = super::run_cli_with_host(
+            [
+                "run",
+                "parallel_host_pipeline.lam",
+                "--reactor",
+                "Pipeline",
+                "--threads",
+                "1",
+            ],
+            load_v,
+            &mut local_host,
+        );
+        assert_eq!(local_t1.exit_code, 0, "{local_t1:?}");
+
+        let local_t2_txt = super::run_cli_with_host(
+            [
+                "run",
+                "parallel_host_pipeline.lam",
+                "--reactor",
+                "Pipeline",
+                "--threads",
+                "2",
+            ],
+            load_v,
+            &mut local_host,
+        );
+        assert_eq!(local_t2_txt.exit_code, 1, "{local_t2_txt:?}");
+        assert!(local_t2_txt.stderr.is_empty());
+        assert!(local_t2_txt
+            .stdout
+            .starts_with("FAIL [E-FFI-NOT-THREAD-SAFE]"));
+
+        let local_t2_json = super::run_cli_with_host(
+            [
+                "run",
+                "parallel_host_pipeline.lam",
+                "--reactor",
+                "Pipeline",
+                "--threads",
+                "2",
+                "--diagnostics=json",
+            ],
+            load_v,
+            &mut local_host,
+        );
+        assert_eq!(local_t2_json.exit_code, 1, "{local_t2_json:?}");
+        assert!(local_t2_json.stderr.is_empty());
+        assert_eq!(local_t2_json.stdout.lines().count(), 1);
+        assert!(local_t2_json
+            .stdout
+            .starts_with("{\"code\":\"E-FFI-NOT-THREAD-SAFE\""));
+
+        // 5. NEG-02 (`E-FFI-PARALLEL-EFFECT-RACE`): incomparable reactions calling `EffectRoot`
+        //    succeed on `--threads 1`, fail before step `0` on `--threads 2` in text & JSON modes!
+        let mut racy_host = HostRegistry::new();
+        racy_host
+            .register_sync_int_to_int("record_audit_seq", HostPurity::EffectRoot, |_ctx, x| Ok(x))
+            .expect("register sync record_audit_seq");
+
+        let racy_t1 = super::run_cli_with_host(
+            [
+                "run",
+                "effect_race.lam",
+                "--reactor",
+                "RacyPair",
+                "--threads",
+                "1",
+            ],
+            load_v,
+            &mut racy_host,
+        );
+        assert_eq!(racy_t1.exit_code, 0, "{racy_t1:?}");
+
+        let racy_t2_txt = super::run_cli_with_host(
+            [
+                "run",
+                "effect_race.lam",
+                "--reactor",
+                "RacyPair",
+                "--threads",
+                "2",
+            ],
+            load_v,
+            &mut racy_host,
+        );
+        assert_eq!(racy_t2_txt.exit_code, 1, "{racy_t2_txt:?}");
+        assert!(racy_t2_txt.stderr.is_empty());
+        assert!(racy_t2_txt
+            .stdout
+            .starts_with("FAIL [E-FFI-PARALLEL-EFFECT-RACE]"));
+
+        let racy_t2_json = super::run_cli_with_host(
+            [
+                "run",
+                "effect_race.lam",
+                "--reactor",
+                "RacyPair",
+                "--threads",
+                "2",
+                "--diagnostics=json",
+            ],
+            load_v,
+            &mut racy_host,
+        );
+        assert_eq!(racy_t2_json.exit_code, 1, "{racy_t2_json:?}");
+        assert!(racy_t2_json.stderr.is_empty());
+        assert_eq!(racy_t2_json.stdout.lines().count(), 1);
+        assert!(racy_t2_json
+            .stdout
+            .starts_with("{\"code\":\"E-FFI-PARALLEL-EFFECT-RACE\""));
     }
 }

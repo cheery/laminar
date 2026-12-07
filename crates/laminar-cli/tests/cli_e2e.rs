@@ -832,3 +832,738 @@ proc unwrap_pkt(pkt: !Bytes) -> !Bytes {
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+const MULTICAST_ROUTER_POS01_SRC: &str = "\
+extern proc alloc_buf(seed: Int) -> Buf;
+extern proc append_int(b: Buf / Buf, x: Int) -> 1;
+extern proc freeze_buf(b: Buf) -> !Bytes;
+extern proc len_bytes(s: !Bytes) -> Int;
+
+reactor Framer {
+  output frame : !Bytes;
+  reaction emit stateless (
+    triggers: (startup),
+    effects:  (frame : OutShare(!Bytes))
+  ) -> 1 {
+    let b = alloc_buf(7);
+    append_int(~b, 42);
+    set(~frame, freeze_buf(b));
+  }
+}
+
+reactor SlowAux {
+  state ticks : Int = 0;
+  output aux_out : Int;
+  reaction work priority 1 (
+    state:    ticks : Int / Int,
+    triggers: (startup),
+    effects:  (aux_out : OutShare(Int))
+  ) -> 1 {
+    ~ticks := ticks + 1;
+    set(~aux_out, ticks);
+  }
+}
+
+reactor Hasher {
+  input  inp : !Bytes;
+  output out : Int;
+  reaction run stateless (
+    triggers: (p : inp),
+    effects:  (out : OutShare(Int))
+  ) -> 1 {
+    let n = len_bytes(p);
+    set(~out, n * 10);
+  }
+}
+
+reactor Metrics {
+  input  inp : !Bytes;
+  output out : Int;
+  reaction run stateless (
+    triggers: (p : inp),
+    effects:  (out : OutShare(Int))
+  ) -> 1 {
+    let n = len_bytes(p);
+    set(~out, n + 100);
+  }
+}
+
+reactor Aggregator {
+  state  total : Int = 0;
+  input  a     : Int;
+  input  b     : Int;
+  output sum   : Int;
+  reaction combine priority 1 (
+    state:    total : Int / Int,
+    triggers: (xa : a, xb : b),
+    effects:  (sum : OutShare(Int))
+  ) -> 1 {
+    let va = case xa { inl(_) => 0, inr(v) => v };
+    let vb = case xb { inl(_) => 0, inr(v) => v };
+    ~total := total + va + vb;
+    set(~sum, total);
+  }
+}
+
+reactor Router {
+  output sum : Int;
+  output aux : Int;
+  child framer  = Framer;
+  child slow    = SlowAux;
+  child hasher  = Hasher;
+  child metrics = Metrics;
+  child agg     = Aggregator;
+  connect framer.frame -> hasher.inp;
+  connect framer.frame -> metrics.inp;
+  connect hasher.out   -> agg.a;
+  connect metrics.out  -> agg.b;
+  connect agg.sum      -> sum;
+  connect slow.aux_out -> aux;
+}
+";
+
+const DUAL_LINEAR_PIPE_SRC: &str = "\
+extern proc alloc_buf(seed: Int) -> Buf;
+extern proc append_int(b: Buf / Buf, x: Int) -> 1;
+extern proc checksum_and_free(b: Buf) -> Int;
+
+reactor ProdA {
+  output pkt : Buf;
+
+  reaction emit stateless (
+    triggers: (startup),
+    effects:  (pkt : OutLin(Buf))
+  ) -> 1 {
+    let b = alloc_buf(10);
+    append_int(~b, 5);
+    send(~pkt, b);
+  }
+}
+
+reactor ProdB {
+  output pkt : Buf;
+
+  reaction emit stateless (
+    triggers: (startup),
+    effects:  (pkt : OutLin(Buf))
+  ) -> 1 {
+    let b = alloc_buf(20);
+    append_int(~b, 7);
+    send(~pkt, b);
+  }
+}
+
+reactor Consumer {
+  state  acc : Int = 0;
+  input  pkt : Buf;
+  output tot : Int;
+
+  reaction consume priority 1 (
+    state:    acc : Int / Int,
+    triggers: (b : pkt),
+    effects:  (tot : OutShare(Int))
+  ) -> 1 {
+    let s = checksum_and_free(b);
+    ~acc := acc + s;
+    set(~tot, acc);
+  }
+}
+
+reactor DualPipe {
+  output out_a : Int;
+  output out_b : Int;
+  child pa = ProdA;
+  child ca = Consumer;
+  child pb = ProdB;
+  child cb = Consumer;
+  connect pa.pkt -> ca.pkt;
+  connect pb.pkt -> cb.pkt;
+  connect ca.tot -> out_a;
+  connect cb.tot -> out_b;
+}
+";
+
+#[test]
+fn laminar_run_parallel_threads_equivalence_and_exit_code_2_e2e() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("laminar_parallel_e2e_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+    let bin = env!("CARGO_BIN_EXE_laminar");
+    let examples_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples")
+        .canonicalize()
+        .expect("resolve examples dir");
+
+    // 1. Curated multi-file package `examples/bytes_router/cmd/router.lam` (`PacketRouter`):
+    //    default, `--threads 1`, `--threads 2`, `--threads=4` produce byte-identical stdout!
+    let router_entry = examples_dir.join("bytes_router/cmd/router.lam");
+    let router_root = examples_dir.join("bytes_router");
+    let expected_pkg_router = "\
+OK: PacketRouter completed 2 tag step(s) through (1, 0)
+  state src.emitted = 2
+  state audit.auth_hits = 1
+  state s1.bytes_seen = 9
+  state s2.bytes_seen = 9
+  live_bufs = 0, leaked = 0
+";
+
+    let mut baseline_pkg: Option<String> = None;
+    for extra in [
+        &[][..],
+        &["--threads", "1"][..],
+        &["--threads", "2"][..],
+        &["--threads=4"][..],
+    ] {
+        let mut args = vec![
+            "run",
+            router_entry.to_str().unwrap(),
+            "--package-root",
+            router_root.to_str().unwrap(),
+            "--reactor",
+            "PacketRouter",
+            "--steps",
+            "5",
+        ];
+        args.extend_from_slice(extra);
+        let out = Command::new(bin)
+            .args(&args)
+            .output()
+            .expect("spawn bytes_router laminar run");
+        assert_eq!(out.status.code(), Some(0), "args={args:?}, out={out:?}");
+        assert!(out.stderr.is_empty(), "args={args:?}");
+        let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
+        assert_eq!(stdout, expected_pkg_router, "args={args:?}");
+        if let Some(base) = &baseline_pkg {
+            assert_eq!(&stdout, base);
+        } else {
+            baseline_pkg = Some(stdout);
+        }
+    }
+
+    // 2. Spec 013 `POS-01` diamond `!Bytes` multicast `Router` (`--threads 1`, `2`, `4`):
+    let multicast_path = tmp_dir.join("multicast_router.lam");
+    fs::write(&multicast_path, MULTICAST_ROUTER_POS01_SRC).expect("write multicast_router.lam");
+    let expected_pos01 = "\
+OK: Router completed 1 tag step(s) through (0, 0)
+  state slow.ticks = 1
+  state agg.total = 122
+  last output aux = Present(1)
+  last output sum = Present(122)
+  live_bufs = 0, leaked = 0
+";
+    for t in ["1", "2", "4"] {
+        let out = Command::new(bin)
+            .args([
+                "run",
+                multicast_path.to_str().unwrap(),
+                "--reactor",
+                "Router",
+                "--steps",
+                "4",
+                "--threads",
+                t,
+            ])
+            .output()
+            .expect("spawn POS-01 Router");
+        assert_eq!(out.status.code(), Some(0), "threads={t}: {out:?}");
+        assert!(out.stderr.is_empty());
+        assert_eq!(
+            String::from_utf8(out.stdout).expect("utf8 stdout"),
+            expected_pos01,
+            "threads={t}"
+        );
+    }
+
+    // 3. Parallel dual linear `Buf` pipelines (`DualPipe`, `specs/013` POS-02, `--threads 1`, `2`, `4`):
+    let dual_path = tmp_dir.join("dual_pipe.lam");
+    fs::write(&dual_path, DUAL_LINEAR_PIPE_SRC).expect("write dual_pipe.lam");
+    let mut dual_baseline: Option<String> = None;
+    for t in ["1", "2", "4"] {
+        let out = Command::new(bin)
+            .args([
+                "run",
+                dual_path.to_str().unwrap(),
+                "--reactor",
+                "DualPipe",
+                "--steps",
+                "4",
+                "--threads",
+                t,
+            ])
+            .output()
+            .expect("spawn DualPipe");
+        assert_eq!(out.status.code(), Some(0), "threads={t}: {out:?}");
+        assert!(out.stderr.is_empty());
+        let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
+        assert!(stdout.contains("OK: DualPipe completed 1 tag step(s) through (0, 0)"));
+        assert!(stdout.contains("state ca.acc = 15"));
+        assert!(stdout.contains("state cb.acc = 27"));
+        assert!(stdout.contains("last output out_a = Present(15)"));
+        assert!(stdout.contains("last output out_b = Present(27)"));
+        assert!(stdout.contains("live_bufs = 0, leaked = 0"));
+        if let Some(base) = &dual_baseline {
+            assert_eq!(&stdout, base, "threads={t} diverged from threads=1");
+        } else {
+            dual_baseline = Some(stdout);
+        }
+    }
+
+    // 4. Deterministic exit code `2` on invalid `--threads` in BOTH text and JSON diagnostic modes:
+    let multicast_str = multicast_path.to_str().unwrap();
+    let frame_path = tmp_dir.join("frame_codec.lam");
+    fs::write(&frame_path, FRAME_CODEC_SRC).expect("write frame_codec.lam");
+    let frame_str = frame_path.to_str().unwrap();
+
+    for diag_mode in ["--diagnostics=text", "--diagnostics=json"] {
+        let bad_cases: &[(&[&str], &str)] = &[
+            (
+                &["run", multicast_str, "--reactor", "Router", "--threads", "0", diag_mode],
+                "CLI ERROR: invalid --threads 0 (expected positive integer in 1..=256)\n",
+            ),
+            (
+                &["run", multicast_str, "--reactor", "Router", "--threads=0", diag_mode],
+                "CLI ERROR: invalid --threads 0 (expected positive integer in 1..=256)\n",
+            ),
+            (
+                &["run", multicast_str, "--reactor", "Router", "--threads", "257", diag_mode],
+                "CLI ERROR: invalid --threads 257 (expected positive integer in 1..=256)\n",
+            ),
+            (
+                &["run", multicast_str, "--reactor", "Router", "--threads", "abc", diag_mode],
+                "CLI ERROR: invalid --threads abc (expected positive integer in 1..=256)\n",
+            ),
+            (
+                &["run", multicast_str, "--reactor", "Router", "--threads", "-2", diag_mode],
+                "CLI ERROR: invalid --threads -2 (expected positive integer in 1..=256)\n",
+            ),
+            (
+                &["run", multicast_str, "--reactor", "Router", diag_mode, "--threads"],
+                "CLI ERROR: missing thread count after --threads\n",
+            ),
+            (
+                &["run", multicast_str, "--reactor", "Router", "--threads=", diag_mode],
+                "CLI ERROR: missing thread count after --threads\n",
+            ),
+            (
+                &[
+                    "run",
+                    frame_str,
+                    "--entry",
+                    "build_and_verify_frame",
+                    "--arg",
+                    "41",
+                    "--threads",
+                    "2",
+                    diag_mode,
+                ],
+                "CLI ERROR: --threads is only valid with --reactor <Name>, not --entry <proc>\n",
+            ),
+            (
+                &["emit-c", multicast_str, "--reactor", "Router", "--threads", "2", diag_mode],
+                "CLI ERROR: --threads is only valid with laminar run --reactor <Name>\n",
+            ),
+            (
+                &["check", multicast_str, "--threads", "2", diag_mode],
+                "CLI ERROR: unknown option `--threads` for `laminar check`\n",
+            ),
+            (
+                &["verify", multicast_str, "--threads", "2", diag_mode],
+                "CLI ERROR: unknown option `--threads` for `laminar verify`\n",
+            ),
+            (
+                &["emit-lpvm", multicast_str, "--threads", "2", diag_mode],
+                "CLI ERROR: unknown option `--threads` for `laminar emit-lpvm`\n",
+            ),
+        ];
+
+        for &(args, expected_err) in bad_cases {
+            let out = Command::new(bin)
+                .args(args)
+                .output()
+                .expect("spawn invalid --threads");
+            assert_eq!(out.status.code(), Some(2), "expected exit 2 for {args:?}");
+            assert!(
+                out.stdout.is_empty(),
+                "expected empty stdout for {args:?}, got {}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            assert_eq!(
+                String::from_utf8(out.stderr).expect("utf8 stderr"),
+                expected_err,
+                "unexpected stderr for {args:?}"
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+const EPOCH_FRAME_COUNTER_2500_SRC: &str = "\
+extern proc alloc_buf(seed: Int) -> Buf;
+extern proc append_bytes(b: Buf / Buf, s: !Bytes) -> 1;
+extern proc freeze_buf(b: Buf) -> !Bytes;
+extern proc slice_bytes(s: !Bytes, off: Int, n: Int) -> !Bytes;
+extern proc eq_bytes(a: !Bytes, b: !Bytes) -> Bool;
+extern proc get_byte(s: !Bytes, idx: Int) -> Int;
+
+reactor FrameCounterDaemon {
+  state ticks : Int = 0;
+  output last_tag_byte : Int;
+  logical action tick : 1 [min_delay: 1, min_spacing: 0, policy: Defer];
+
+  reaction boot priority 1 (
+    triggers: (startup),
+    actions:  (tick : ActCap(1))
+  ) -> 1 {
+    schedule(~tick, 0);
+  }
+
+  reaction on_tick priority 2 (
+    state:    ticks : Int / Int,
+    triggers: (tick),
+    effects:  (last_tag_byte : OutShare(Int)),
+    actions:  (tick : ActCap(1))
+  ) -> 1 {
+    let b = alloc_buf(ticks);
+    append_bytes(~b, b\"LAM\\x01\");
+    let pkt = freeze_buf(b);
+    let hdr = slice_bytes(pkt, 1, 4);
+    if eq_bytes(hdr, b\"LAM\\x01\") {
+      set(~last_tag_byte, get_byte(pkt, 0));
+    } else {
+      set(~last_tag_byte, 0);
+    }
+    if ticks < 2498 {
+      ~ticks := ticks + 1;
+      schedule(~tick, 0);
+    } else {
+      if ticks < 2499 {
+        ~ticks := ticks + 1;
+      } else {
+        ()
+      }
+    }
+  }
+}
+";
+
+const EPOCH_PIPELINE_RELAY_2000_SRC: &str = "\
+extern proc alloc_buf(seed: Int) -> Buf;
+extern proc append_bytes(b: Buf / Buf, s: !Bytes) -> 1;
+extern proc freeze_buf(b: Buf) -> !Bytes;
+extern proc len_bytes(s: !Bytes) -> Int;
+extern proc slice_bytes(s: !Bytes, off: Int, n: Int) -> !Bytes;
+extern proc eq_bytes(a: !Bytes, b: !Bytes) -> Bool;
+extern proc get_byte(s: !Bytes, idx: Int) -> Int;
+
+reactor PipelineRelay {
+  state cached : Int * (!Bytes * !Bytes);
+  output out_hdr : !Bytes;
+  logical action pipe : !Bytes [min_delay: 1, min_spacing: 0, policy: Defer];
+
+  reaction boot priority 1 (
+    state:    cached : 1 / (Int * (!Bytes * !Bytes)),
+    triggers: (startup),
+    actions:  (pipe : ActCap(!Bytes))
+  ) -> 1 {
+    ~cached := (0, (b\"\", b\"\"));
+    let b0 = alloc_buf(65);
+    append_bytes(~b0, b\"HDR0PAY\");
+    let f0 = freeze_buf(b0);
+    schedule(~pipe, 0, f0);
+  }
+
+  reaction relay priority 2 (
+    state:    cached : (Int * (!Bytes * !Bytes)) / (Int * (!Bytes * !Bytes)),
+    triggers: (pkt : pipe),
+    effects:  (out_hdr : OutShare(!Bytes)),
+    actions:  (pipe : ActCap(!Bytes))
+  ) -> 1 {
+    let (step_cnt, _old_pair) = cached;
+    if len_bytes(pkt) >= 8 {
+      let hdr = slice_bytes(pkt, 0, 4);
+      let tail = slice_bytes(pkt, 4, 4);
+      let nil = slice_bytes(pkt, 0, 0);
+      let _ = eq_bytes(nil, b\"\");
+      set(~out_hdr, hdr);
+      let e = alloc_buf(1);
+      append_bytes(~e, b\"TMP\");
+      let tmp = freeze_buf(e);
+      let _ = len_bytes(tmp);
+      if step_cnt < 1998 {
+        ~cached := (step_cnt + 1, (hdr, tail));
+        let next_b = alloc_buf(get_byte(hdr, 0));
+        append_bytes(~next_b, b\"HDR1PAY\");
+        let next_pkt = freeze_buf(next_b);
+        schedule(~pipe, 0, next_pkt);
+      } else {
+        if step_cnt < 1999 {
+          ~cached := (step_cnt + 1, (hdr, tail));
+        } else {
+          ~cached := (step_cnt, (hdr, tail));
+        }
+      }
+    } else {
+      ~cached := (step_cnt, (b\"\", b\"\"));
+    }
+  }
+}
+";
+
+#[derive(Debug)]
+struct ParsedEpochStats {
+    sweeps: u64,
+    live_slabs: usize,
+    peak_slabs: usize,
+    live_words: usize,
+    peak_words: usize,
+    live_bytes: usize,
+    peak_bytes: usize,
+    total_alloc: u64,
+    total_freed: u64,
+}
+
+fn parse_epoch_stats_line(stderr: &str) -> ParsedEpochStats {
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "expected exactly 1 LAMINAR EPOCH STATS line on stderr, got:\n{stderr}"
+    );
+    let body = lines[0]
+        .strip_prefix("LAMINAR EPOCH STATS: ")
+        .unwrap_or_else(|| panic!("unexpected epoch stats prefix: {}", lines[0]));
+
+    let mut kv = std::collections::BTreeMap::new();
+    for tok in body.split_whitespace() {
+        let (k, v) = tok
+            .split_once('=')
+            .unwrap_or_else(|| panic!("malformed epoch stats token `{tok}` in `{body}`"));
+        kv.insert(k, v);
+    }
+
+    let get_u64 = |k: &str| -> u64 {
+        kv.get(k)
+            .unwrap_or_else(|| panic!("missing `{k}` in `{body}`"))
+            .parse::<u64>()
+            .unwrap_or_else(|e| panic!("bad u64 for `{k}`: {e}"))
+    };
+    let get_usize = |k: &str| -> usize {
+        kv.get(k)
+            .unwrap_or_else(|| panic!("missing `{k}` in `{body}`"))
+            .parse::<usize>()
+            .unwrap_or_else(|e| panic!("bad usize for `{k}`: {e}"))
+    };
+
+    ParsedEpochStats {
+        sweeps: get_u64("sweeps"),
+        live_slabs: get_usize("live_slabs"),
+        peak_slabs: get_usize("peak_slabs"),
+        live_words: get_usize("live_words"),
+        peak_words: get_usize("peak_words"),
+        live_bytes: get_usize("live_bytes"),
+        peak_bytes: get_usize("peak_bytes"),
+        total_alloc: get_u64("total_alloc"),
+        total_freed: get_u64("total_freed"),
+    }
+}
+
+fn compile_c99_binary(dir: &std::path::Path, name: &str, c_src: &str) -> std::path::PathBuf {
+    let sub = dir.join(name);
+    fs::create_dir_all(&sub).expect("create c99 build subdir");
+    let c_path = sub.join("main.c");
+    let out_bin = sub.join("prog");
+    fs::write(&c_path, c_src).expect("write c99 source");
+
+    let cc_out = Command::new("cc")
+        .args([
+            "-std=c99",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pedantic",
+            "-O2",
+        ])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&out_bin)
+        .output()
+        .expect("invoke cc");
+    assert!(
+        cc_out.status.success(),
+        "cc failed for `{name}`:\nstderr:\n{}\n--- C99 ---\n{c_src}",
+        String::from_utf8_lossy(&cc_out.stderr),
+    );
+    out_bin
+}
+
+#[test]
+fn laminar_emit_c_multi_thousand_step_epoch_reclamation_bounded_heap_e2e() {
+    let tmp_dir = std::env::temp_dir().join(format!("laminar_epoch_e2e_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+    let bin = env!("CARGO_BIN_EXE_laminar");
+
+    // 1. `FrameCounterDaemon` (`2500` superdense tag steps, `specs/014` POS-01):
+    //    ephemeral dynamic `!Bytes` frames allocated & swept every tag step.
+    let counter_path = tmp_dir.join("frame_counter_daemon.lam");
+    fs::write(&counter_path, EPOCH_FRAME_COUNTER_2500_SRC)
+        .expect("write frame_counter_daemon.lam");
+
+    let counter_run = Command::new(bin)
+        .args([
+            "run",
+            counter_path.to_str().unwrap(),
+            "--reactor",
+            "FrameCounterDaemon",
+            "--steps",
+            "2500",
+            "--strict-i64",
+        ])
+        .output()
+        .expect("run FrameCounterDaemon");
+    assert_eq!(counter_run.status.code(), Some(0), "{counter_run:?}");
+    assert!(counter_run.stderr.is_empty());
+    let counter_run_out = String::from_utf8(counter_run.stdout).expect("utf8 stdout");
+    assert!(counter_run_out.contains("OK: FrameCounterDaemon completed 2500 tag step(s) through (2499, 0)"));
+    assert!(counter_run_out.contains("state ticks = 2499"));
+    assert!(counter_run_out.contains("live_bufs = 0, leaked = 0"));
+
+    let counter_emit = Command::new(bin)
+        .args([
+            "emit-c",
+            counter_path.to_str().unwrap(),
+            "--reactor",
+            "FrameCounterDaemon",
+            "--steps",
+            "2500",
+            "--strict-i64",
+        ])
+        .output()
+        .expect("emit-c FrameCounterDaemon");
+    assert_eq!(counter_emit.status.code(), Some(0), "{counter_emit:?}");
+    assert!(counter_emit.stderr.is_empty());
+    let counter_c_src = String::from_utf8(counter_emit.stdout).expect("utf8 c99");
+    let counter_bin = compile_c99_binary(&tmp_dir, "frame_counter_2500", &counter_c_src);
+
+    // Default native execution (without `LAMINAR_TRACE_EPOCHS`):
+    // byte-for-byte identical `stdout` to `laminar run` with empty `stderr`!
+    let counter_default = Command::new(&counter_bin)
+        .env_remove("LAMINAR_TRACE_EPOCHS")
+        .output()
+        .expect("run FrameCounterDaemon native default");
+    assert_eq!(counter_default.status.code(), Some(0));
+    assert!(counter_default.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(counter_default.stdout).expect("utf8 stdout"),
+        counter_run_out
+    );
+
+    // Traced native execution (`LAMINAR_TRACE_EPOCHS=1`):
+    // identical `stdout`, bounded O(1) `live_slabs`/`peak_slabs`/`live_bytes`/`peak_bytes`,
+    // and linear `total_freed == 2499` across 2500 tags!
+    let counter_traced = Command::new(&counter_bin)
+        .env("LAMINAR_TRACE_EPOCHS", "1")
+        .output()
+        .expect("run FrameCounterDaemon native traced");
+    assert_eq!(counter_traced.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(counter_traced.stdout).expect("utf8 stdout"),
+        counter_run_out
+    );
+    let counter_stats =
+        parse_epoch_stats_line(&String::from_utf8(counter_traced.stderr).expect("utf8 stderr"));
+    assert_eq!(counter_stats.sweeps, 2500);
+    assert_eq!(counter_stats.live_slabs, 0);
+    assert_eq!(counter_stats.peak_slabs, 1);
+    assert_eq!(counter_stats.live_words, 0);
+    assert_eq!(counter_stats.peak_words, 5);
+    assert_eq!(counter_stats.live_bytes, 0);
+    assert_eq!(counter_stats.peak_bytes, 64);
+    assert_eq!(counter_stats.total_alloc, 2499);
+    assert_eq!(counter_stats.total_freed, 2499);
+
+    // 2. `PipelineRelay` (`2000` superdense tag steps, `specs/014` POS-02):
+    //    persistent nested composite `Int * (!Bytes * !Bytes)` state, queued `Q_E` `!Bytes`
+    //    payloads, sub-slices, empty slices, and retained final root output `!Bytes`.
+    let relay_path = tmp_dir.join("pipeline_relay.lam");
+    fs::write(&relay_path, EPOCH_PIPELINE_RELAY_2000_SRC).expect("write pipeline_relay.lam");
+
+    let relay_run = Command::new(bin)
+        .args([
+            "run",
+            relay_path.to_str().unwrap(),
+            "--reactor",
+            "PipelineRelay",
+            "--steps",
+            "2000",
+            "--strict-i64",
+        ])
+        .output()
+        .expect("run PipelineRelay");
+    assert_eq!(relay_run.status.code(), Some(0), "{relay_run:?}");
+    assert!(relay_run.stderr.is_empty());
+    let relay_run_out = String::from_utf8(relay_run.stdout).expect("utf8 stdout");
+    assert!(relay_run_out.contains("OK: PipelineRelay completed 2000 tag step(s) through (1999, 0)"));
+    assert!(relay_run_out.contains("state cached = (1999, (b\"AHDR\", b\"1PAY\"))"));
+    assert!(relay_run_out.contains("last output out_hdr = Present(b\"AHDR\")"));
+    assert!(relay_run_out.contains("live_bufs = 0, leaked = 0"));
+
+    let relay_emit = Command::new(bin)
+        .args([
+            "emit-c",
+            relay_path.to_str().unwrap(),
+            "--reactor",
+            "PipelineRelay",
+            "--steps",
+            "2000",
+            "--strict-i64",
+        ])
+        .output()
+        .expect("emit-c PipelineRelay");
+    assert_eq!(relay_emit.status.code(), Some(0), "{relay_emit:?}");
+    assert!(relay_emit.stderr.is_empty());
+    let relay_c_src = String::from_utf8(relay_emit.stdout).expect("utf8 c99");
+    let relay_bin = compile_c99_binary(&tmp_dir, "pipeline_relay_2000", &relay_c_src);
+
+    let relay_default = Command::new(&relay_bin)
+        .env_remove("LAMINAR_TRACE_EPOCHS")
+        .output()
+        .expect("run PipelineRelay native default");
+    assert_eq!(relay_default.status.code(), Some(0));
+    assert!(relay_default.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(relay_default.stdout).expect("utf8 stdout"),
+        relay_run_out
+    );
+
+    let relay_traced = Command::new(&relay_bin)
+        .env("LAMINAR_TRACE_EPOCHS", "1")
+        .output()
+        .expect("run PipelineRelay native traced");
+    assert_eq!(relay_traced.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(relay_traced.stdout).expect("utf8 stdout"),
+        relay_run_out
+    );
+    let relay_stats =
+        parse_epoch_stats_line(&String::from_utf8(relay_traced.stderr).expect("utf8 stderr"));
+    assert_eq!(relay_stats.sweeps, 2000);
+    assert_eq!(relay_stats.live_slabs, 1);
+    assert_eq!(relay_stats.peak_slabs, 4);
+    assert_eq!(relay_stats.live_words, 8);
+    assert_eq!(relay_stats.peak_words, 28);
+    assert_eq!(relay_stats.live_bytes, 64);
+    assert_eq!(relay_stats.peak_bytes, 224);
+    assert_eq!(relay_stats.total_alloc, 3998);
+    assert_eq!(relay_stats.total_freed, 3997);
+    assert_eq!(
+        relay_stats.total_alloc - relay_stats.total_freed,
+        relay_stats.live_slabs as u64
+    );
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}

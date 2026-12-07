@@ -12,14 +12,6 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Ready
 
-### C-041: Specify surface named `struct` & `enum` ADTs elaborated onto unboxed `Tensor`/`Sum`
-- **depends_on**: `C-040`
-- **owns**: `specs/015-surface-adts.md`
-- **effort**: `deep`
-- **because**: Domain records and tagged protocol variants currently desugar manually into anonymous binary tuples (`A * B`) and sums (`A + B`); specifying named `struct`/`enum` syntax, linearity/unrestrictedness rules, exhaustive `match` lowering, and module-import/linking elaboration directly onto existing `LPVM_L` `Tensor`/`Sum` representations ensures zero kernel growth (`DEC-004`, `docs/roadmap.md` Bridge 4).
-- **postcondition**: Specification 015 conforms to `G06` (all 5 canonical sections), formalizing `LL(1)` `struct`/`enum` declarations, construction, field/destructuring access, exhaustive `match` lowering onto unboxed `Tensor`/`Sum` (`specs/012-c99-codegen.md` §2.2), linear vs `!`-unrestricted ADT rules, module-import visibility (`specs/005-module-imports.md`), zero changes to `crates/laminar-lpvm/` and `crates/laminar-verify/`, and worked `POS-01`..`04` & `NEG-01`..`04` repair diagnostics.
-- **verify**: `./gate && ./gate --self-test`
-
 ### C-044: Implement named `struct`/`enum` parser, type/linearity elaboration, and exhaustive `match` lowering in `crates/laminar-syntax/`
 - **depends_on**: `C-041`
 - **owns**: `crates/laminar-syntax/`
@@ -54,6 +46,7 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Done
 
+- `C-041`: Specify Stage-1 surface named `struct`/`enum` ADTs, `LL(1)` syntax, linear vs unrestricted `!`-peeling rules, exhaustive `match` lowering onto unboxed `Tensor`/`Sum` with zero kernel growth, module visibility, and 15 `E-ADT-*` diagnostics in `specs/015-surface-adts.md` (`2026-12-07`).
 - `C-042`: Specify pure builtins `wrapping_{add,sub,mul}_i64` (`uint64_t` branch-free C99 lowering, `--strict-i64` safe), `compact_bytes(s: !Bytes) -> !Bytes` (`BytesView::compact`, `lam_bytes_compact`, `E-FFI-BUILTIN-SHADOW`), and mutual-TCO Tarjan SCC tagged `switch` trampolines (`O(1)` C stack depth) in `specs/016-wrapping-compact-tco.md` (`2026-12-07`).
 - `C-043`: Build closed-loop agent repair benchmark corpus (`benchmarks/`, 15 broken/gold `.lam` pairs spanning `E-FLOW-*`, `E-REACTOR-*`, `E-VERIFY-*`, `E-FFI-*`, and `E-CODEGEN-*`) and automated text/JSONL diagnostic & C99/1-2-4-thread gold-repair harness in `crates/laminar-cli/tests/repair_benchmarks.rs` (`6/6` benchmark tests; `222/222` workspace tests, `2026-12-07`).
 - `C-040`: Wire `laminar run --threads <N>` (`1..=256`, deterministic exit code `2` on invalid values/subcommands, Stage-5.5 parallel host diagnostics, `1/2/4`-worker byte-identical stdout) and multi-thousand-step `laminar emit-c --strict-i64` bounded-heap `LAMINAR_TRACE_EPOCHS` e2e checks into `crates/laminar-cli/src/lib.rs` and `crates/laminar-cli/tests/cli_e2e.rs` (`7/7` unit + `4/4` binary e2e + `6/6` gallery; `216/216` workspace tests, `2026-12-07`).

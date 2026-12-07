@@ -12,14 +12,6 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Ready
 
-### C-048: Specify POSIX/C99 `pthread` parallel reactor worker pool and deterministic slab free-list recycling
-- **depends_on**: `C-047`
-- **owns**: `specs/017-c99-parallel-and-slab-pools.md`
-- **effort**: `deep`
-- **because**: Native ISO C99 reactors currently execute single-threaded and return reclaimed `!Bytes` slabs directly to libc `free()`; specifying how `specs/013-parallel-reactor-scheduler.md`'s stratified 64-bit `i_anc` mask scheduler maps onto POSIX/C99 `pthread` worker pools (`OQ-013-3`) with thread-local frozen slab lists (`OQ-014-2`) and deterministic fixed-size slab free-list recycling (`OQ-014-3`) locks concurrency, epoch-reclamation, and CLI contracts before codegen work (`DEC-004`, `docs/roadmap.md` Bridges 1 & 2).
-- **postcondition**: Specification 017 conforms to `G06` (all 5 canonical sections), formalizing (1) POSIX/C99 `pthread` multi-worker reactor lowering over stratified 64-bit `γ_N` chain masks (`M_pending(< L) & anc_mask_strict == 0`, quiescent-barrier splicing of thread-local frozen slab lists into `lam_rt_frozen_head`, deterministic lowest-`topo_rank` fault selection, and `emit-c --threads <N>` semantics), (2) opt-in deterministic fixed-size slab free-list recycling (`--slab-pool`) beneath `lam_alloc_buf_*` / `lam_rt_epoch_reclaim` preserving `lam_rt_epoch_stats_t` and zero GC/refcounting on linear types, and (3) worked `POS-01`..`04` & `NEG-01`..`04` repair diagnostics.
-- **verify**: `./gate && ./gate --self-test`
-
 ### C-049: Specify pure bitwise/shift/rotate `i64` builtins, monitored C99 FFI wrappers, and OS host drivers
 - **depends_on**: `C-047`
 - **owns**: `specs/018-bitwise-and-monitored-c99-ffi.md`
@@ -78,6 +70,7 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Done
 
+- `C-048`: Specify POSIX/C99 `pthread` parallel reactor worker pool over stratified 64-bit `γ_N` chain masks (`emit-c --threads <N>`, thread-local frozen slab splicing, lowest-`topo_rank` fault selection) and opt-in deterministic fixed-size slab free-list recycling (`--slab-pool`) in `specs/017-c99-parallel-and-slab-pools.md` (`2026-12-07`).
 - `C-047`: Add Horizon-6 runnable `.lam` showcase examples (`examples/protocol_adts.lam`, `examples/wrapping_hash_kernel.lam`, `examples/compact_header_cache.lam`, `examples/mutual_tco_fsm.lam`, `examples/README.md`) and CLI/C99 `--strict-i64` differential e2e checks (`10/10` gallery + `6/6` `cli_e2e` + `6/6` `repair_benchmarks` + `7/7` CLI unit; `255/255` workspace tests, `2026-12-07`).
 - `C-044`: Implement Stage-1 named `struct`/`enum` lexer, `LL(1)` parser (`allow_struct_lit`, `~u.field`, `..`), multi-file `TopDeclKind::{Struct, Enum}` linking, nominal type/linearity elaboration (`!`-peeling, `G_adt` DFS, unit-safe `Tensor`/right-associated `Sum`, all 15 `E-ADT-*` codes), `eval_const_state_init`, and exhaustive `match` lowering in `crates/laminar-syntax/` (`18/18` unit + `13/13` `adt_surface` integration tests, `2026-12-07`).
 - `C-046`: Implement branch-free `uint64_t` C99 lowering for `wrapping_{add,sub,mul}_i64`, direct `lam_bytes_compact` lowering for `compact_bytes`, and Tarjan SCC tagged `switch` mutual-TCO trampolines (`O(1)` C stack depth, coexisting with self-TCO `while (1)`) in `crates/laminar-codegen/` with `cc -std=c99 -Wall -Wextra -Werror -pedantic -O2` oracle tests (`10/10` unit + `24/24` oracle tests, `2026-12-07`).

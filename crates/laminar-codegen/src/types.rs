@@ -349,9 +349,36 @@ pub fn type_contains_bytes(ty: &PlainType) -> bool {
     }
 }
 
+/// Returns `true` iff values of `ty` may carry a linear capability ID (`Buf`, `Handle`,
+/// `ClosedReceipt`) requiring lane-ID remapping at quiescent parallel barriers
+/// (`specs/017-c99-parallel-and-slab-pools.md` §2.5).
+pub fn type_contains_linear_id(ty: &PlainType) -> bool {
+    match classify_type(ty) {
+        Some(CTypeKind::Buf | CTypeKind::Handle | CTypeKind::Receipt) => true,
+        Some(CTypeKind::Tensor(a, b)) => {
+            type_contains_linear_id(&a) || type_contains_linear_id(&b)
+        }
+        Some(CTypeKind::Sum(SumLayout::BothUnit)) => false,
+        Some(CTypeKind::Sum(SumLayout::LeftUnit(b))) => type_contains_linear_id(&b),
+        Some(CTypeKind::Sum(SumLayout::RightUnit(a))) => type_contains_linear_id(&a),
+        Some(CTypeKind::Sum(SumLayout::General(a, b))) => {
+            type_contains_linear_id(&a) || type_contains_linear_id(&b)
+        }
+        Some(CTypeKind::List(elem)) | Some(CTypeKind::Zip(elem)) => {
+            type_contains_linear_id(&elem)
+        }
+        Some(CTypeKind::Int | CTypeKind::Bool | CTypeKind::Bytes) | None => false,
+    }
+}
+
 /// Returns the C99 `lam_mark_<slug>` helper name for tag-epoch `!Bytes` root marking.
 pub fn mark_fn_name(ty: &PlainType) -> String {
     format!("lam_mark_{}", type_slug(ty))
+}
+
+/// Returns the C99 `lam_remap_ids_<slug>` helper name for parallel lane-ID canonicalization.
+pub fn remap_ids_fn_name(ty: &PlainType) -> String {
+    format!("lam_remap_ids_{}", type_slug(ty))
 }
 
 /// Returns the C99 `lam_fmt_<slug>` helper name for harness formatting.
@@ -623,22 +650,161 @@ impl TypeRegistry {
         }
     }
 
+    /// Emits `static inline void lam_remap_ids_<slug>(<cty> *v, const lam_id_remap_t *m)`
+    /// lane-ID canonicalization helpers in topological post-order when `effective_workers >= 2`
+    /// (`specs/017-c99-parallel-and-slab-pools.md` §2.5).
+    pub fn emit_remap_id_helpers(&self, out: &mut String) {
+        if self.ordered_all_types.is_empty() {
+            return;
+        }
+        out.push_str(
+            "/* Parallel tag-barrier lane-ID canonicalization helpers (topological post-order) */\n",
+        );
+        for ty in &self.ordered_all_types {
+            emit_remap_id_helper(ty, out);
+        }
+    }
+
     /// Emits `static inline` value formatters, leak-free destructors, and capability counters
     /// in post-order for standalone `EntryMode::{ProcEntry, ReactorSteps}` drivers.
     pub fn emit_harness_type_helpers(&self, out: &mut String, include_counters: bool) {
+        self.emit_harness_type_helpers_with_options(out, include_counters, false);
+    }
+
+    /// Emits `static inline` value formatters, leak-free destructors (pool-aware when
+    /// `slab_pool` is `true`), and capability counters in post-order.
+    pub fn emit_harness_type_helpers_with_options(
+        &self,
+        out: &mut String,
+        include_counters: bool,
+        slab_pool: bool,
+    ) {
         if self.ordered_all_types.is_empty() {
             return;
         }
         out.push_str("/* Harness formatting & zero-leak teardown helpers */\n");
         for ty in &self.ordered_all_types {
             emit_fmt_helper(ty, out);
-            emit_drop_helper(ty, out);
+            emit_drop_helper(ty, slab_pool, out);
             if include_counters {
                 emit_count_linear_helper(ty, out);
                 emit_count_bufs_helper(ty, out);
             }
         }
     }
+}
+
+fn emit_remap_id_helper(ty: &PlainType, out: &mut String) {
+    let fname = remap_ids_fn_name(ty);
+    let cty = c_type_name(ty);
+    let _ = writeln!(
+        out,
+        "static inline void {fname}({cty} *v, const lam_id_remap_t *m) {{"
+    );
+    if !type_contains_linear_id(ty) {
+        let _ = writeln!(out, "    (void)v;");
+        let _ = writeln!(out, "    (void)m;");
+        let _ = writeln!(out, "}}\n");
+        return;
+    }
+    match classify_type(ty) {
+        Some(CTypeKind::Buf | CTypeKind::Handle) => {
+            let _ = writeln!(out, "    v->id = lam_id_remap_lookup(m, v->id);");
+        }
+        Some(CTypeKind::Receipt) => {
+            let _ = writeln!(out, "    v->id = lam_id_remap_lookup(m, v->id);");
+            let _ = writeln!(
+                out,
+                "    v->handle_id = lam_id_remap_lookup(m, v->handle_id);"
+            );
+        }
+        Some(CTypeKind::Tensor(a, b)) => {
+            if type_contains_linear_id(&a) {
+                let _ = writeln!(out, "    {}(&v->fst, m);", remap_ids_fn_name(&a));
+            }
+            if type_contains_linear_id(&b) {
+                let _ = writeln!(out, "    {}(&v->snd, m);", remap_ids_fn_name(&b));
+            }
+        }
+        Some(CTypeKind::Sum(layout)) => match layout {
+            SumLayout::BothUnit => {
+                let _ = writeln!(out, "    (void)v;");
+                let _ = writeln!(out, "    (void)m;");
+            }
+            SumLayout::LeftUnit(b) => {
+                let _ = writeln!(out, "    if (v->tag != INT64_C(0)) {{");
+                let _ = writeln!(out, "        {}(&v->inr, m);", remap_ids_fn_name(&b));
+                let _ = writeln!(out, "    }}");
+            }
+            SumLayout::RightUnit(a) => {
+                let _ = writeln!(out, "    if (v->tag == INT64_C(0)) {{");
+                let _ = writeln!(out, "        {}(&v->inl, m);", remap_ids_fn_name(&a));
+                let _ = writeln!(out, "    }}");
+            }
+            SumLayout::General(a, b) => {
+                let has_a = type_contains_linear_id(&a);
+                let has_b = type_contains_linear_id(&b);
+                match (has_a, has_b) {
+                    (true, true) => {
+                        let _ = writeln!(out, "    if (v->tag == INT64_C(0)) {{");
+                        let _ = writeln!(out, "        {}(&v->u.inl, m);", remap_ids_fn_name(&a));
+                        let _ = writeln!(out, "    }} else {{");
+                        let _ = writeln!(out, "        {}(&v->u.inr, m);", remap_ids_fn_name(&b));
+                        let _ = writeln!(out, "    }}");
+                    }
+                    (true, false) => {
+                        let _ = writeln!(out, "    if (v->tag == INT64_C(0)) {{");
+                        let _ = writeln!(out, "        {}(&v->u.inl, m);", remap_ids_fn_name(&a));
+                        let _ = writeln!(out, "    }}");
+                    }
+                    (false, true) => {
+                        let _ = writeln!(out, "    if (v->tag != INT64_C(0)) {{");
+                        let _ = writeln!(out, "        {}(&v->u.inr, m);", remap_ids_fn_name(&b));
+                        let _ = writeln!(out, "    }}");
+                    }
+                    (false, false) => {
+                        let _ = writeln!(out, "    (void)v;");
+                        let _ = writeln!(out, "    (void)m;");
+                    }
+                }
+            }
+        },
+        Some(CTypeKind::List(elem)) => {
+            let elem_slug = list_elem_slug(&elem);
+            let _ = writeln!(
+                out,
+                "    for (lam_list_{elem_slug}_t cur = *v; cur != NULL; cur = cur->tail) {{"
+            );
+            let _ = writeln!(out, "        {}(&cur->head, m);", remap_ids_fn_name(&elem));
+            let _ = writeln!(out, "    }}");
+        }
+        Some(CTypeKind::Zip(elem)) => {
+            let elem_slug = list_elem_slug(&elem);
+            let list_ty = list_type_of(&elem);
+            let _ = writeln!(out, "    lam_zip_{elem_slug}_t cur = *v;");
+            let _ = writeln!(out, "    while (cur != NULL) {{");
+            let _ = writeln!(out, "        if (cur->tag == INT64_C(0)) {{");
+            let _ = writeln!(
+                out,
+                "            {}(&cur->u.tail, m);",
+                remap_ids_fn_name(&list_ty)
+            );
+            let _ = writeln!(out, "            break;");
+            let _ = writeln!(out, "        }}");
+            let _ = writeln!(
+                out,
+                "        {}(&cur->u.next.head, m);",
+                remap_ids_fn_name(&elem)
+            );
+            let _ = writeln!(out, "        cur = cur->u.next.rest;");
+            let _ = writeln!(out, "    }}");
+        }
+        _ => {
+            let _ = writeln!(out, "    (void)v;");
+            let _ = writeln!(out, "    (void)m;");
+        }
+    }
+    let _ = writeln!(out, "}}\n");
 }
 
 fn emit_mark_helper(ty: &PlainType, out: &mut String) {
@@ -841,7 +1007,7 @@ fn emit_fmt_helper(ty: &PlainType, out: &mut String) {
     let _ = writeln!(out, "}}\n");
 }
 
-fn emit_drop_helper(ty: &PlainType, out: &mut String) {
+fn emit_drop_helper(ty: &PlainType, slab_pool: bool, out: &mut String) {
     let fname = drop_fn_name(ty);
     let cty = c_type_name(ty);
     let _ = writeln!(out, "static inline void {fname}({cty} v) {{");
@@ -850,7 +1016,14 @@ fn emit_drop_helper(ty: &PlainType, out: &mut String) {
             let _ = writeln!(out, "    (void)v;");
         }
         Some(CTypeKind::Buf) => {
-            let _ = writeln!(out, "    free(v.data);");
+            if slab_pool {
+                let _ = writeln!(
+                    out,
+                    "    lam_pool_free_words(lam_rt_active_pool(), v.data, (v.cap > 0) ? (size_t)v.cap : 0);"
+                );
+            } else {
+                let _ = writeln!(out, "    free(v.data);");
+            }
         }
         Some(CTypeKind::Tensor(a, b)) => {
             let _ = writeln!(out, "    {}(v.fst);", drop_fn_name(&a));
@@ -1134,7 +1307,8 @@ mod tests {
     use laminar_core::{ParamType, PlainType, RetType, Span};
 
     use super::{
-        c_type_name, list_type_of, type_contains_bytes, type_slug, validate_type, TypeRegistry,
+        c_type_name, list_type_of, type_contains_bytes, type_contains_linear_id, type_slug,
+        validate_type, TypeRegistry,
     };
     use crate::E_CODEGEN_UNSUPPORTED;
 
@@ -1332,5 +1506,61 @@ mod tests {
         assert!(c.contains("lam_mark_Sum_Int_Bytes(lam_ty_Sum_Int_Bytes_t v) {\n    if (v.tag != INT64_C(0)) {\n        lam_mark_Bytes(v.u.inr);\n    }\n}"));
         assert!(c.contains("lam_mark_Sum_Bytes_Bytes(lam_ty_Sum_Bytes_Bytes_t v) {\n    if (v.tag == INT64_C(0)) {\n        lam_mark_Bytes(v.u.inl);\n    } else {\n        lam_mark_Bytes(v.u.inr);\n    }\n}"));
         assert!(c.contains("lam_mark_Tensor_Int_Bytes(lam_ty_Tensor_Int_Bytes_t v) {\n    lam_mark_Bytes(v.snd);\n}"));
+    }
+
+    #[test]
+    fn type_contains_linear_id_and_emit_remap_id_helpers() {
+        let bytes = PlainType::shared(PlainType::resource("Bytes"));
+        let buf = PlainType::resource("Buf");
+        let handle = PlainType::resource("Handle");
+        let receipt = PlainType::resource("ClosedReceipt");
+
+        assert!(!type_contains_linear_id(&PlainType::int()));
+        assert!(!type_contains_linear_id(&PlainType::bool_ty()));
+        assert!(!type_contains_linear_id(&bytes));
+        assert!(!type_contains_linear_id(&list_type_of(&bytes)));
+        assert!(!type_contains_linear_id(&PlainType::sum(
+            PlainType::unit(),
+            PlainType::unit()
+        )));
+
+        assert!(type_contains_linear_id(&buf));
+        assert!(type_contains_linear_id(&handle));
+        assert!(type_contains_linear_id(&receipt));
+        assert!(type_contains_linear_id(&PlainType::tensor(
+            PlainType::int(),
+            buf.clone()
+        )));
+        assert!(type_contains_linear_id(&PlainType::sum(
+            PlainType::unit(),
+            buf.clone()
+        )));
+        assert!(type_contains_linear_id(&list_type_of(&buf)));
+        assert!(type_contains_linear_id(&PlainType::resource("Zip(Buf)")));
+
+        let mut reg = TypeRegistry::new();
+        reg.register(&list_type_of(&bytes));
+        reg.register(&PlainType::resource("Zip(Buf)"));
+        reg.register(&receipt);
+        reg.register(&PlainType::sum(PlainType::unit(), buf.clone()));
+        reg.register(&PlainType::sum(handle, PlainType::int()));
+        reg.register(&PlainType::tensor(PlainType::int(), buf));
+
+        let mut c = String::new();
+        reg.emit_remap_id_helpers(&mut c);
+
+        // Non-ID types elide to `(void)v; (void)m;`.
+        assert!(c.contains(
+            "static inline void lam_remap_ids_List_Bytes(lam_list_Bytes_t *v, const lam_id_remap_t *m) {\n    (void)v;\n    (void)m;\n}"
+        ));
+        // Buf, Handle, ClosedReceipt remap IDs.
+        assert!(c.contains("v->id = lam_id_remap_lookup(m, v->id);"));
+        assert!(c.contains("v->handle_id = lam_id_remap_lookup(m, v->handle_id);"));
+        // List and Zip use iterative loops (zero recursion).
+        assert!(c.contains("for (lam_list_Buf_t cur = *v; cur != NULL; cur = cur->tail)"));
+        assert!(c.contains("lam_zip_Buf_t cur = *v;\n    while (cur != NULL)"));
+        // Sums guard active fields on v->tag.
+        assert!(c.contains("if (v->tag != INT64_C(0)) {\n        lam_remap_ids_Buf(&v->inr, m);\n    }"));
+        assert!(c.contains("if (v->tag == INT64_C(0)) {\n        lam_remap_ids_Handle(&v->u.inl, m);\n    }"));
     }
 }

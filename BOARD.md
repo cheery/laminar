@@ -12,14 +12,6 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Ready
 
-### C-053: Implement C99 `pthread` parallel reactor worker pool and deterministic slab free-list recycling
-- **depends_on**: `C-048`
-- **owns**: `crates/laminar-codegen/`
-- **effort**: `deep`
-- **because**: Realizing `C-048` ports Laminar's stratified 64-bit `i_anc` parallel reactor scheduler (`OQ-013-3`) onto POSIX/C99 `pthread` worker pools with thread-local frozen slab lists (`OQ-014-2`) and layers deterministic fixed-size slab free-list recycling (`OQ-014-3`) beneath `lam_alloc_buf_*` / `lam_rt_epoch_reclaim` for multi-core, jitter-free native daemons (`docs/roadmap.md` Bridges 1 & 2).
-- **postcondition**: `crates/laminar-codegen/` emits strictly conforming POSIX/C99 `pthread` parallel reactor worker pools over 64-bit `γ_N` chain masks with quiescent-barrier thread-local slab splicing and opt-in fixed-size slab free-list recycling per `C-048`, verified with `cc -std=c99 -Wall -Wextra -Werror -pedantic -O2 -pthread` differential oracle tests proving `1`-vs-`N` byte-identical outputs, bounded `O(1)` live slabs, and zero post-warmup allocator churn with zero clippy warnings.
-- **verify**: `cargo test --offline -p laminar-codegen`
-
 ### C-054: Implement UB-free C99 bitwise/shift/rotate lowering, `lam_monitored_ext_*` wrappers, and OS driver headers
 - **depends_on**: `C-049`, `C-053`
 - **owns**: `crates/laminar-codegen/`
@@ -38,6 +30,7 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Done
 
+- `C-053`: Implement POSIX/C99 `pthread` parallel reactor worker pool over stratified 64-bit `γ_N` chain masks (`W > 64` modulo-64 scaling, zero-pthread `effective_workers <= 1` fallback, worker-local `lam_freeze_buf` + quiescent canonical splicing, `earliest_fault_rank` traps) and deterministic 11-class slab free-list recycling (`--slab-pool`, `LAMINAR_TRACE_EPOCHS` pool telemetry) in `crates/laminar-codegen/` plus 6-line `crates/laminar-cli/src/lib.rs` Wave-Staging compat bridge (`13` unit + `24` `codegen_oracle` + `7` `parallel_and_slab_pool_oracle` = `44/44` codegen tests, `2026-12-07`).
 - `C-051`: Implement Stage-1 monomorphized generic/parametric `struct`/`enum` ADTs (`O(n)` `matching_rparen` parser, `ModuleResolver` shadowing & `extern proc` α-equivalence, acyclic `G_adt` DFS + `MonoKey` memoized monomorphization with `MAX_MONO_{DEPTH,INSTANCES,LAYOUT_NODES}` caps, compositional `!`-peeling, and 4 new `E-ADT-*` diagnostics) in `crates/laminar-syntax/` (`18` unit + `13` `adt_surface` + `8` `generic_adts` = `39/39` syntax tests, `2026-12-07`).
 - `C-052`: Fix `BUG-012` (`OQ-015-5` linear-sum `DCE-LinSumUnpack` preservation in `crates/laminar-verify/src/dce.rs`), implement 6 pure bitwise/shift/rotate `i64` builtins (`bitand_i64`, `bitor_i64`, `bitxor_i64`, `shl_i64`, `lshr_i64`, `rotr_i64`, `Oct_≠` folding, `--strict-i64` safe, `E-FFI-BUILTIN-SHADOW`), and add `#![forbid(unsafe_code)]` pure-`std` `ClockDriver`/`TimerDriver`/`LoopbackSocketDriver` OS host drivers (`23/23` lpvm + `46/46` verify + `32/32` pipeline tests, `2026-12-07`).
 - `C-049`: Specify pure UB-free bitwise/shift/rotate `i64` builtins (`shift & 63`, `Oct_≠` folding, `--strict-i64` safe), optional Layer-2/Layer-3 `lam_monitored_ext_*` C99 contract wrappers (`--monitored-ffi`, portable `lam_i65_t` math), and pure-`std` Rust/C99 clock/timer/loopback-socket host drivers in `specs/018-bitwise-and-monitored-c99-ffi.md` (`2026-12-07`).

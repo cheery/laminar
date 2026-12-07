@@ -1007,6 +1007,7 @@ fn build_reactor_harness_spec(
         scheduled_actions,
         root_inputs,
         root_outputs,
+        parallel_plan: None,
     })
 }
 
@@ -1029,6 +1030,7 @@ fn execute_emit_c(
             let codegen_opts = CodegenOptions {
                 overflow_safe: artifact.overflow_safe,
                 entry_mode: EntryMode::Library,
+                ..CodegenOptions::default()
             };
             match emit_c_module(&artifact.lpvm, &externs, &codegen_opts) {
                 Ok(c_src) => CliOutcome::ok(c_src),
@@ -1088,6 +1090,7 @@ fn execute_emit_c(
                     entry: resolved_entry,
                     args: c_args,
                 },
+                ..CodegenOptions::default()
             };
             match emit_c_module(&artifact.lpvm, &externs, &codegen_opts) {
                 Ok(c_src) => CliOutcome::ok(c_src),
@@ -1123,6 +1126,7 @@ fn execute_emit_c(
                     scheduled_actions: Vec::new(),
                     root_inputs: Vec::new(),
                     root_outputs: Vec::new(),
+                    parallel_plan: None,
                 };
                 let codegen_opts = CodegenOptions {
                     overflow_safe: artifact.overflow_safe,
@@ -1131,6 +1135,7 @@ fn execute_emit_c(
                         steps,
                         harness: Box::new(missing_harness),
                     },
+                    ..CodegenOptions::default()
                 };
                 return match emit_c_module(&artifact.lpvm, &externs, &codegen_opts) {
                     Ok(c_src) => CliOutcome::ok(c_src),
@@ -1174,6 +1179,7 @@ fn execute_emit_c(
                     steps,
                     harness: Box::new(harness),
                 },
+                ..CodegenOptions::default()
             };
             match emit_c_module(&artifact.lpvm, &externs, &codegen_opts) {
                 Ok(c_src) => CliOutcome::ok(c_src),

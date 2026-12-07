@@ -13,12 +13,80 @@ use crate::types::{
     validate_maybe_unit_type, validate_type, CTypeKind, SumLayout, TypeRegistry,
     UNSUPPORTED_BLIND_SPOT,
 };
+use crate::parallel::{
+    emit_parallel_reactor_steps_main, validate_parallel_reactor_harness, ParallelReactorEmitCtx,
+};
 use crate::{
-    CInitVal, CSpacingPolicy, EntryMode, LifecycleCallSpec, ReactorHarnessSpec,
-    E_CODEGEN_ENTRY_NOT_FOUND, E_CODEGEN_UNSUPPORTED,
+    CInitVal, CSpacingPolicy, CodegenExtern, CodegenOptions, EntryMode, LifecycleCallSpec,
+    ReactorHarnessSpec, E_CODEGEN_ENTRY_NOT_FOUND, E_CODEGEN_UNSUPPORTED,
+    E_SCHED_INVALID_THREADS, MAX_CODEGEN_THREADS,
 };
 
-const ENTRY_NOT_FOUND_BLIND_SPOT: &str = "Checks procedure/reactor symbol presence in the Stage-5 module, not host linker symbol availability for `extern proc`s.";
+pub(crate) const ENTRY_NOT_FOUND_BLIND_SPOT: &str = "Checks procedure/reactor symbol presence in the Stage-5 module, not host linker symbol availability for `extern proc`s.";
+const INVALID_THREADS_BLIND_SPOT: &str = "Validates worker count bounds only; does not benchmark whether `n` exceeds physical CPU core count.";
+
+/// Validates `opts` (`threads`, `entry_mode`, and Stage-5.5 parallel host checks when
+/// `opts.threads >= 2`) against `module` and `externs`.
+pub fn validate_entry_mode_with_opts(
+    module: &LpvmModule,
+    externs: &[CodegenExtern],
+    opts: &CodegenOptions,
+) -> Result<(), Vec<Diagnostic>> {
+    let default_span = module
+        .procs
+        .first()
+        .map(|p| Span::point(p.span.file.clone(), 1, 1))
+        .unwrap_or_else(|| Span::point("<module>", 1, 1));
+
+    if opts.threads == 0 || opts.threads > MAX_CODEGEN_THREADS {
+        return Err(vec![Diagnostic::new(
+            E_SCHED_INVALID_THREADS,
+            default_span,
+            format!(
+                "Requested parallel worker count `{}` is outside the valid range `1..={MAX_CODEGEN_THREADS}`.",
+                opts.threads
+            ),
+        )
+        .with_repair(
+            "Pass a worker thread count in `1..=256` to `CodegenOptions::with_threads(n)` (use `1` for single-threaded ISO C99 with zero `pthread` symbols).",
+        )
+        .with_blind_spot(INVALID_THREADS_BLIND_SPOT)]);
+    }
+
+    if opts.threads >= 2 {
+        match &opts.entry_mode {
+            EntryMode::Library | EntryMode::ProcEntry { .. } => {
+                return Err(vec![Diagnostic::new(
+                    E_CODEGEN_UNSUPPORTED,
+                    default_span,
+                    format!(
+                        "Multi-threaded C99 `pthread` emission (`threads = {}`) requires `EntryMode::ReactorSteps` with a populated `CParallelReactorPlan`.",
+                        opts.threads
+                    ),
+                )
+                .with_repairs([
+                    "Pass `--reactor <Name>` (populating `ReactorHarnessSpec::parallel_plan` from `CompiledArtifact::parallel_plan`)",
+                    "emit single-threaded ISO C99 with `--threads 1`",
+                ])
+                .with_blind_spot(UNSUPPORTED_BLIND_SPOT)]);
+            }
+            EntryMode::ReactorSteps {
+                reactor, harness, ..
+            } => {
+                return validate_parallel_reactor_harness(
+                    module,
+                    externs,
+                    reactor,
+                    harness,
+                    opts,
+                    &default_span,
+                );
+            }
+        }
+    }
+
+    validate_entry_mode(module, &opts.entry_mode)
+}
 
 /// Validates `entry_mode` against `module`, returning `E-CODEGEN-ENTRY-NOT-FOUND` or
 /// `E-CODEGEN-UNSUPPORTED` diagnostics on failure.
@@ -175,159 +243,7 @@ fn validate_reactor_harness(
         .with_blind_spot(ENTRY_NOT_FOUND_BLIND_SPOT)]);
     };
 
-    for lc in harness
-        .constructive_startups
-        .iter()
-        .chain(harness.destructive_shutdowns.iter())
-    {
-        if !module.procs.iter().any(|p| p.name == lc.proc_name) {
-            diags.push(
-                Diagnostic::new(
-                    E_CODEGEN_ENTRY_NOT_FOUND,
-                    step_proc.span.clone(),
-                    format!(
-                        "Reactor `{reactor}` lifecycle procedure `{}` was not found in compiled module `{}`.",
-                        lc.proc_name, default_span.file
-                    ),
-                )
-                .with_repairs([
-                    "Ensure all synthesized `_lifecycle_{startup,shutdown}_*` procedures are present in the Stage-5 module",
-                    "omit `--reactor` to emit library C99 (`EntryMode::Library`)",
-                ])
-                .with_blind_spot(ENTRY_NOT_FOUND_BLIND_SPOT),
-            );
-        }
-        if let Some(slot_idx) = lc.state_slot {
-            if slot_idx >= harness.state_slots.len() {
-                diags.push(
-                    Diagnostic::new(
-                        E_CODEGEN_UNSUPPORTED,
-                        step_proc.span.clone(),
-                        format!(
-                            "Reactor `{reactor}` lifecycle procedure `{}` references out-of-bounds state slot `{slot_idx}` (`state_slots.len() == {}`).",
-                            lc.proc_name,
-                            harness.state_slots.len()
-                        ),
-                    )
-                    .with_repairs([
-                        "Build `ReactorHarnessSpec` from a verified `StepTagAbi`",
-                        "ensure every `LifecycleCallSpec::state_slot` is `< state_slots.len()`",
-                    ])
-                    .with_blind_spot(UNSUPPORTED_BLIND_SPOT),
-                );
-            }
-        } else if lc.takes_state_in || lc.produces_state_out {
-            diags.push(
-                Diagnostic::new(
-                    E_CODEGEN_UNSUPPORTED,
-                    step_proc.span.clone(),
-                    format!(
-                        "Reactor `{reactor}` lifecycle procedure `{}` requires a `state_slot` when `takes_state_in` or `produces_state_out` is true.",
-                        lc.proc_name
-                    ),
-                )
-                .with_repairs([
-                    "Build `ReactorHarnessSpec` from a verified `StepTagAbi`",
-                    "set `LifecycleCallSpec::state_slot` to a valid index in `0..state_slots.len()`",
-                ])
-                .with_blind_spot(UNSUPPORTED_BLIND_SPOT),
-            );
-        }
-        for &sched_idx in &lc.scheduled_action_indices {
-            if sched_idx >= harness.scheduled_actions.len() {
-                diags.push(
-                    Diagnostic::new(
-                        E_CODEGEN_UNSUPPORTED,
-                        step_proc.span.clone(),
-                        format!(
-                            "Reactor `{reactor}` lifecycle procedure `{}` references out-of-bounds scheduled action index `{sched_idx}` (`scheduled_actions.len() == {}`).",
-                            lc.proc_name,
-                            harness.scheduled_actions.len()
-                        ),
-                    )
-                    .with_repairs([
-                        "Build `ReactorHarnessSpec` from a verified `StepTagAbi`",
-                        "ensure every `scheduled_action_indices` entry is `< scheduled_actions.len()`",
-                    ])
-                    .with_blind_spot(UNSUPPORTED_BLIND_SPOT),
-                );
-            }
-        }
-        for &(_, opt_root) in &lc.effect_out_types {
-            if let Some(root_idx) = opt_root {
-                if root_idx >= harness.root_outputs.len() {
-                    diags.push(
-                        Diagnostic::new(
-                            E_CODEGEN_UNSUPPORTED,
-                            step_proc.span.clone(),
-                            format!(
-                                "Reactor `{reactor}` lifecycle procedure `{}` references out-of-bounds root output index `{root_idx}` (`root_outputs.len() == {}`).",
-                                lc.proc_name,
-                                harness.root_outputs.len()
-                            ),
-                        )
-                        .with_repairs([
-                            "Build `ReactorHarnessSpec` from a verified `StepTagAbi`",
-                            "ensure every `effect_out_types` root output index is `< root_outputs.len()`",
-                        ])
-                        .with_blind_spot(UNSUPPORTED_BLIND_SPOT),
-                    );
-                }
-            }
-        }
-    }
-
-    for slot in &harness.state_slots {
-        let ctx = format!("Reactor `{reactor}` state `{}`", slot.qualified_name);
-        if let Err(d) = validate_type(&slot.ty, &ctx, &step_proc.span) {
-            diags.push(*d);
-            continue;
-        }
-        if !slot.constructed_at_startup {
-            if let Some(init) = &slot.initial {
-                if let Err(d) = validate_init_val(init, &slot.ty, &ctx, &step_proc.span) {
-                    diags.push(*d);
-                }
-            } else if default_init_for_type(&slot.ty).is_none() {
-                diags.push(
-                    Diagnostic::new(
-                        E_CODEGEN_UNSUPPORTED,
-                        step_proc.span.clone(),
-                        format!(
-                            "{ctx} of type `{}` has no initial value and is not constructed at `startup`.",
-                            slot.ty
-                        ),
-                    )
-                    .with_repairs([
-                        "Provide an initial literal value in `ReactorStateSlotSpec::initial`",
-                        "initialize linear state inside a constructive `1 / S` `startup` reaction",
-                    ])
-                    .with_blind_spot(UNSUPPORTED_BLIND_SPOT),
-                );
-            }
-        }
-    }
-
-    for act in harness
-        .triggered_actions
-        .iter()
-        .chain(harness.scheduled_actions.iter())
-    {
-        let ctx = format!("Reactor `{reactor}` action `{}`", act.qualified_name);
-        if let Err(d) = validate_maybe_unit_type(&act.payload_ty, &ctx, &step_proc.span) {
-            diags.push(*d);
-        }
-    }
-    for port in harness
-        .root_inputs
-        .iter()
-        .chain(harness.root_outputs.iter())
-    {
-        let ctx = format!("Reactor `{reactor}` port `{}`", port.name);
-        if let Err(d) = validate_maybe_unit_type(&port.ty, &ctx, &step_proc.span) {
-            diags.push(*d);
-        }
-    }
+    validate_reactor_common_specs(module, reactor, harness, &step_proc.span, default_span, &mut diags);
 
     let expected_in = harness.state_slots.len()
         + usize::from(harness.uses_startup_trig)
@@ -364,7 +280,170 @@ fn validate_reactor_harness(
     }
 }
 
-fn default_init_for_type(ty: &PlainType) -> Option<CInitVal> {
+pub(crate) fn validate_reactor_common_specs(
+    module: &LpvmModule,
+    reactor: &str,
+    harness: &ReactorHarnessSpec,
+    span: &Span,
+    default_span: &Span,
+    diags: &mut Vec<Diagnostic>,
+) {
+    for lc in harness
+        .constructive_startups
+        .iter()
+        .chain(harness.destructive_shutdowns.iter())
+    {
+        if !module.procs.iter().any(|p| p.name == lc.proc_name) {
+            diags.push(
+                Diagnostic::new(
+                    E_CODEGEN_ENTRY_NOT_FOUND,
+                    span.clone(),
+                    format!(
+                        "Reactor `{reactor}` lifecycle procedure `{}` was not found in compiled module `{}`.",
+                        lc.proc_name, default_span.file
+                    ),
+                )
+                .with_repairs([
+                    "Ensure all synthesized `_lifecycle_{startup,shutdown}_*` procedures are present in the Stage-5 module",
+                    "omit `--reactor` to emit library C99 (`EntryMode::Library`)",
+                ])
+                .with_blind_spot(ENTRY_NOT_FOUND_BLIND_SPOT),
+            );
+        }
+        if let Some(slot_idx) = lc.state_slot {
+            if slot_idx >= harness.state_slots.len() {
+                diags.push(
+                    Diagnostic::new(
+                        E_CODEGEN_UNSUPPORTED,
+                        span.clone(),
+                        format!(
+                            "Reactor `{reactor}` lifecycle procedure `{}` references out-of-bounds state slot `{slot_idx}` (`state_slots.len() == {}`).",
+                            lc.proc_name,
+                            harness.state_slots.len()
+                        ),
+                    )
+                    .with_repairs([
+                        "Build `ReactorHarnessSpec` from a verified `StepTagAbi`",
+                        "ensure every `LifecycleCallSpec::state_slot` is `< state_slots.len()`",
+                    ])
+                    .with_blind_spot(UNSUPPORTED_BLIND_SPOT),
+                );
+            }
+        } else if lc.takes_state_in || lc.produces_state_out {
+            diags.push(
+                Diagnostic::new(
+                    E_CODEGEN_UNSUPPORTED,
+                    span.clone(),
+                    format!(
+                        "Reactor `{reactor}` lifecycle procedure `{}` requires a `state_slot` when `takes_state_in` or `produces_state_out` is true.",
+                        lc.proc_name
+                    ),
+                )
+                .with_repairs([
+                    "Build `ReactorHarnessSpec` from a verified `StepTagAbi`",
+                    "set `LifecycleCallSpec::state_slot` to a valid index in `0..state_slots.len()`",
+                ])
+                .with_blind_spot(UNSUPPORTED_BLIND_SPOT),
+            );
+        }
+        for &sched_idx in &lc.scheduled_action_indices {
+            if sched_idx >= harness.scheduled_actions.len() {
+                diags.push(
+                    Diagnostic::new(
+                        E_CODEGEN_UNSUPPORTED,
+                        span.clone(),
+                        format!(
+                            "Reactor `{reactor}` lifecycle procedure `{}` references out-of-bounds scheduled action index `{sched_idx}` (`scheduled_actions.len() == {}`).",
+                            lc.proc_name,
+                            harness.scheduled_actions.len()
+                        ),
+                    )
+                    .with_repairs([
+                        "Build `ReactorHarnessSpec` from a verified `StepTagAbi`",
+                        "ensure every `scheduled_action_indices` entry is `< scheduled_actions.len()`",
+                    ])
+                    .with_blind_spot(UNSUPPORTED_BLIND_SPOT),
+                );
+            }
+        }
+        for &(_, opt_root) in &lc.effect_out_types {
+            if let Some(root_idx) = opt_root {
+                if root_idx >= harness.root_outputs.len() {
+                    diags.push(
+                        Diagnostic::new(
+                            E_CODEGEN_UNSUPPORTED,
+                            span.clone(),
+                            format!(
+                                "Reactor `{reactor}` lifecycle procedure `{}` references out-of-bounds root output index `{root_idx}` (`root_outputs.len() == {}`).",
+                                lc.proc_name,
+                                harness.root_outputs.len()
+                            ),
+                        )
+                        .with_repairs([
+                            "Build `ReactorHarnessSpec` from a verified `StepTagAbi`",
+                            "ensure every `effect_out_types` root output index is `< root_outputs.len()`",
+                        ])
+                        .with_blind_spot(UNSUPPORTED_BLIND_SPOT),
+                    );
+                }
+            }
+        }
+    }
+
+    for slot in &harness.state_slots {
+        let ctx = format!("Reactor `{reactor}` state `{}`", slot.qualified_name);
+        if let Err(d) = validate_type(&slot.ty, &ctx, span) {
+            diags.push(*d);
+            continue;
+        }
+        if !slot.constructed_at_startup {
+            if let Some(init) = &slot.initial {
+                if let Err(d) = validate_init_val(init, &slot.ty, &ctx, span) {
+                    diags.push(*d);
+                }
+            } else if default_init_for_type(&slot.ty).is_none() {
+                diags.push(
+                    Diagnostic::new(
+                        E_CODEGEN_UNSUPPORTED,
+                        span.clone(),
+                        format!(
+                            "{ctx} of type `{}` has no initial value and is not constructed at `startup`.",
+                            slot.ty
+                        ),
+                    )
+                    .with_repairs([
+                        "Provide an initial literal value in `ReactorStateSlotSpec::initial`",
+                        "initialize linear state inside a constructive `1 / S` `startup` reaction",
+                    ])
+                    .with_blind_spot(UNSUPPORTED_BLIND_SPOT),
+                );
+            }
+        }
+    }
+
+    for act in harness
+        .triggered_actions
+        .iter()
+        .chain(harness.scheduled_actions.iter())
+    {
+        let ctx = format!("Reactor `{reactor}` action `{}`", act.qualified_name);
+        if let Err(d) = validate_maybe_unit_type(&act.payload_ty, &ctx, span) {
+            diags.push(*d);
+        }
+    }
+    for port in harness
+        .root_inputs
+        .iter()
+        .chain(harness.root_outputs.iter())
+    {
+        let ctx = format!("Reactor `{reactor}` port `{}`", port.name);
+        if let Err(d) = validate_maybe_unit_type(&port.ty, &ctx, span) {
+            diags.push(*d);
+        }
+    }
+}
+
+pub(crate) fn default_init_for_type(ty: &PlainType) -> Option<CInitVal> {
     match classify_type(ty) {
         Some(CTypeKind::Int) => Some(CInitVal::Int(0)),
         Some(CTypeKind::Bool) => Some(CInitVal::Bool(false)),
@@ -456,6 +535,17 @@ pub fn collect_entry_types_and_literals(
     type_reg: &mut TypeRegistry,
     bytes_pool: &mut BytesLiteralPool,
 ) {
+    collect_entry_types_and_literals_with_opts(entry_mode, 1, type_reg, bytes_pool);
+}
+
+/// Registers types and interns static byte literals required by `entry_mode`, including
+/// internal canonical port types from `CParallelReactorPlan` when `threads >= 2`.
+pub fn collect_entry_types_and_literals_with_opts(
+    entry_mode: &EntryMode,
+    threads: usize,
+    type_reg: &mut TypeRegistry,
+    bytes_pool: &mut BytesLiteralPool,
+) {
     match entry_mode {
         EntryMode::Library => {}
         EntryMode::ProcEntry { args, .. } => {
@@ -503,11 +593,18 @@ pub fn collect_entry_types_and_literals(
                     type_reg.register(&PlainType::sum(PlainType::unit(), ty.clone()));
                 }
             }
+            if threads >= 2 {
+                if let Some(plan) = &harness.parallel_plan {
+                    for port in &plan.ports {
+                        type_reg.register(&PlainType::sum(PlainType::unit(), port.ty.clone()));
+                    }
+                }
+            }
         }
     }
 }
 
-fn act_queue_elem_type(payload_ty: &PlainType) -> PlainType {
+pub(crate) fn act_queue_elem_type(payload_ty: &PlainType) -> PlainType {
     if payload_ty.is_unit_erased() {
         PlainType::int()
     } else {
@@ -545,7 +642,18 @@ pub fn emit_entry_harness(
     bytes_pool: &BytesLiteralPool,
     out: &mut String,
 ) {
-    match entry_mode {
+    let opts = CodegenOptions::default().with_entry_mode(entry_mode.clone());
+    emit_entry_harness_with_options(module, &opts, bytes_pool, out);
+}
+
+/// Emits standalone `main()` honoring `opts.threads` and `opts.slab_pool`.
+pub fn emit_entry_harness_with_options(
+    module: &LpvmModule,
+    opts: &CodegenOptions,
+    bytes_pool: &BytesLiteralPool,
+    out: &mut String,
+) {
+    match &opts.entry_mode {
         EntryMode::Library => {}
         EntryMode::ProcEntry { entry, args } => {
             let proc_ir = module
@@ -553,19 +661,49 @@ pub fn emit_entry_harness(
                 .iter()
                 .find(|p| p.name == *entry)
                 .expect("validated entry exists");
-            emit_proc_entry_main(proc_ir, args, bytes_pool, out);
+            emit_proc_entry_main(proc_ir, args, opts.slab_pool, bytes_pool, out);
         }
         EntryMode::ReactorSteps {
             reactor,
             steps,
             harness,
         } => {
-            let step_proc = module
-                .procs
-                .iter()
-                .find(|p| p.name == harness.step_proc_name)
-                .expect("validated step_proc exists");
-            emit_reactor_steps_main(module, step_proc, reactor, *steps, harness, bytes_pool, out);
+            if opts.threads >= 2 {
+                let plan = harness
+                    .parallel_plan
+                    .as_ref()
+                    .expect("validated parallel_plan exists");
+                emit_parallel_reactor_steps_main(
+                    module,
+                    ParallelReactorEmitCtx {
+                        reactor,
+                        steps: *steps,
+                        harness,
+                        plan,
+                        opts,
+                    },
+                    bytes_pool,
+                    out,
+                );
+            } else {
+                let step_proc = module
+                    .procs
+                    .iter()
+                    .find(|p| p.name == harness.step_proc_name)
+                    .expect("validated step_proc exists");
+                emit_reactor_steps_main(
+                    module,
+                    step_proc,
+                    ReactorStepsEmitCtx {
+                        reactor,
+                        steps: *steps,
+                        harness,
+                        slab_pool: opts.slab_pool,
+                    },
+                    bytes_pool,
+                    out,
+                );
+            }
         }
     }
 }
@@ -573,6 +711,7 @@ pub fn emit_entry_harness(
 fn emit_proc_entry_main(
     proc_ir: &LpvmProc,
     args: &[CInitVal],
+    slab_pool: bool,
     bytes_pool: &BytesLiteralPool,
     out: &mut String,
 ) {
@@ -632,11 +771,14 @@ fn emit_proc_entry_main(
     }
     out.push_str("    lam_rt_maybe_trace_epochs();\n");
     out.push_str("    lam_rt_release_frozen();\n");
+    if slab_pool {
+        out.push_str("    lam_rt_pool_drain();\n");
+    }
     out.push_str("    return 0;\n");
     out.push_str("}\n");
 }
 
-fn emit_c_init_val(
+pub(crate) fn emit_c_init_val(
     val: &CInitVal,
     ty: &PlainType,
     var_name: &str,
@@ -781,15 +923,26 @@ fn emit_c_init_val(
     }
 }
 
+struct ReactorStepsEmitCtx<'a> {
+    reactor: &'a str,
+    steps: usize,
+    harness: &'a ReactorHarnessSpec,
+    slab_pool: bool,
+}
+
 fn emit_reactor_steps_main(
     module: &LpvmModule,
     step_proc: &LpvmProc,
-    reactor: &str,
-    steps: usize,
-    harness: &ReactorHarnessSpec,
+    ctx: ReactorStepsEmitCtx<'_>,
     bytes_pool: &BytesLiteralPool,
     out: &mut String,
 ) {
+    let ReactorStepsEmitCtx {
+        reactor,
+        steps,
+        harness,
+        slab_pool,
+    } = ctx;
     emit_superdense_tag_helpers(out);
     emit_reactor_action_queues(harness, out);
 
@@ -1199,11 +1352,14 @@ fn emit_reactor_steps_main(
     }
     out.push_str("    lam_rt_maybe_trace_epochs();\n");
     out.push_str("    lam_rt_release_frozen();\n");
+    if slab_pool {
+        out.push_str("    lam_rt_pool_drain();\n");
+    }
     out.push_str("    return 0;\n");
     out.push_str("}\n");
 }
 
-fn emit_lifecycle_call(
+pub(crate) fn emit_lifecycle_call(
     lc: &LifecycleCallSpec,
     lc_proc: &LpvmProc,
     lc_idx: usize,
@@ -1296,7 +1452,7 @@ fn emit_lifecycle_call(
     }
 }
 
-fn emit_superdense_tag_helpers(out: &mut String) {
+pub(crate) fn emit_superdense_tag_helpers(out: &mut String) {
     out.push_str(
         r#"/* Superdense (t, m) tag arithmetic for standalone reactor harness */
 typedef struct {
@@ -1329,7 +1485,7 @@ static inline lam_tag_t lam_tag_advance(lam_tag_t cur, uint64_t d) {
     );
 }
 
-fn emit_reactor_action_queues(harness: &ReactorHarnessSpec, out: &mut String) {
+pub(crate) fn emit_reactor_action_queues(harness: &ReactorHarnessSpec, out: &mut String) {
     for (idx, act) in harness.scheduled_actions.iter().enumerate() {
         let is_unit = act.payload_ty.is_unit_erased();
         let payload_c = if is_unit {

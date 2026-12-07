@@ -183,6 +183,7 @@ fn assert_differential_proc_entry(
             entry: entry.to_string(),
             args,
         },
+        ..CodegenOptions::default()
     };
     let c_src = emit_c_module(module, &[], &opts).expect("emit_c_module must succeed");
     let run = compile_and_run_c99(tag, &[("main.c", &c_src)]);
@@ -484,6 +485,7 @@ fn pos_02_self_tail_call_while_loop_and_zipper_lenses() {
                 CInitVal::Int(0),
             ],
         },
+        ..CodegenOptions::default()
     };
     let deep_c = emit_c99_module(&tco_mod, &[], &deep_opts).expect("emit deep TCO");
     let deep_run = compile_and_run_c99("pos02_deep_tco", &[("main.c", &deep_c)]);
@@ -924,6 +926,7 @@ fn pos_03_library_extern_prototypes_four_case_sums_and_handles() {
         &CodegenOptions {
             overflow_safe: OverflowSafeSet::new(),
             entry_mode: EntryMode::Library,
+            ..CodegenOptions::default()
         },
     )
     .expect("emit library C99");
@@ -1264,6 +1267,7 @@ fn pos_04_reactor_steps_retry_worker_matches_spec_stdout() {
             name: "done".into(),
             ty: PlainType::int(),
         }],
+        parallel_plan: None,
     };
 
     // 1. Full run (5 steps -> completes in 4 steps through (0, 3)).
@@ -1277,6 +1281,7 @@ fn pos_04_reactor_steps_retry_worker_matches_spec_stdout() {
                 steps: 5,
                 harness: Box::new(harness.clone()),
             },
+            ..CodegenOptions::default()
         },
     )
     .expect("emit RetryWorker C99");
@@ -1311,6 +1316,7 @@ fn pos_04_reactor_steps_retry_worker_matches_spec_stdout() {
                 steps: 0,
                 harness: Box::new(harness.clone()),
             },
+            ..CodegenOptions::default()
         },
     )
     .expect("emit 0-step RetryWorker");
@@ -1336,6 +1342,7 @@ fn pos_04_reactor_steps_retry_worker_matches_spec_stdout() {
                 steps: 2,
                 harness: Box::new(harness),
             },
+            ..CodegenOptions::default()
         },
     )
     .expect("emit 2-step RetryWorker");
@@ -1372,6 +1379,7 @@ fn neg_01_entry_not_found_for_proc_and_reactor() {
                 entry: "missing_entry".into(),
                 args: vec![],
             },
+            ..CodegenOptions::default()
         },
     )
     .unwrap_err();
@@ -1400,8 +1408,10 @@ fn neg_01_entry_not_found_for_proc_and_reactor() {
                     scheduled_actions: vec![],
                     root_inputs: vec![],
                     root_outputs: vec![],
+                    parallel_plan: None,
                 }),
             },
+            ..CodegenOptions::default()
         },
     )
     .unwrap_err();
@@ -1566,6 +1576,7 @@ fn neg_03_returned_lens_and_handle_rejected_on_proc_entry() {
                 entry: "nth_buf".into(),
                 args: vec![],
             },
+            ..CodegenOptions::default()
         },
     )
     .unwrap_err();
@@ -1594,6 +1605,7 @@ fn neg_03_returned_lens_and_handle_rejected_on_proc_entry() {
                 entry: "rotate".into(),
                 args: vec![CInitVal::Int(1)],
             },
+            ..CodegenOptions::default()
         },
     )
     .unwrap_err();
@@ -1627,6 +1639,7 @@ fn neg_04_checked_i64_traps_and_int64_min_ub_freedom() {
                     entry: "test_op".into(),
                     args: vec![CInitVal::Int(a), CInitVal::Int(b)],
                 },
+                ..CodegenOptions::default()
             },
         )
         .expect("emit checked op");
@@ -1729,6 +1742,7 @@ fn neg_04_checked_i64_traps_and_int64_min_ub_freedom() {
                 entry: "neg_op".into(),
                 args: vec![CInitVal::Int(i64::MIN)],
             },
+            ..CodegenOptions::default()
         },
     )
     .expect("emit neg_op");
@@ -1760,6 +1774,7 @@ fn neg_04_checked_i64_traps_and_int64_min_ub_freedom() {
                 entry: "sum_ovf".into(),
                 args: vec![CInitVal::Buf(vec![i64::MAX, 1])],
             },
+            ..CodegenOptions::default()
         },
     )
     .expect("emit sum_ovf");
@@ -1869,6 +1884,7 @@ fn fast_path_all_six_ops_int64_min_lit_bool_cmp_and_keyword_mangling() {
                 entry: "main".into(),
                 args: vec![CInitVal::Int(10), CInitVal::Bool(false)],
             },
+            ..CodegenOptions::default()
         },
     )
     .expect("emit keyword/fast-path module");
@@ -2175,6 +2191,7 @@ fn reactor_spacing_drop_replace_unit_action_and_constructive_startup() {
             name: "tick".into(),
             ty: PlainType::unit(),
         }],
+        parallel_plan: None,
     };
 
     let c_src = emit_c_module(
@@ -2187,6 +2204,7 @@ fn reactor_spacing_drop_replace_unit_action_and_constructive_startup() {
                 steps: 8,
                 harness: Box::new(harness),
             },
+            ..CodegenOptions::default()
         },
     )
     .expect("emit SpacingDemo C99");
@@ -2317,6 +2335,7 @@ fn buf_ops_list_len_pairs_assert_and_non_octet_bytes_oracle() {
                 entry: "inspect_and_pack".into(),
                 args: vec![CInitVal::Buf(vec![7])],
             },
+            ..CodegenOptions::default()
         },
     )
     .expect("emit assert fail");
@@ -2606,6 +2625,7 @@ fn epoch_pos_01_ephemeral_freeze_buf_daemon_bounded_10000_steps() {
             name: "last_tag_byte".into(),
             ty: PlainType::int(),
         }],
+        parallel_plan: None,
     };
 
     let c_src = emit_c_module(
@@ -2618,6 +2638,7 @@ fn epoch_pos_01_ephemeral_freeze_buf_daemon_bounded_10000_steps() {
                 steps: 10_000,
                 harness: Box::new(harness),
             },
+            ..CodegenOptions::default()
         },
     )
     .expect("emit FrameCounterDaemon C99");
@@ -2996,6 +3017,7 @@ fn epoch_pos_02_persistent_composite_state_qe_payloads_and_subslices_3000_steps(
             name: "out_hdr".into(),
             ty: bytes,
         }],
+        parallel_plan: None,
     };
 
     let c_src = emit_c_module(
@@ -3008,6 +3030,7 @@ fn epoch_pos_02_persistent_composite_state_qe_payloads_and_subslices_3000_steps(
                 steps: 3_000,
                 harness: Box::new(harness),
             },
+            ..CodegenOptions::default()
         },
     )
     .expect("emit PipelineRelay C99");
@@ -3294,6 +3317,7 @@ fn epoch_pos_03_and_neg_04_detach_slice_vs_uncompacted_pinning_2000_steps() {
             }],
             root_inputs: vec![],
             root_outputs: vec![],
+            parallel_plan: None,
         };
 
         emit_c_module(
@@ -3306,6 +3330,7 @@ fn epoch_pos_03_and_neg_04_detach_slice_vs_uncompacted_pinning_2000_steps() {
                     steps: 2_000,
                     harness: Box::new(harness),
                 },
+                ..CodegenOptions::default()
             },
         )
         .expect("emit HeaderCache C99")
@@ -3493,6 +3518,7 @@ fn epoch_library_host_nested_sum_list_zip_compact_and_wraparound_2500_steps() {
         &CodegenOptions {
             overflow_safe: OverflowSafeSet::new(),
             entry_mode: EntryMode::Library,
+            ..CodegenOptions::default()
         },
     )
     .expect("emit Library C99");
@@ -3918,6 +3944,7 @@ fn epoch_qe_drop_and_replace_reclaim_dynamic_bytes_payloads() {
             name: "out_msg".into(),
             ty: bytes,
         }],
+        parallel_plan: None,
     };
 
     let c_src = emit_c_module(
@@ -3930,6 +3957,7 @@ fn epoch_qe_drop_and_replace_reclaim_dynamic_bytes_payloads() {
                 steps: 10,
                 harness: Box::new(harness),
             },
+            ..CodegenOptions::default()
         },
     )
     .expect("emit BytesSpacing C99");
@@ -3991,6 +4019,7 @@ fn epoch_neg_02_uninitialized_composite_and_oob_lifecycle_indices_rejected() {
         scheduled_actions: vec![],
         root_inputs: vec![],
         root_outputs: vec![],
+        parallel_plan: None,
     };
     let err_a = emit_c_module(
         &mod_a,
@@ -4002,6 +4031,7 @@ fn epoch_neg_02_uninitialized_composite_and_oob_lifecycle_indices_rejected() {
                 steps: 1,
                 harness: Box::new(harness_a),
             },
+            ..CodegenOptions::default()
         },
     )
     .unwrap_err();
@@ -4044,6 +4074,7 @@ fn epoch_neg_02_uninitialized_composite_and_oob_lifecycle_indices_rejected() {
         scheduled_actions: vec![],
         root_inputs: vec![],
         root_outputs: vec![],
+        parallel_plan: None,
     };
     let err_b = emit_c_module(
         &mod_b,
@@ -4055,6 +4086,7 @@ fn epoch_neg_02_uninitialized_composite_and_oob_lifecycle_indices_rejected() {
                 steps: 1,
                 harness: Box::new(harness_b),
             },
+            ..CodegenOptions::default()
         },
     )
     .unwrap_err();
@@ -4125,6 +4157,7 @@ fn epoch_neg_03_reentrant_reclaim_in_extern_callback_and_library_traps() {
         scheduled_actions: vec![],
         root_inputs: vec![],
         root_outputs: vec![],
+        parallel_plan: None,
     };
 
     let reactor_c = emit_c_module(
@@ -4137,6 +4170,7 @@ fn epoch_neg_03_reentrant_reclaim_in_extern_callback_and_library_traps() {
                 steps: 5,
                 harness: Box::new(harness),
             },
+            ..CodegenOptions::default()
         },
     )
     .expect("emit StreamWorker C99");
@@ -4162,6 +4196,7 @@ fn epoch_neg_03_reentrant_reclaim_in_extern_callback_and_library_traps() {
         &CodegenOptions {
             overflow_safe: OverflowSafeSet::new(),
             entry_mode: EntryMode::Library,
+            ..CodegenOptions::default()
         },
     )
     .expect("emit StreamWorker library");
@@ -4400,6 +4435,7 @@ fn spec_016_pos_01_wrapping_i64_edge_cases_and_hash_mixer_zero_checked_helpers()
         &CodegenOptions {
             overflow_safe: safe,
             entry_mode: EntryMode::Library,
+            ..CodegenOptions::default()
         },
     )
     .expect("emit wrapping_i64 C99 library");
@@ -4718,6 +4754,7 @@ fn spec_016_pos_02_compact_bytes_lowering_and_2000_step_bounded_slab_reclamation
         }],
         root_inputs: vec![],
         root_outputs: vec![],
+        parallel_plan: None,
     };
 
     let mut safe = OverflowSafeSet::new();
@@ -4734,6 +4771,7 @@ fn spec_016_pos_02_compact_bytes_lowering_and_2000_step_bounded_slab_reclamation
                 steps: 2000,
                 harness: Box::new(harness),
             },
+            ..CodegenOptions::default()
         },
     )
     .expect("emit CompactHeaderCache C99");
@@ -4927,6 +4965,7 @@ fn spec_016_pos_03_mutual_tco_3node_scc_300k_hops_and_linear_buf_ping_pong() {
                 entry: "state_a".into(),
                 args: vec![CInitVal::Int(300_000), CInitVal::Int(0)],
             },
+            ..CodegenOptions::default()
         },
     )
     .expect("emit POS-03 combined mutual-TCO C99");
@@ -4967,6 +5006,7 @@ fn spec_016_pos_03_mutual_tco_3node_scc_300k_hops_and_linear_buf_ping_pong() {
         &CodegenOptions {
             overflow_safe: safe,
             entry_mode: EntryMode::Library,
+            ..CodegenOptions::default()
         },
     )
     .expect("emit ping_buf library");
@@ -5393,6 +5433,7 @@ fn spec_016_pos_04_mixed_self_tco_nontail_branch_mismatched_return_and_zero_arit
                 entry: "mix_even".into(),
                 args: vec![CInitVal::Int(100_001), CInitVal::Int(0)],
             },
+            ..CodegenOptions::default()
         },
     )
     .expect("emit deep mixed mutual-TCO");
@@ -5617,6 +5658,7 @@ fn spec_016_pos_04_mixed_self_tco_nontail_branch_mismatched_return_and_zero_arit
         &CodegenOptions {
             overflow_safe: OverflowSafeSet::new(),
             entry_mode: EntryMode::Library,
+            ..CodegenOptions::default()
         },
     )
     .expect("emit zero-arity & void mutual-TCO library");
@@ -5755,6 +5797,7 @@ fn spec_016_neg_04_trap_provenance_overflow_safe_and_unsupported_types_in_mutual
                 entry: "trap_a".into(),
                 args: vec![CInitVal::Int(1), CInitVal::Int(i64::MAX)],
             },
+            ..CodegenOptions::default()
         },
     )
     .expect("emit trap provenance mutual-TCO C99");

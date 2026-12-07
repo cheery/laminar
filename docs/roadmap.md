@@ -1,12 +1,12 @@
 # From Research Compiler to Usable Systems Language
 
-This roadmap bridges Laminar's completed foundational research compiler (**Horizons 1–6**, `C-000`–`C-047`) to a practical, multi-core, bounded-memory systems language fulfilling `CHARTER.md` and `docs/foundations.md`.
+This roadmap bridges Laminar's completed foundational research compiler (**Horizons 1–7**, `C-000`–`C-055`, `specs/000-spec-standard.md`–`specs/019-generic-adts.md`) to a practical, multi-core, bounded-memory systems language fulfilling `CHARTER.md` and `docs/foundations.md`.
 
 ---
 
-## Where Laminar Stands Today (Horizons 1–6 Complete)
+## Where Laminar Stands Today (Horizons 1–7 Complete)
 
-Across **9 pure-`std`, `#![forbid(unsafe_code)]` Rust crates** (`crates/laminar-core/`, `crates/laminar-lpvm/`, `crates/laminar-flow/`, `crates/laminar-verify/`, `crates/laminar-reactor/`, `crates/laminar-pipeline/`, `crates/laminar-codegen/`, `crates/laminar-syntax/`, `crates/laminar-cli/`) with zero external dependencies and **255/255 passing workspace tests** (`< 1s` offline), Laminar proves all three pillars, executes deterministic multi-core reactors, checks named algebraic data types with zero kernel growth, and compiles verified `.lam` programs directly to bounded-memory, `O(1)`-stack native ISO C99:
+Across **9 pure-`std`, `#![forbid(unsafe_code)]` Rust crates** (`crates/laminar-core/`, `crates/laminar-lpvm/`, `crates/laminar-flow/`, `crates/laminar-verify/`, `crates/laminar-reactor/`, `crates/laminar-pipeline/`, `crates/laminar-codegen/`, `crates/laminar-syntax/`, `crates/laminar-cli/`) with zero external dependencies and **302/302 passing workspace tests** (`< 1s` offline), Laminar proves all three pillars, executes deterministic multi-core Rust and POSIX/C99 `pthread` reactors with slab free-list pooling, monomorphizes generic algebraic data types with zero kernel growth, monitors C99 foreign contracts, and compiles verified `.lam` programs directly to bounded-memory, `O(1)`-stack native ISO C99:
 
 | Horizon | Cards & Specs | Verified Capabilities Delivered |
 | :--- | :--- | :--- |
@@ -16,76 +16,79 @@ Across **9 pure-`std`, `#![forbid(unsafe_code)]` Rust crates** (`crates/laminar-
 | **Horizon 4 — Fixed-Width Overflow & Native ISO C99** | `C-030`–`C-034`, `specs/011-fixed-width-overflow.md`–`specs/012-c99-codegen.md` | Stage-4 `OverflowPolicy::{AllowMathematical, StrictI64}` (`--strict-i64`, `E-VERIFY-INT-OVERFLOW`, deterministic `E-VERIFY-DIV-BY-ZERO` precedence), post-DCE `OverflowSafeSet` (`BTreeSet<GoalCoord>`), and pure-`std` ISO C99 backend (`laminar-codegen` / `laminar emit-c`) emitting zero-GC, zero-refcount in-place `lam_buf_t`/`List`/`Zip`, `O(1)`-stack `while (1)` self-TCO, branch-free proven `i64` fast paths with CERT-C UB-free `lam_*_i64_checked` fallbacks, and `cc -std=c99 -Wall -Wextra -Werror -pedantic -O2` differential equivalence against `laminar run`. |
 | **Horizon 5 — Multi-Core Reactors, Bounded C99 Epochs & Examples Gallery** | `C-035`–`C-040`, `specs/013-parallel-reactor-scheduler.md`–`specs/014-c99-epoch-reclamation.md` | `#![forbid(unsafe_code)]` multi-worker `std::thread::scope` reactor execution over stratified 64-bit `γ_N` chain masks (`StratifiedPendingMasks`, `ParallelHostView: Send + Sync`, `E-FFI-NOT-THREAD-SAFE`, `E-FFI-PARALLEL-EFFECT-RACE`, `E-SCHED-INVALID-THREADS`, deterministic `earliest_fault_rank`, `laminar run --threads <N>`), deterministic C99 tag-epoch `!Bytes` slab reclamation (`lam_rt_epoch_reclaim`, `lam_mark_<slug>`, `lam_bytes_compact`, `lam_rt_step_depth` re-entrancy trap, `LAMINAR_TRACE_EPOCHS`, zero GC/refcounting on linear types), and curated runnable `examples/` gallery locked by CLI/C99 differential tests. |
 | **Horizon 6 — Surface ADTs, Wrapping/Compaction, Mutual-TCO & Repair Benchmarks** | `C-041`–`C-047`, `specs/015-surface-adts.md`–`specs/016-wrapping-compact-tco.md` | Stage-1 named `struct`/`enum` ADTs & exhaustive `match` (`15` `E-ADT-*` codes, `!`-peeling, multi-file linking) elaborated onto unboxed `Tensor`/`Sum` with zero kernel growth, pure builtins `wrapping_{add,sub,mul}_i64` (`uint64_t` branch-free C99, `--strict-i64` safe) and `compact_bytes` (`BytesView::compact`, `lam_bytes_compact`, `E-FFI-BUILTIN-SHADOW`), Tarjan SCC mutual-TCO tagged `switch` trampolines (`O(1)` C stack depth), closed-loop `benchmarks/` repair corpus (`15` broken/gold pairs), and expanded `10`-example CLI/C99 `--strict-i64` differential gallery. |
+| **Horizon 7 — Parallel/Pooled C99, Bitwise/Monitored FFI & Generic ADTs** | `C-048`–`C-055`, `specs/017-c99-parallel-and-slab-pools.md`–`specs/019-generic-adts.md` | POSIX/C99 `pthread` parallel reactor worker pools over stratified 64-bit `γ_N` chain masks (`emit-c --threads <N>`, worker-local frozen slab splicing, `earliest_fault_rank` traps, `W > 64` modulo-64 scaling) and deterministic 11-class slab free-list recycling (`--slab-pool`, `LAMINAR_TRACE_EPOCHS` pool telemetry), 6 pure UB-free bitwise/shift/rotate `i64` builtins (`bitand_i64`–`rotr_i64`, `shift & 63`, `Oct_≠` folding, `--strict-i64` safe), optional Layer-2/Layer-3 `lam_monitored_ext_*` C99 contract wrappers (`--monitored-ffi`, portable `lam_i65_t` math), pure-`std` Rust & C99 clock/timer/loopback-socket host drivers, Stage-1 monomorphized generic `struct`/`enum` ADTs with zero kernel growth + Stage-4 `DCE-LinSumUnpack` (`BUG-012`), `14` differential showcase examples, and `21` repair benchmark cases across `6` families. |
 
-Every architectural seam in `docs/foundations.md` (Seam A: `λ_F⁰ → LPVM_L`, Seam B: `Reactor⁰` static port ownership, Seam C: whole-step Horn verification) is now executable end-to-end with named surface ADTs, multi-core deterministic reactor scheduling, bounded-heap C99 epoch reclamation, `O(1)`-stack mutual-TCO trampolines, zero GC or refcounting on linear capabilities, and zero `unsafe` Rust.
+Every architectural seam in `docs/foundations.md` (Seam A: `λ_F⁰ → LPVM_L`, Seam B: `Reactor⁰` static port ownership, Seam C: whole-step Horn verification) is now executable end-to-end with monomorphized generic ADTs, multi-core deterministic Rust and POSIX/C99 `pthread` reactor scheduling, slab-pooled C99 epoch reclamation, monitored C99 FFI contracts, `O(1)`-stack mutual-TCO trampolines, zero GC or refcounting on linear capabilities, and zero `unsafe` Rust.
 
 ---
 
 ## The Four Engineering Bridges to a Usable Systems Language
 
-Closing the gap between a verified research compiler and a dependable systems toolchain rests on four focused engineering bridges. Bridges 1–4's Horizon 5–6 targets are **Complete (`C-035`–`C-047`)**; native POSIX/C99 `pthread` parallel reactor worker pools, deterministic fixed-size slab free-list recycling, pure bitwise/shift/rotate `i64` builtins, monitored C99 FFI contract wrappers (`lam_monitored_ext_*`), reusable OS clock/timer/socket host drivers, and Stage-1 monomorphized generic ADTs anchor **Horizon 7 (`C-048`–`C-055`)**.
+Closing the gap between a verified research compiler and a dependable systems toolchain rests on four focused engineering bridges. Bridges 1–4's Horizons 5–7 targets are **Complete (`C-035`–`C-055`)**; Stage-1 monomorphized generic procedures, local target-typed constructor inference, and nested/or-patterns (`OQ-019-1`, `OQ-015-3`), parallel `OverflowSafeSet` projection (`OQ-017-1`), exact CSR `W > 64` C99 predecessor scheduling (`OQ-017-2`), `--strict-tco` / `E-CODEGEN-NON-TAIL-SCC` enforcement (`OQ-016-2`), non-blocking `PhysicalIngressPump` + POSIX `poll()` C99 physical-action daemon loops (`OQ-018-3`), and nominal ADT CLI pretty-printing/parsing (`OQ-015-4`, `OQ-019-4`) anchor **Horizon 8 (`C-056`–`C-062`)**.
 
-### Bridge 1 — True Multi-Core Parallel Reactor Execution (Horizon 5 Complete: `C-035`, `C-038`, `C-040`; Horizon 7: `C-048`, `C-053`, `C-055`)
+### Bridge 1 — True Multi-Core Parallel Reactor Execution (Horizons 5 & 7 Complete: `C-035`, `C-038`, `C-040`, `C-048`, `C-053`, `C-055`; Horizon 8: `C-057`, `C-060`, `C-061`, `C-062`)
 
 - **Horizon 5 — Complete (`C-035`, `C-038`, `C-040`)**: Specified (`specs/013-parallel-reactor-scheduler.md`) and implemented a pure-`std` `#![forbid(unsafe_code)]` `std::thread::scope` multi-worker tag scheduler dispatching causally ready reactions whenever `(M_pending(< l(n)) & anc_mask_strict(n)) == 0`, with `ParallelHostView: Send + Sync`, Stage-5.5 `E-FFI-NOT-THREAD-SAFE` / `E-FFI-PARALLEL-EFFECT-RACE` checks, deterministic `earliest_fault_rank`, and `laminar run --threads <N>` locked by `1`-vs-`2`/`4`/`8`-worker byte-identical trace tests.
-- **Horizon 7 target (`C-048`, `C-053`, `C-055`)**: Mirror the exact same stratified 64-bit `i_anc` mask scheduler onto POSIX/C99 `pthread` worker thread pools inside `crates/laminar-codegen/` with thread-local frozen slab lists spliced at quiescent tag barriers (`OQ-013-3`, `OQ-014-2`), exposed via `laminar emit-c --threads <N>`.
+- **Horizon 7 — Complete (`C-048`, `C-053`, `C-055`)**: Mirrored the exact same stratified 64-bit `i_anc` mask scheduler onto POSIX/C99 `pthread` worker thread pools inside `crates/laminar-codegen/` (`specs/017-c99-parallel-and-slab-pools.md`, discharging `OQ-013-3` & `OQ-014-2`) with worker-local `lam_freeze_buf` + quiescent canonical splicing, `W > 64` modulo-64 scaling, zero-pthread `effective_workers <= 1` fallback, and deterministic `earliest_fault_rank` traps exposed via `laminar emit-c --threads <N>`.
+- **Horizon 8 target (`C-057`, `C-060`, `C-061`, `C-062`)**: Project verified `OverflowSafeSet` coordinates onto `parallel_plan.lpvm` to recover branch-free `uint64_t` `i64` fast paths under `emit-c --threads >= 2` (`OQ-017-1`), and add exact static CSR `remaining_preds[rank]` predecessor scheduling for `W > 64` C99 graphs (`OQ-017-2`).
 
-### Bridge 2 — Bounded Heap Memory for Long-Running Native Daemons (Horizons 5–6 Complete: `C-036`, `C-039`, `C-040`, `C-042`, `C-045`–`C-047`; Horizon 7: `C-048`, `C-053`, `C-055`)
+### Bridge 2 — Bounded Heap Memory for Long-Running Native Daemons (Horizons 5–7 Complete: `C-036`, `C-039`, `C-040`, `C-042`, `C-045`–`C-048`, `C-053`, `C-055`; Horizon 8: `C-058`, `C-061`, `C-062`)
 
 - **Horizon 5 — Complete (`C-036`, `C-039`, `C-040`)**: Specified (`specs/014-c99-epoch-reclamation.md`) and implemented deterministic **tag-epoch `!Bytes` slab reclamation** (`lam_rt_epoch_reclaim`) in `crates/laminar-codegen/`, discharging `OQ-012-2` with zero GC and zero refcounting on linear types, retaining slabs reachable from persistent reactor `state` and queued `Q_E` payloads, and proving `O(1)` live slabs over multi-thousand-step `cc -std=c99 -Wall -Wextra -Werror -pedantic -O2` runs via `LAMINAR_TRACE_EPOCHS` alongside `lam_bytes_compact` (`OQ-009-2`).
 - **Horizon 6 — Complete (`C-042`, `C-045`, `C-046`, `C-047`)**: Promoted `compact_bytes(s: !Bytes) -> !Bytes` (`ensures len(result) == len(s)`, `E-FFI-BUILTIN-SHADOW`, `BytesView::compact`, C99 `lam_bytes_compact`) to a first-class pure `.lam` builtin (`specs/016-wrapping-compact-tco.md`, discharging `OQ-014-1` / `OQ-009-2`).
-- **Horizon 7 target (`C-048`, `C-053`, `C-055`)**: Layer deterministic fixed-size slab free-list recycling (`--slab-pool`) beneath `lam_alloc_buf_*` / `lam_rt_epoch_reclaim` for zero post-boot allocator jitter on hard real-time embedded targets (`OQ-014-3`), paired with thread-local epoch lists for multi-core C99 reactors (`OQ-014-2`).
+- **Horizon 7 — Complete (`C-048`, `C-053`, `C-055`)**: Layered deterministic 11-class fixed-size slab free-list recycling (`--slab-pool`, `LAMINAR_TRACE_EPOCHS` pool telemetry) beneath `lam_alloc_buf_*` / `lam_rt_epoch_reclaim` for zero steady-state allocator jitter on hard real-time embedded targets (`OQ-014-3`), paired with worker-local epoch lists spliced at quiescent tag barriers for multi-core C99 reactors (`OQ-014-2`).
+- **Horizon 8 target (`C-058`, `C-061`, `C-062`)**: Couple bounded tag-epoch slab reclamation with a POSIX `poll()`-driven C99 physical-action daemon loop (`OQ-018-3`) for long-running network reactors.
 
-### Bridge 3 — Checked-In `examples/` Corpus & Closed-Loop Agent Repair Benchmarks (Horizons 5–6 Complete: `C-037`, `C-040`, `C-043`, `C-047`; Horizon 7: `C-055`)
+### Bridge 3 — Checked-In `examples/` Corpus & Closed-Loop Agent Repair Benchmarks (Horizons 5–7 Complete: `C-037`, `C-040`, `C-043`, `C-047`, `C-055`; Horizon 8: `C-058`, `C-059`, `C-062`)
 
 - **Horizon 5 — Complete (`C-037`, `C-040`)**: Checked in the curated runnable single- and multi-file `.lam` showcase gallery under `examples/` (linear `Buf` framing, `Zip` list lenses, zero-copy `!Bytes` multicast routers, Zeno-bounded retry reactors, and `--strict-i64` arithmetic kernels), locked against bit-rot by automated CLI + `cc -std=c99 -Wall -Wextra -Werror -pedantic` differential tests (`crates/laminar-cli/tests/examples_gallery.rs`).
 - **Horizon 6 — Complete (`C-043`, `C-047`)**: Built the reproducible closed-loop agent repair benchmark corpus under `benchmarks/` (`15` broken/gold `.lam` pairs spanning `E-FLOW-*`, `E-REACTOR-*`, `E-VERIFY-*`, `E-FFI-*`, and `E-CODEGEN-*`) with automated text/JSONL diagnostic & C99/1-2-4-thread gold-repair verification (`crates/laminar-cli/tests/repair_benchmarks.rs`), and expanded `examples/` to `10` differential showcase programs covering Horizon-6 ADTs, wrapping hashes, compaction, and mutual-TCO FSMs.
-- **Horizon 7 target (`C-055`)**: Expand `examples/` and `benchmarks/` with Horizon-7 generic-ADT, bitwise-crypto, parallel/pooled-C99, and monitored-FFI workloads locked by full CLI/C99/pthread differential e2e checks.
+- **Horizon 7 — Complete (`C-055`)**: Expanded `examples/` to `14` differential showcase programs (`examples/generic_adts.lam`, `examples/siphash_bitwise_kernel.lam`, `examples/parallel_pooled_reactor.lam`, `examples/monitored_ffi_watchdog.lam`) and expanded `benchmarks/` to `21` broken/gold cases across `6` diagnostic families (adding `E-ADT-*`), locked by full CLI/C99/pthread differential e2e checks.
+- **Horizon 8 target (`C-058`, `C-059`, `C-062`)**: Add nominal ADT CLI literal parsing and pretty-printing (`OQ-015-4`, `OQ-019-4`) and expand `examples/` and `benchmarks/` with Horizon-8 generic-procedure/pattern, `--strict-tco`, parallel-elision, and physical-ingress workloads locked by full CLI/C99 differential e2e checks.
 
-### Bridge 4 — Surface `struct`/`enum` Algebraic Data Types, Systems Primitives & Native OS I/O (Horizon 6 Complete: `C-041`, `C-042`, `C-044`–`C-047`; Horizon 7: `C-049`–`C-052`, `C-054`, `C-055`)
+### Bridge 4 — Surface `struct`/`enum` Algebraic Data Types, Systems Primitives & Native OS I/O (Horizons 6–7 Complete: `C-041`, `C-042`, `C-044`–`C-047`, `C-049`–`C-052`, `C-054`, `C-055`; Horizon 8: `C-056`–`C-062`)
 
 - **Horizon 6 — Complete (`C-041`, `C-042`, `C-044`–`C-047`)**:
   1. **Named `struct` & `enum` ADTs with zero kernel growth (`C-041`, `C-044`, `C-047`)**: Specified (`specs/015-surface-adts.md`) and implemented named records, tagged algebraic enums, and exhaustive `match` expressions in `crates/laminar-syntax/` elaborated directly onto existing unboxed `LPVM_L` `Tensor` and 4-case unit-erased `Sum` representations (`specs/012-c99-codegen.md` §2.2), preserving an unchanged `crates/laminar-lpvm/` and `crates/laminar-verify/` verification kernel.
   2. **Explicit wrapping `i64` ops (`OQ-011-1`) & `.lam` `compact_bytes` builtin (`OQ-014-1` / `OQ-009-2`) (`C-042`, `C-045`, `C-046`, `C-047`)**: Specified (`specs/016-wrapping-compact-tco.md`) and shipped opt-in `wrapping_add_i64` / `wrapping_sub_i64` / `wrapping_mul_i64` pure primitives (`ensures MIN_I64 <= out <= MAX_I64`, branch-free `uint64_t` lowering in C99) and `compact_bytes` (`ensures len(result) == len(s)`, `E-FFI-BUILTIN-SHADOW`, `BytesView::compact`, `lam_bytes_compact`) without diluting `--strict-i64` totality guarantees.
   3. **Mutual tail-call SCC trampolines (`OQ-012-1`) (`C-042`, `C-046`, `C-047`)**: Fused mutually tail-recursive multi-procedure SCCs in `crates/laminar-codegen/` into Tarjan SCC tagged `switch` trampolines for `O(1)` C stack depth on embedded targets.
-- **Horizon 7 targets (`C-049`–`C-052`, `C-054`, `C-055`)**:
-  1. **Pure bitwise/shift/rotate `i64` builtins, monitored C99 FFI (`OQ-012-3`) & OS host drivers (`C-049`, `C-052`, `C-054`, `C-055`)**: Add pure UB-free bitwise, masked-shift, and rotate `i64` builtins (`OQ-016-1`), optional generated Layer-2/Layer-3 C99 contract wrappers (`lam_monitored_ext_*`, `--monitored-ffi`) bringing `PreCallSnapshot` blame attribution to raw C foreign code, and reusable pure-`std` Rust `HostRegistry` + C99 headers for monotonic clock, timer, and loopback-socket drivers.
-  2. **Stage-1 monomorphized generic/parametric `struct`/`enum` ADTs (`OQ-015-1`) & linear-enum DCE preservation (`OQ-015-5`) (`C-050`, `C-051`, `C-052`, `C-055`)**: Extend `crates/laminar-syntax/` with monomorphized parametric `struct`/`enum` declarations (`Pair(A, B)`, `Option(T)`, `Result(T, E)`) keeping `crates/laminar-lpvm/` and `crates/laminar-verify/` kernel-invariant, and fix `crates/laminar-verify/src/dce.rs:1435` (`BUG-012`) to retain `UnpackInl`/`UnpackInr` whenever `sum_in` is linear.
+- **Horizon 7 — Complete (`C-049`–`C-052`, `C-054`, `C-055`)**:
+  1. **Pure bitwise/shift/rotate `i64` builtins, monitored C99 FFI (`OQ-012-3`) & OS host drivers (`C-049`, `C-052`, `C-054`, `C-055`)**: Specified (`specs/018-bitwise-and-monitored-c99-ffi.md`) and shipped 6 pure UB-free bitwise, masked-shift (`shift & 63`), and rotate `i64` builtins (`OQ-016-1`, `--strict-i64` safe), optional generated Layer-2/Layer-3 C99 contract wrappers (`lam_monitored_ext_*`, `--monitored-ffi`, portable `lam_i65_t` math), and reusable pure-`std` Rust `HostRegistry` + C99 `ClockDriver`/`TimerDriver`/`LoopbackSocketDriver` drivers.
+  2. **Stage-1 monomorphized generic `struct`/`enum` ADTs (`OQ-015-1`) & linear-enum DCE preservation (`OQ-015-5`) (`C-050`, `C-051`, `C-052`, `C-055`)**: Specified (`specs/019-generic-adts.md`) and shipped monomorphized parametric `struct`/`enum` declarations (`Pair(A, B)`, `Option(T)`, `Result(T, E)`) inside `crates/laminar-syntax/` keeping `crates/laminar-lpvm/` and `crates/laminar-verify/` kernel-invariant, and fixed `crates/laminar-verify/src/dce.rs` (`BUG-012` `DCE-LinSumUnpack`) to retain `UnpackInl`/`UnpackInr` whenever `sum_in` is linear.
+- **Horizon 8 targets (`C-056`–`C-062`)**:
+  1. **Stage-1 monomorphized generic procedures, local constructor inference & nested/or-patterns (`C-056`, `C-059`, `C-062`)**: Extend `crates/laminar-syntax/` with monomorphized parametric procedures (`OQ-019-1`), local bidirectional target-typed constructor inference, and nested/`|` or-pattern desugaring (`OQ-015-3`) with zero changes to `crates/laminar-lpvm/` or `crates/laminar-verify/`.
+  2. **Hard-real-time `--strict-tco` (`OQ-016-2`) & non-blocking UDP/TCP physical-action networking ingress (`OQ-018-3`) (`C-057`, `C-058`, `C-060`, `C-061`, `C-062`)**: Add opt-in `--strict-tco` enforcing `E-CODEGEN-NON-TAIL-SCC` on non-tail intra-SCC mutual recursion in `crates/laminar-codegen/`, plus `#![forbid(unsafe_code)]` `PhysicalIngressPump` UDP/TCP physical-action ingress in `crates/laminar-pipeline/` paired with a POSIX `poll()` C99 physical-action daemon loop.
 
 ---
 
-## Horizon-7 Execution DAG (`C-048`–`C-055`, Waves 21–24)
+## Horizon-8 Execution DAG (`C-056`–`C-062`, Waves 25–27)
 
 ```text
-Wave 21 (Ready Frontier — 3-way disjoint specs, depends_on: C-047)
-  ├── C-048 [deep]     specs/017-c99-parallel-and-slab-pools.md   (Bridge 1/2 pthread pool & slab free-list spec)
-  ├── C-049 [deep]     specs/018-bitwise-and-monitored-c99-ffi.md (Bridge 4 bitwise, monitored FFI & OS driver spec)
-  └── C-050 [deep]     specs/019-generic-adts.md                  (Bridge 4 generic ADTs & OQ-015-5 DCE spec)
-         │                 │                                    │
-Wave 22  ▼                 ├──────────────────┐                 ├──────────────────┐
-  ├── C-053 [deep]         │                  │                 │                  ▼
-  │    laminar-codegen     │                  │                 │            C-051 [standard]
-  │    (pthread pool &     │                  ▼                 ▼             laminar-syntax
-  │     slab free-list)    │           C-052 [standard]                       (monomorphized
-  │         │              │            BUGS.md + laminar-{lpvm,verify,        generic ADTs)
-  │         │              │            pipeline} (BUG-012, bitwise &               │
-  │         │              │            OS HostRegistry drivers)                    │
-  │         │              │                  │                                     │
-Wave 23     ▼              ▼                  │                                     │
-  └── C-054 [standard] laminar-codegen        │                                     │
-       (C99 bitwise, lam_monitored_ext_* &    │                                     │
-        OS driver headers)                    │                                     │
-            │                                 │                                     │
-Wave 24     └─────────────────────────────────┴─────────────────────────────────────┘
-                                              ▼
-      C-055 [light]    examples/ + benchmarks/ + laminar-cli (Horizon-7 CLI flags, showcase & differential e2e)
+Wave 25 (Ready Frontier — 3-way disjoint specs, depends_on: C-055)
+  ├── C-056 [deep]     specs/020-generic-procs-and-patterns.md      (Bridge 4 generic procs, constructor inference & nested/or-patterns spec)
+  ├── C-057 [deep]     specs/021-parallel-elision-and-strict-tco.md (Bridge 1/4 parallel OverflowSafeSet, CSR W>64 & --strict-tco spec)
+  └── C-058 [deep]     specs/022-physical-ingress-and-adt-cli.md    (Bridge 2/3/4 PhysicalIngressPump, POSIX poll() & nominal ADT CLI spec)
+         │                 │                                        │
+Wave 26  ▼                 ├───────────────────┬────────────────────┘
+  ├── C-059 [standard]     │                   │
+  │    laminar-syntax      ▼                   ▼
+  │    (generic procs,  C-060 [standard]    C-061 [standard]
+  │     ctor inference,  laminar-{lpvm,      laminar-codegen
+  │     nested/or-pats   verify,pipeline}    (parallel OverflowSafeSet,
+  │     & ADT debug)     (parallel_plan       exact CSR W>64, --strict-tco
+  │         │             OverflowSafeSet     & POSIX poll() daemon loop)
+  │         │             & PhysicalIngressPump)
+  │         │                  │                   │
+Wave 27     └──────────────────┴───────────────────┘
+                               ▼
+      C-062 [light]    examples/ + benchmarks/ + laminar-cli (--strict-tco, nominal ADT CLI, Horizon-8 showcase & differential e2e)
 ```
 
 ---
 
 ## Autonomous Swarm Cadence (`DEC-008`)
 
-Horizons 2–6 validated a disciplined, high-throughput multi-agent swarm cadence that scales parallel delivery without sacrificing formal rigor (`DEC-007`, `DEC-008`, `T04`):
+Horizons 2–7 validated a disciplined, high-throughput multi-agent swarm cadence that scales parallel delivery without sacrificing formal rigor (`DEC-007`, `DEC-008`, `T04`):
 
 1. **Active Worker Ceiling (`<= 4` `Gemini 4 Neon` workers)**: Run at most **3 disjoint-`owns` author workers** concurrently alongside **1 independent peer `verifier`** auditing specifications, `Oct_≠` / linearity invariants, and generated C99 artifacts before wave-barrier merge.
 2. **Cognitive `effort` Tiering & Andon Escalation (`DEC-008`)**: Route formal proofs and kernel seams (`specs/`, `crates/laminar-verify/`, `crates/laminar-lpvm/src/verify.rs`, `crates/laminar-pipeline/src/bridge.rs`) to compact `deep` cards, bounded crate passes to `standard`, mechanical CLI/gallery work to `light`, and unknown-tail probes to `spike`. If a `light` or `standard` worker encounters a cross-crate invariant failure, it pulls the Andon cord—registering `BUG-NNN` in `BUGS.md` with a minimal reproducer for a focused `deep` fix.

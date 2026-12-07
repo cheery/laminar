@@ -12,7 +12,61 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Ready
 
-_Empty (Horizon 7 complete — scope Horizon 8 cards with the human auditor)._
+### C-056: Specify Stage-1 monomorphized generic procedures, local target-typed constructor inference, and nested/or-patterns
+- **depends_on**: `C-055`
+- **owns**: `specs/020-generic-procs-and-patterns.md`
+- **effort**: `deep`
+- **because**: Horizon 7 shipped Stage-1 monomorphized generic `struct`/`enum` data types (`specs/019-generic-adts.md`), but procedures remain monomorphic and require explicit type arguments at every generic construction site (`OQ-019-1`), while `match` patterns remain single-level without nested or `|` or-patterns (`OQ-015-3`); specifying all three strictly inside Stage 1 (`crates/laminar-syntax/`) preserves zero kernel growth across `crates/laminar-lpvm/` and `crates/laminar-verify/` (`DEC-004`, `docs/roadmap.md` Bridge 4).
+- **postcondition**: Specification 020 conforms to `G06` (all 5 canonical sections), formalizing (1) Stage-1 monomorphized generic procedures (`proc swap(A, B)(p: Pair(A, B)) -> Pair(B, A)`), call-site instantiation, specialization caps, recursive/infinite specialization rejection (`E-ADT-*`), and multi-file import linking, (2) local bidirectional target-typed constructor inference (`let p: Pair(Int, Buf) = Pair { ... };`, `Option::Some(v)` under known target types) with deterministic ambiguity diagnostics, (3) Stage-1 desugaring of nested patterns and `|` or-patterns onto `O(n)` `CaseSum` / `CaseSumLens` trees preserving exhaustiveness, redundancy, and linear-drop checks (`E-ADT-*`), and (4) worked `POS-01`..`04` & `NEG-01`..`04` repair diagnostics with zero changes to `crates/laminar-lpvm/` or `crates/laminar-verify/`.
+- **verify**: `./gate && ./gate --self-test`
+
+### C-057: Specify parallel `OverflowSafeSet` projection, exact CSR `W > 64` C99 predecessor scheduling, and `--strict-tco` enforcement
+- **depends_on**: `C-055`
+- **owns**: `specs/021-parallel-elision-and-strict-tco.md`
+- **effort**: `deep`
+- **because**: Under `emit-c --threads >= 2`, `Parallel-OverflowSafe-Reset` (`specs/017-c99-parallel-and-slab-pools.md` §1.2) passes an empty `OverflowSafeSet` so `parallel_plan.lpvm` reactions fall back to `lam_*_i64_checked` (`OQ-017-1`), folded `W > 64` C99 graphs serialize conservatively on modulo-64 chain collisions (`OQ-017-2`), and non-tail intra-SCC mutual recursion falls back silently to `O(depth)` C stack frames without an opt-in hard-real-time rejection mode (`OQ-016-2`); formalizing all three preserves `--strict-i64` totality and `1`-vs-`N` determinism before implementation (`DEC-004`, `docs/roadmap.md` Bridges 1 & 4).
+- **postcondition**: Specification 021 conforms to `G06` (all 5 canonical sections), formalizing (1) sound `OverflowSafeSet` projection onto `parallel_plan.lpvm` reactions across `crates/laminar-verify/` and `crates/laminar-pipeline/` so proven overflow-free `i64` ops regain branch-free `uint64_t` fast paths under `emit-c --threads >= 2` without coordinate misalignment (`OQ-017-1`), (2) static CSR `remaining_preds[rank]` predecessor-count scheduling in `crates/laminar-codegen/` when `W > 64` recovering exact DAG concurrency at `O(|E_γ|)` static table cost (`OQ-017-2`), (3) opt-in `--strict-tco` enforcement rejecting non-tail or mismatched-return intra-SCC mutual-recursion edges with structured `E-CODEGEN-NON-TAIL-SCC` diagnostics (`OQ-016-2`), and (4) worked `POS-01`..`04` & `NEG-01`..`04` repair diagnostics.
+- **verify**: `./gate && ./gate --self-test`
+
+### C-058: Specify non-blocking physical-action networking ingress and nominal ADT CLI pretty-printing/parsing
+- **depends_on**: `C-055`
+- **owns**: `specs/022-physical-ingress-and-adt-cli.md`
+- **effort**: `deep`
+- **because**: Horizon 7 standardized clock, timer, and loopback-socket host drivers (`specs/018-bitwise-and-monitored-c99-ffi.md`), but live network reactors still lack a non-blocking UDP/TCP physical-action ingress pump (`PhysicalIngressPump`) and POSIX `poll()` C99 daemon loop (`OQ-018-3`), while `laminar run --arg` and stdout still format and parse erased structural tuples/sums instead of nominal `Struct { ... }` / `Enum::Variant(...)` ADT literals (`OQ-015-4`, `OQ-019-4`, `DEC-004`, `docs/roadmap.md` Bridges 2, 3 & 4).
+- **postcondition**: Specification 022 conforms to `G06` (all 5 canonical sections), formalizing (1) `#![forbid(unsafe_code)]` `PhysicalIngressPump` in `crates/laminar-pipeline/` pumping non-blocking UDP/TCP datagrams/frames into bounded `ReactorSim::try_push_physical` with deterministic `PushOutcome::Full` backpressure, mock-deterministic replay parity, and `ShutdownMode` drainage (`specs/007-host-ffi.md`), (2) POSIX `poll()`-driven C99 physical-action daemon loop emission in `crates/laminar-codegen/` coupled with bounded tag-epoch reclamation (`OQ-018-3`), (3) optional nominal ADT/monomorphization debug metadata on `ParsedSurfaceProgram` enabling `laminar run --arg` nominal literal parsing and pretty-printing with structural fallback compatibility (`OQ-015-4`, `OQ-019-4`), and (4) worked `POS-01`..`04` & `NEG-01`..`04` repair diagnostics.
+- **verify**: `./gate && ./gate --self-test`
+
+### C-059: Implement Stage-1 monomorphized generic procedures, local constructor inference, nested/or-patterns, and nominal ADT debug metadata
+- **depends_on**: `C-056`
+- **owns**: `crates/laminar-syntax/`
+- **effort**: `standard`
+- **because**: Implementing generic procedures (`OQ-019-1`), local target-typed constructor inference, nested/`|` or-patterns (`OQ-015-3`), and optional nominal ADT debug metadata strictly inside `crates/laminar-syntax/` keeps `crates/laminar-lpvm/` and `crates/laminar-verify/` untouched and runs completely disjoint from `C-060` and `C-061` in Wave 26.
+- **postcondition**: `crates/laminar-syntax/` implements Stage-1 monomorphized generic procedures, local bidirectional target-typed constructor inference, nested and `|` or-pattern desugaring preserving exhaustiveness/redundancy/linear-drop checks (`E-ADT-*`), and optional nominal ADT debug metadata on `ParsedSurfaceProgram` per `C-056` with zero changes to `crates/laminar-lpvm/` or `crates/laminar-verify/`, passing all `C-056` `POS`/`NEG` unit and integration tests with zero clippy warnings.
+- **verify**: `cargo test --offline -p laminar-syntax`
+
+### C-060: Implement `parallel_plan.lpvm` `OverflowSafeSet` projection and `PhysicalIngressPump` UDP/TCP physical-action ingress
+- **depends_on**: `C-057`, `C-058`
+- **owns**: `crates/laminar-lpvm/`, `crates/laminar-verify/`, `crates/laminar-pipeline/`
+- **effort**: `standard`
+- **because**: Parallel C99 codegen requires verified `OverflowSafeSet` coordinates projected onto `parallel_plan.lpvm` (`OQ-017-1`), and pure-`std` Rust reactors require a `#![forbid(unsafe_code)]` non-blocking UDP/TCP `PhysicalIngressPump` feeding `ReactorSim::try_push_physical` (`OQ-018-3`), cleanly isolated from `crates/laminar-syntax/` and `crates/laminar-codegen/` in Wave 26.
+- **postcondition**: `crates/laminar-lpvm/`, `crates/laminar-verify/`, and `crates/laminar-pipeline/` implement (1) sound `OverflowSafeSet` projection onto `parallel_plan.lpvm` exposed on `CompiledArtifact` (`OQ-017-1`, per `C-057`) without coordinate misalignment or weakening `--strict-i64`, and (2) `#![forbid(unsafe_code)]` `PhysicalIngressPump` pumping non-blocking UDP/TCP ingress into `ReactorSim::try_push_physical` with deterministic `PushOutcome::Full` backpressure, mock-deterministic replay parity, and clean `ShutdownMode` drainage (`OQ-018-3`, per `C-058`), passing all unit and integration tests across all three crates with zero clippy warnings.
+- **verify**: `cargo test --offline -p laminar-lpvm && cargo test --offline -p laminar-verify && cargo test --offline -p laminar-pipeline`
+
+### C-061: Implement parallel `OverflowSafeSet` fast paths, exact CSR `W > 64` predecessor scheduling, `--strict-tco`, and POSIX `poll()` C99 daemon loop
+- **depends_on**: `C-057`, `C-058`
+- **owns**: `crates/laminar-codegen/`
+- **effort**: `standard`
+- **because**: Isolating all four Horizon-8 C99 codegen upgrades inside `crates/laminar-codegen/` keeps Wave 26 strictly disjoint from `C-059` and `C-060` while delivering parallel branch-free `i64` fast paths (`OQ-017-1`), exact `W > 64` CSR DAG scheduling (`OQ-017-2`), compile-time `--strict-tco` `E-CODEGEN-NON-TAIL-SCC` enforcement (`OQ-016-2`), and a POSIX `poll()` C99 physical-action daemon loop (`OQ-018-3`).
+- **postcondition**: `crates/laminar-codegen/` implements (1) parallel `OverflowSafeSet` branch-free `uint64_t` fast paths under `emit-c --threads >= 2` (`OQ-017-1`), (2) exact static CSR `remaining_preds[rank]` predecessor scheduling when `W > 64` (`OQ-017-2`), (3) `--strict-tco` rejecting non-tail or mismatched-return intra-SCC mutual recursion with structured `E-CODEGEN-NON-TAIL-SCC` diagnostics (`OQ-016-2`), and (4) POSIX `poll()`-driven C99 physical-action daemon loop emission with bounded tag-epoch reclamation (`OQ-018-3`) per `C-057` and `C-058`, verified with `cc -std=c99 -Wall -Wextra -Werror -pedantic -O2` differential and negative oracle tests with zero clippy warnings.
+- **verify**: `cargo test --offline -p laminar-codegen`
+
+### C-062: Wire `--strict-tco` and nominal ADT CLI I/O, add Horizon-8 showcase examples & repair benchmarks, and lock full CLI/C99 differential e2e checks
+- **depends_on**: `C-059`, `C-060`, `C-061`
+- **owns**: `examples/`, `benchmarks/`, `crates/laminar-cli/src/`, `crates/laminar-cli/tests/cli_e2e.rs`, `crates/laminar-cli/tests/examples_gallery.rs`, `crates/laminar-cli/tests/repair_benchmarks.rs`
+- **effort**: `light`
+- **because**: Closing Horizon 8 exposes `--strict-tco` and nominal ADT CLI literal pretty-printing/parsing (`OQ-015-4`, `OQ-019-4`) in `crates/laminar-cli/`, expands `examples/` and `benchmarks/` with Horizon-8 generic-procedure/pattern, `--strict-tco`, parallel-elision, and physical-ingress workloads, and locks full CLI/C99 differential equivalence across the workspace.
+- **postcondition**: `crates/laminar-cli/` supports `--strict-tco` (`E-CODEGEN-NON-TAIL-SCC`) and nominal ADT literal parsing and pretty-printing (`Struct { ... }`, `Enum::Variant(...)`) with structural fallback and deterministic exit codes; `examples/` and `benchmarks/` include Horizon-8 showcase programs and broken/gold repair cases; and `crates/laminar-cli/tests/cli_e2e.rs`, `crates/laminar-cli/tests/examples_gallery.rs`, and `crates/laminar-cli/tests/repair_benchmarks.rs` pass end-to-end differential checks alongside the full workspace test and gate suites.
+- **verify**: `cargo test --offline && ./gate && ./gate --self-test`
 
 ## Done
 
@@ -54,12 +108,7 @@ _Empty (Horizon 7 complete — scope Horizon 8 cards with the human auditor)._
 - `C-021`: Implement `crates/laminar-cli/` `--package-root <dir>` multi-file driver, `--arg 'b"..."'` literal I/O, and Stage-5.5 `E-FFI-UNBOUND-EXTERN` CLI checks (`5/5` unit + binary e2e tests, `2026-12-06`).
 - `C-020`: Implement `crates/laminar-syntax/` 3-color DFS multi-file `.lam` loader (`G_mod`, `E-IMPORT-*`, `slug(stem)__name` linker), `b"..."` lexer (`E-LEX-*`), and contextual `ActionAttr` `capacity` parser (`16/16` tests, `2026-12-06`).
 - `C-019`: Implement `crates/laminar-pipeline/` `Extern-Effect-Default` (fixing `BUG-005`), `validate_host_bindings`, `ReactorSim::try_push_physical`, `_lifecycle_{startup,shutdown}_*` synthesis, and `ShutdownMode` drainage (`15/15` tests, `2026-12-06`).
-- `C-018`: Implement `crates/laminar-lpvm/` `!Bytes` builtins (`const_bytes`, `len_bytes`, `get_byte`, `eq_bytes`, `append_bytes`), capability-safe `HostRegistry` & `HostCallCtx`, and Layer-2 `E-FFI-LINEAR-VIOLATION` checks (`16/16` tests, `2026-12-06`).
-- `C-017`: Implement `crates/laminar-reactor/` bounded `physical action` `capacity` (`DEFAULT_PHYSICAL_CAPACITY`), `E-REACTOR-INVALID-CAPACITY`, `E-REACTOR-PHYSICAL-SCHEDULE`, `PushOutcome`, and `clamp_physical_floor` (`25/25` tests, `2026-12-06`).
-- `C-016`: Implement `LpvmVal::Bytes`, `λ_F⁰` `T-Bytes` typing & `const_bytes` lowering, and `Oct_≠` `!Bytes` length seeding + 3-measure `append_bytes` projection across `laminar-{core,flow,verify}` (`60/60` tests, `2026-12-06`).
-- `C-015`: Specify capability-safe safe-Rust host FFI bindings (`HostRegistry`, `HostCallCtx`, `Extern-Effect-Default`) and bounded `physical action` ingress (`PushOutcome`, `ShutdownMode`) in `specs/007-host-ffi.md` (`2026-12-06`).
-- `C-014`: Specify immutable byte-slice literals (`b"..." : !Bytes`), companion `!Bytes` primitives, and static `Oct_≠` `len` seeding in `specs/006-byte-literals.md` (`2026-12-06`).
 - `C-013`: Specify multi-file `.lam` module imports (`import "..." exposing (...);`), `package_root`-confined 3-color DFS DAGs (`G_mod`), and prefix-free symbol linking in `specs/005-module-imports.md` (`2026-12-06`).
 - `C-000`: Bootstrap repository governance, foundations synthesis, and sub-second mechanical gates (`2026-12-05`).
 
-_Archived Horizon-1 completed cards `C-001`–`C-012` (core compiler, `specs/` `001`–`004`, `2026-12-05`; preserved in git history) to keep `## Done` within `G04`'s 50-entry rolling cap while retaining `C-000` and all `JOURNAL.md`-cited cards._
+_Archived completed cards `C-001`–`C-012` (Horizon-1 core compiler, `specs/001-flow-to-lpvm.md`–`specs/004-surface-and-pipeline.md`, `2026-12-05`) and `C-014`–`C-018` (Horizon-2 byte literals & host FFI core, `specs/006-byte-literals.md`–`specs/007-host-ffi.md`, `2026-12-06`; all preserved in git history) to keep `## Done` within `G04`'s 50-entry rolling cap while retaining `C-000` and all `JOURNAL.md`-cited cards._

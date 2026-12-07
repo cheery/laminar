@@ -49,6 +49,9 @@ enum ContractTargetCtx<'a> {
 struct Parser<'a> {
     source: &'a str,
     tokens: Vec<Token>,
+    /// Precomputed `O(n)` balanced-parenthesis jump table mapping each `LParen` token index
+    /// to its matching `RParen` token index (`specs/019-generic-adts.md` §2.4).
+    matching_rparen: Vec<Option<usize>>,
     pos: usize,
     needed_assert_ops: BTreeMap<String, Span>,
     needed_div_op: Option<Span>,
@@ -56,13 +59,32 @@ struct Parser<'a> {
 
 impl<'a> Parser<'a> {
     fn new(source: &'a str, tokens: Vec<Token>) -> Self {
+        let mut matching_rparen = vec![None; tokens.len()];
+        let mut lparen_stack: Vec<usize> = Vec::new();
+        for (idx, tok) in tokens.iter().enumerate() {
+            match tok.kind {
+                TokenKind::LParen => lparen_stack.push(idx),
+                TokenKind::RParen => {
+                    if let Some(open_idx) = lparen_stack.pop() {
+                        matching_rparen[open_idx] = Some(idx);
+                    }
+                }
+                _ => {}
+            }
+        }
         Self {
             source,
             tokens,
+            matching_rparen,
             pos: 0,
             needed_assert_ops: BTreeMap::new(),
             needed_div_op: None,
         }
+    }
+
+    fn peek_after_balanced_parens(&self, lparen_pos: usize) -> Option<&TokenKind> {
+        let rp = self.matching_rparen.get(lparen_pos).copied().flatten()?;
+        self.tokens.get(rp + 1).map(|t| &t.kind)
     }
 
     fn cur(&self) -> &Token {
@@ -388,9 +410,94 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parse_type_param_list(
+        &mut self,
+        decl_kind: &str,
+        decl_name: &str,
+    ) -> ParseResult<Vec<(String, Span)>> {
+        if self.peek() == &TokenKind::RParen {
+            return Err(Box::new(
+                Diagnostic::new(
+                    E_PARSE_UNEXPECTED_TOKEN,
+                    self.cur().span.clone(),
+                    format!(
+                        "Empty type parameter list `()` is not permitted on `{decl_kind} {decl_name}`."
+                    ),
+                )
+                .with_repairs([
+                    format!(
+                        "Omit `()` for a monomorphic `{decl_kind} {decl_name} {{ ... }}`"
+                    ),
+                    format!(
+                        "supply at least one type parameter (e.g., `{decl_kind} {decl_name}(T) {{ ... }}`)"
+                    ),
+                ])
+                .with_blind_spot(UNEXPECTED_TOKEN_BLIND_SPOT),
+            ));
+        }
+        let mut type_params = Vec::new();
+        while self.peek() != &TokenKind::RParen && self.peek() != &TokenKind::Eof {
+            let (p_name, p_span) = self.expect_ident("type parameter name")?;
+            type_params.push((p_name, p_span));
+            if self.eat(&TokenKind::Comma).is_none() {
+                break;
+            }
+        }
+        let _ = self.expect(&TokenKind::RParen, "`)` closing type parameter list")?;
+        Ok(type_params)
+    }
+
+    fn parse_type_arg_list(&mut self, owner: &str) -> ParseResult<(Vec<SurfaceType>, Span)> {
+        if self.peek() == &TokenKind::RParen {
+            return Err(Box::new(
+                Diagnostic::new(
+                    E_PARSE_UNEXPECTED_TOKEN,
+                    self.cur().span.clone(),
+                    format!("Empty type argument list `()` is not permitted on `{owner}`."),
+                )
+                .with_repairs([
+                    format!("Omit `()` if `{owner}` is monomorphic"),
+                    format!("supply at least one type argument (e.g., `{owner}(Int)`)"),
+                ])
+                .with_blind_spot(UNEXPECTED_TOKEN_BLIND_SPOT),
+            ));
+        }
+        let mut args = Vec::new();
+        while self.peek() != &TokenKind::RParen && self.peek() != &TokenKind::Eof {
+            let (arg_ty, _) = self.parse_plain_type()?;
+            if self.peek() == &TokenKind::Slash {
+                return Err(Box::new(
+                    Diagnostic::new(
+                        E_PARSE_UNEXPECTED_TOKEN,
+                        self.cur().span.clone(),
+                        format!(
+                            "Flow lens type `{arg_ty} / ...` cannot be nested inside type arguments of `{owner}(...)`."
+                        ),
+                    )
+                    .with_repair(format!(
+                        "Pass plain type arguments inside `{owner}(...)` and place `/` at parameter or return boundary (`x: {owner}(A) / {owner}(B)`)"
+                    ))
+                    .with_blind_spot(UNEXPECTED_TOKEN_BLIND_SPOT),
+                ));
+            }
+            self.reject_curried_arrow("type argument", &arg_ty.to_string())?;
+            args.push(arg_ty);
+            if self.eat(&TokenKind::Comma).is_none() {
+                break;
+            }
+        }
+        let rp = self.expect(&TokenKind::RParen, "`)` closing type argument list")?;
+        Ok((args, rp.span))
+    }
+
     fn parse_struct_decl(&mut self) -> ParseResult<SurfaceStructDecl> {
         let st_tok = self.expect_kw(Keyword::Struct)?;
         let (name, name_span) = self.expect_ident("struct type name")?;
+        let type_params = if self.eat(&TokenKind::LParen).is_some() {
+            self.parse_type_param_list("struct", &name)?
+        } else {
+            Vec::new()
+        };
         let _ = self.expect(&TokenKind::LBrace, "`{` opening `struct` fields")?;
         let fields = self.parse_field_decl_list()?;
         let rb = self.expect(&TokenKind::RBrace, "`}` closing `struct` declaration")?;
@@ -398,6 +505,7 @@ impl<'a> Parser<'a> {
             display_name: name.clone(),
             name,
             name_span,
+            type_params,
             fields,
             span: st_tok.span.merge(&rb.span),
         })
@@ -426,6 +534,11 @@ impl<'a> Parser<'a> {
     fn parse_enum_decl(&mut self) -> ParseResult<SurfaceEnumDecl> {
         let en_tok = self.expect_kw(Keyword::Enum)?;
         let (name, name_span) = self.expect_ident("enum type name")?;
+        let type_params = if self.eat(&TokenKind::LParen).is_some() {
+            self.parse_type_param_list("enum", &name)?
+        } else {
+            Vec::new()
+        };
         let _ = self.expect(&TokenKind::LBrace, "`{` opening `enum` variants")?;
         let mut variants = Vec::new();
         while self.peek() != &TokenKind::RBrace && self.peek() != &TokenKind::Eof {
@@ -464,6 +577,7 @@ impl<'a> Parser<'a> {
             display_name: name.clone(),
             name,
             name_span,
+            type_params,
             variants,
             span: en_tok.span.merge(&rb.span),
         })
@@ -869,23 +983,9 @@ impl<'a> Parser<'a> {
             TokenKind::Ident(name) => {
                 let start = self.advance().span;
                 if self.eat(&TokenKind::LParen).is_some() {
-                    let (arg_ty, _) = self.parse_plain_type()?;
-                    if self.peek() == &TokenKind::Slash {
-                        return Err(Box::new(Diagnostic::new(
-                            E_PARSE_UNEXPECTED_TOKEN,
-                            self.cur().span.clone(),
-                            format!(
-                                "Flow lens type `{arg_ty} / ...` cannot be nested inside parameterized resource `{name}(...)`."
-                            ),
-                        )
-                        .with_repair(format!(
-                            "Pass a plain type inside `{name}(...)` and place `/` at parameter or return boundary (`xs: {name}(A) / {name}(B)`)"
-                        ))
-                        .with_blind_spot(UNEXPECTED_TOKEN_BLIND_SPOT)));
-                    }
-                    let end = self.expect(&TokenKind::RParen, "`)`")?.span;
+                    let (args, end) = self.parse_type_arg_list(&name)?;
                     let sp = start.merge(&end);
-                    Ok((SurfaceType::named_app(name, arg_ty, sp.clone()), sp))
+                    Ok((SurfaceType::named_app(name, args, sp.clone()), sp))
                 } else {
                     Ok((SurfaceType::named(name, start.clone()), start))
                 }
@@ -1458,8 +1558,15 @@ impl<'a> Parser<'a> {
                 return Ok(SurfaceExpr::let_pair(left, right, val, rest, sp));
             }
 
-            if self.peek_is_ident_or_proj() && self.peek_next() == &TokenKind::LBrace {
+            if self.peek_is_ident_or_proj()
+                && matches!(self.peek_next(), TokenKind::LBrace | TokenKind::LParen)
+            {
                 let (struct_name, struct_span) = self.expect_ident("struct name")?;
+                let type_args = if self.eat(&TokenKind::LParen).is_some() {
+                    self.parse_type_arg_list(&struct_name)?.0
+                } else {
+                    Vec::new()
+                };
                 let _ = self.expect(&TokenKind::LBrace, "`{` opening struct pattern")?;
                 let (fields, has_rest, rest_span) = self.parse_field_pat_list()?;
                 let _ = self.expect(&TokenKind::RBrace, "`}` closing struct pattern")?;
@@ -1481,6 +1588,7 @@ impl<'a> Parser<'a> {
                     SurfaceExprKind::LetStruct {
                         struct_name,
                         struct_span,
+                        type_args,
                         fields,
                         has_rest,
                         rest_span,
@@ -1974,8 +2082,15 @@ impl<'a> Parser<'a> {
                     let sp = let_tok.span.merge(&body.span);
                     return Ok(SurfaceExpr::let_pair(left, right, val, body, sp));
                 }
-                if self.peek_is_ident_or_proj() && self.peek_next() == &TokenKind::LBrace {
+                if self.peek_is_ident_or_proj()
+                    && matches!(self.peek_next(), TokenKind::LBrace | TokenKind::LParen)
+                {
                     let (struct_name, struct_span) = self.expect_ident("struct name")?;
+                    let type_args = if self.eat(&TokenKind::LParen).is_some() {
+                        self.parse_type_arg_list(&struct_name)?.0
+                    } else {
+                        Vec::new()
+                    };
                     let _ = self.expect(&TokenKind::LBrace, "`{` opening struct pattern")?;
                     let (fields, has_rest, rest_span) = self.parse_field_pat_list()?;
                     let _ = self.expect(&TokenKind::RBrace, "`}` closing struct pattern")?;
@@ -1997,6 +2112,7 @@ impl<'a> Parser<'a> {
                         SurfaceExprKind::LetStruct {
                             struct_name,
                             struct_span,
+                            type_args,
                             fields,
                             has_rest,
                             rest_span,
@@ -2091,37 +2207,13 @@ impl<'a> Parser<'a> {
             TokenKind::Ident(name) => {
                 let id_tok = self.advance();
                 if self.eat(&TokenKind::ColonColon).is_some() {
-                    let (variant_name, variant_span) =
-                        self.expect_ident("enum variant name after `::`")?;
-                    let (payload, end_span) = if self.eat(&TokenKind::LParen).is_some() {
-                        let mut args = Vec::new();
-                        while self.peek() != &TokenKind::RParen && self.peek() != &TokenKind::Eof {
-                            args.push(self.parse_expr(local_vars)?);
-                            if self.eat(&TokenKind::Comma).is_none() {
-                                break;
-                            }
-                        }
-                        let rp = self.expect(&TokenKind::RParen, "`)` closing variant arguments")?;
-                        (SurfaceVariantInit::Tuple(args), rp.span)
-                    } else if allow_struct_lit && self.eat(&TokenKind::LBrace).is_some() {
-                        let fields = self.parse_field_init_list(local_vars)?;
-                        let rb =
-                            self.expect(&TokenKind::RBrace, "`}` closing struct variant literal")?;
-                        (SurfaceVariantInit::Struct(fields), rb.span)
-                    } else {
-                        (SurfaceVariantInit::Unit, variant_span.clone())
-                    };
-                    let sp = id_tok.span.merge(&end_span);
-                    Ok(SurfaceExpr::new(
-                        SurfaceExprKind::EnumLit {
-                            enum_name: name,
-                            enum_span: id_tok.span,
-                            variant_name,
-                            variant_span,
-                            payload,
-                        },
-                        sp,
-                    ))
+                    self.parse_enum_lit_after_colons(
+                        name,
+                        id_tok.span,
+                        Vec::new(),
+                        local_vars,
+                        allow_struct_lit,
+                    )
                 } else if allow_struct_lit && self.eat(&TokenKind::LBrace).is_some() {
                     let fields = self.parse_field_init_list(local_vars)?;
                     let rb = self.expect(&TokenKind::RBrace, "`}` closing struct literal")?;
@@ -2130,23 +2222,58 @@ impl<'a> Parser<'a> {
                         SurfaceExprKind::StructLit {
                             name,
                             name_span: id_tok.span,
+                            type_args: Vec::new(),
                             fields,
                         },
                         sp,
                     ))
-                } else if self.eat(&TokenKind::LParen).is_some() {
-                    let mut args = self.parse_call_arg_list(local_vars)?;
-                    let rp = self.expect(&TokenKind::RParen, "`)`")?;
-                    let sp = id_tok.span.merge(&rp.span);
-                    if local_vars.contains(&name) && args.len() == 1 {
-                        let arg = args.remove(0);
-                        Ok(SurfaceExpr::apply_closure(
-                            SurfaceExpr::var(name, id_tok.span),
-                            arg,
+                } else if self.peek() == &TokenKind::LParen {
+                    let after = self.peek_after_balanced_parens(self.pos).cloned();
+                    if after == Some(TokenKind::ColonColon) {
+                        let _ = self.advance();
+                        let (type_args, _) = self.parse_type_arg_list(&name)?;
+                        let _ = self.expect(
+                            &TokenKind::ColonColon,
+                            "`::` after generic enum type arguments",
+                        )?;
+                        self.parse_enum_lit_after_colons(
+                            name,
+                            id_tok.span,
+                            type_args,
+                            local_vars,
+                            allow_struct_lit,
+                        )
+                    } else if allow_struct_lit && after == Some(TokenKind::LBrace) {
+                        let _ = self.advance();
+                        let (type_args, _) = self.parse_type_arg_list(&name)?;
+                        let _ = self.expect(&TokenKind::LBrace, "`{` opening struct literal")?;
+                        let fields = self.parse_field_init_list(local_vars)?;
+                        let rb = self.expect(&TokenKind::RBrace, "`}` closing struct literal")?;
+                        let sp = id_tok.span.merge(&rb.span);
+                        Ok(SurfaceExpr::new(
+                            SurfaceExprKind::StructLit {
+                                name,
+                                name_span: id_tok.span,
+                                type_args,
+                                fields,
+                            },
                             sp,
                         ))
                     } else {
-                        Ok(SurfaceExpr::call(name, args, sp))
+                        let _ = self.advance();
+                        let mut args = self.parse_call_arg_list(local_vars)?;
+                        let rp = self.expect(&TokenKind::RParen, "`)`")?;
+                        let sp = id_tok.span.merge(&rp.span);
+                        if local_vars.contains(&name) && args.len() == 1 {
+                            let arg = args.remove(0);
+                            Ok(SurfaceExpr::apply_closure(
+                                SurfaceExpr::var(name, id_tok.span),
+                                arg,
+                                sp,
+                            ))
+                        } else {
+                            Ok(SurfaceExpr::call(name, args, sp))
+                        }
                     }
                 } else {
                     Ok(SurfaceExpr::var(name, id_tok.span))
@@ -2171,6 +2298,46 @@ impl<'a> Parser<'a> {
                 ["Write a value expression (`x`, `42`, `f(x)`, `Struct { ... }`, `Enum::Variant`, `match ... { ... }`, `if ... { ... } else { ... }`, or `{ ... }`)".to_string()],
             )),
         }
+    }
+
+    fn parse_enum_lit_after_colons(
+        &mut self,
+        enum_name: String,
+        enum_span: Span,
+        type_args: Vec<SurfaceType>,
+        local_vars: &BTreeSet<String>,
+        allow_struct_lit: bool,
+    ) -> ParseResult<SurfaceExpr> {
+        let (variant_name, variant_span) = self.expect_ident("enum variant name after `::`")?;
+        let (payload, end_span) = if self.eat(&TokenKind::LParen).is_some() {
+            let mut args = Vec::new();
+            while self.peek() != &TokenKind::RParen && self.peek() != &TokenKind::Eof {
+                args.push(self.parse_expr(local_vars)?);
+                if self.eat(&TokenKind::Comma).is_none() {
+                    break;
+                }
+            }
+            let rp = self.expect(&TokenKind::RParen, "`)` closing variant arguments")?;
+            (SurfaceVariantInit::Tuple(args), rp.span)
+        } else if allow_struct_lit && self.eat(&TokenKind::LBrace).is_some() {
+            let fields = self.parse_field_init_list(local_vars)?;
+            let rb = self.expect(&TokenKind::RBrace, "`}` closing struct variant literal")?;
+            (SurfaceVariantInit::Struct(fields), rb.span)
+        } else {
+            (SurfaceVariantInit::Unit, variant_span.clone())
+        };
+        let sp = enum_span.merge(&end_span);
+        Ok(SurfaceExpr::new(
+            SurfaceExprKind::EnumLit {
+                enum_name,
+                enum_span,
+                type_args,
+                variant_name,
+                variant_span,
+                payload,
+            },
+            sp,
+        ))
     }
 
     fn parse_field_init_list(
@@ -2399,6 +2566,11 @@ impl<'a> Parser<'a> {
         }
 
         let (enum_name, enum_span) = self.expect_ident("enum type name or `_` in `match` arm")?;
+        let type_args = if self.eat(&TokenKind::LParen).is_some() {
+            self.parse_type_arg_list(&enum_name)?.0
+        } else {
+            Vec::new()
+        };
         let _ = self.expect(&TokenKind::ColonColon, "`::` in `Enum::Variant` pattern")?;
         let (variant_name, variant_span) = self.expect_ident("enum variant name after `::`")?;
 
@@ -2432,9 +2604,10 @@ impl<'a> Parser<'a> {
             kind: SurfaceMatchPatKind::Variant {
                 enum_name,
                 enum_span,
+                type_args,
                 variant_name,
                 variant_span,
-                payload,
+                payload: Box::new(payload),
             },
             span: sp,
         })
@@ -2442,7 +2615,7 @@ impl<'a> Parser<'a> {
 
     fn insert_match_pat_locals(pat: &SurfaceMatchPat, scope: &mut BTreeSet<String>) {
         if let SurfaceMatchPatKind::Variant { payload, .. } = &pat.kind {
-            match payload {
+            match payload.as_ref() {
                 SurfaceMatchPatPayload::Unit => {}
                 SurfaceMatchPatPayload::Tuple(bindings) => {
                     for (b, _) in bindings {

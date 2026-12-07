@@ -33,10 +33,10 @@ pub enum SurfaceTypeKind {
     /// Bare type identifier: built-in resource (`Buf`, `Bytes`, `Handle`, ...) or
     /// nominal `struct`/`enum` (canonicalized by `loader.rs` in multi-file packages).
     Named(String),
-    /// Parameterized resource or invalid ADT type application (`List(T)`, `Zip(T)`, `S(Int)`).
+    /// Parameterized resource or generic ADT type application (`List(T)`, `Zip(T)`, `Pair(A, B)`).
     NamedApp {
         name: String,
-        arg: Box<SurfaceType>,
+        args: Vec<SurfaceType>,
     },
     Tensor(Box<SurfaceType>, Box<SurfaceType>),
     Sum(Box<SurfaceType>, Box<SurfaceType>),
@@ -76,11 +76,11 @@ impl SurfaceType {
         Self::new(SurfaceTypeKind::Named(name.into()), span)
     }
 
-    pub fn named_app(name: impl Into<String>, arg: SurfaceType, span: Span) -> Self {
+    pub fn named_app(name: impl Into<String>, args: Vec<SurfaceType>, span: Span) -> Self {
         Self::new(
             SurfaceTypeKind::NamedApp {
                 name: name.into(),
-                arg: Box::new(arg),
+                args,
             },
             span,
         )
@@ -124,9 +124,13 @@ impl SurfaceType {
             | (SurfaceTypeKind::Shared(a), SurfaceTypeKind::Shared(b)) => a.eq_ignore_span(b),
             (SurfaceTypeKind::Named(a), SurfaceTypeKind::Named(b)) => a == b,
             (
-                SurfaceTypeKind::NamedApp { name: n1, arg: a1 },
-                SurfaceTypeKind::NamedApp { name: n2, arg: a2 },
-            ) => n1 == n2 && a1.eq_ignore_span(a2),
+                SurfaceTypeKind::NamedApp { name: n1, args: a1 },
+                SurfaceTypeKind::NamedApp { name: n2, args: a2 },
+            ) => {
+                n1 == n2
+                    && a1.len() == a2.len()
+                    && a1.iter().zip(a2.iter()).all(|(x, y)| x.eq_ignore_span(y))
+            }
             (SurfaceTypeKind::Tensor(l1, r1), SurfaceTypeKind::Tensor(l2, r2))
             | (SurfaceTypeKind::Sum(l1, r1), SurfaceTypeKind::Sum(l2, r2)) => {
                 l1.eq_ignore_span(l2) && r1.eq_ignore_span(r2)
@@ -179,7 +183,16 @@ impl fmt::Display for SurfaceType {
             SurfaceTypeKind::Bool => f.write_str("Bool"),
             SurfaceTypeKind::Maybe(inner) => write!(f, "Maybe({inner})"),
             SurfaceTypeKind::Named(name) => f.write_str(name),
-            SurfaceTypeKind::NamedApp { name, arg } => write!(f, "{name}({arg})"),
+            SurfaceTypeKind::NamedApp { name, args } => {
+                write!(f, "{name}(")?;
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{a}")?;
+                }
+                f.write_str(")")
+            }
             SurfaceTypeKind::Tensor(l, r) => {
                 l.fmt_atom(f)?;
                 f.write_str(" ⊗ ")?;
@@ -307,7 +320,7 @@ pub struct SurfaceFieldDecl {
     pub span: Span,
 }
 
-/// Top-level `struct Name { FieldDeclList? }` declaration (`specs/015` §2.2).
+/// Top-level `struct Name(P_1, ..., P_k)? { FieldDeclList? }` declaration (`specs/015` §2.2 & `specs/019` §2.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SurfaceStructDecl {
     /// Canonical ADT name (equals `display_name` in single-file or entry module `v_0`;
@@ -316,6 +329,8 @@ pub struct SurfaceStructDecl {
     /// Original surface source identifier for human-readable diagnostics.
     pub display_name: String,
     pub name_span: Span,
+    /// Declared type parameters (`Vec::new()` for monomorphic structs).
+    pub type_params: Vec<(String, Span)>,
     pub fields: Vec<SurfaceFieldDecl>,
     pub span: Span,
 }
@@ -337,7 +352,7 @@ pub struct SurfaceVariantDecl {
     pub span: Span,
 }
 
-/// Top-level `enum Name { VariantList? }` declaration (`specs/015` §2.2).
+/// Top-level `enum Name(P_1, ..., P_k)? { VariantList? }` declaration (`specs/015` §2.2 & `specs/019` §2.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SurfaceEnumDecl {
     /// Canonical ADT name (`slug(stem)__name` for non-root modules).
@@ -345,6 +360,8 @@ pub struct SurfaceEnumDecl {
     /// Original surface source identifier for human-readable diagnostics.
     pub display_name: String,
     pub name_span: Span,
+    /// Declared type parameters (`Vec::new()` for monomorphic enums).
+    pub type_params: Vec<(String, Span)>,
     pub variants: Vec<SurfaceVariantDecl>,
     pub span: Span,
 }
@@ -413,9 +430,11 @@ pub enum SurfaceMatchPatKind {
     Variant {
         enum_name: String,
         enum_span: Span,
+        /// Optional explicit type arguments on a generic enum pattern (`Result(Buf, Int)::Ok(b)`).
+        type_args: Vec<SurfaceType>,
         variant_name: String,
         variant_span: Span,
-        payload: SurfaceMatchPatPayload,
+        payload: Box<SurfaceMatchPatPayload>,
     },
 }
 
@@ -482,6 +501,8 @@ pub enum SurfaceExprKind {
     LetStruct {
         struct_name: String,
         struct_span: Span,
+        /// Optional explicit type arguments on a generic struct destructuring pattern (`let Pair(Int, Buf) { ... } = p;`).
+        type_args: Vec<SurfaceType>,
         fields: Vec<SurfaceFieldPat>,
         has_rest: bool,
         rest_span: Option<Span>,
@@ -523,11 +544,15 @@ pub enum SurfaceExprKind {
     StructLit {
         name: String,
         name_span: Span,
+        /// Explicit type arguments for generic structs (`Pair(Int, Buf) { ... }`).
+        type_args: Vec<SurfaceType>,
         fields: Vec<SurfaceFieldInit>,
     },
     EnumLit {
         enum_name: String,
         enum_span: Span,
+        /// Explicit type arguments for generic enums (`Result(Buf, Int)::Ok(b)`).
+        type_args: Vec<SurfaceType>,
         variant_name: String,
         variant_span: Span,
         payload: SurfaceVariantInit,
@@ -539,8 +564,8 @@ pub enum SurfaceExprKind {
     },
     Closure {
         param_name: String,
-        param_ty: SurfaceParamType,
-        ret_ty: SurfaceType,
+        param_ty: Box<SurfaceParamType>,
+        ret_ty: Box<SurfaceType>,
         body: Box<SurfaceExpr>,
     },
     ApplyClosure {
@@ -748,8 +773,8 @@ impl SurfaceExpr {
         Self::new(
             SurfaceExprKind::Closure {
                 param_name: param_name.into(),
-                param_ty,
-                ret_ty,
+                param_ty: Box::new(param_ty),
+                ret_ty: Box::new(ret_ty),
                 body: Box::new(body),
             },
             span,

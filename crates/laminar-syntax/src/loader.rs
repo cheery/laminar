@@ -12,7 +12,8 @@ use laminar_pipeline::{compile_and_verify, CompileOptions, CompiledArtifact};
 
 use crate::adt::{
     elaborate_adts, is_builtin_base_type, is_builtin_param_type, is_reserved_builtin_type,
-    make_reserved_type_name_diag, UNKNOWN_TYPE_BLIND_SPOT,
+    make_reserved_type_name_diag, TYPE_ARITY_MISMATCH_BLIND_SPOT, UNBOUND_TYPE_PARAM_BLIND_SPOT,
+    UNKNOWN_TYPE_BLIND_SPOT,
 };
 use crate::elaborate::{elaborate_linked_surface, ParsedSurfaceProgram};
 use crate::parser::parse_surface_program;
@@ -25,8 +26,9 @@ use crate::surface::{
     TopDeclKind,
 };
 use crate::{
-    E_ADT_UNKNOWN_TYPE, E_IMPORT_COLLISION, E_IMPORT_CYCLE, E_IMPORT_EXTERN_MISMATCH,
-    E_IMPORT_INVALID_PATH, E_IMPORT_NOT_FOUND, E_IMPORT_UNKNOWN_SYMBOL,
+    E_ADT_TYPE_ARITY_MISMATCH, E_ADT_UNBOUND_TYPE_PARAM, E_ADT_UNKNOWN_TYPE, E_IMPORT_COLLISION,
+    E_IMPORT_CYCLE, E_IMPORT_EXTERN_MISMATCH, E_IMPORT_INVALID_PATH, E_IMPORT_NOT_FOUND,
+    E_IMPORT_UNKNOWN_SYMBOL,
 };
 
 const INVALID_PATH_BLIND_SPOT: &str =
@@ -1182,6 +1184,8 @@ pub fn load_and_elaborate_package(
             env_u,
             synth_names: &synth_names,
             exports_by_mod: &exports_by_mod,
+            active_type_params: BTreeSet::new(),
+            active_adt_owner: None,
             diags: &mut link_diags,
         };
 
@@ -1200,9 +1204,11 @@ pub fn load_and_elaborate_package(
                     )
                 });
             s_decl.name = canon_name;
+            resolver.set_adt_type_params("struct", &s_decl.display_name, &s_decl.type_params);
             for f in &mut s_decl.fields {
                 resolver.resolve_type(&mut f.ty);
             }
+            resolver.clear_adt_type_params();
             merged_structs.push(s_decl);
         }
 
@@ -1221,6 +1227,7 @@ pub fn load_and_elaborate_package(
                     )
                 });
             e_decl.name = canon_name;
+            resolver.set_adt_type_params("enum", &e_decl.display_name, &e_decl.type_params);
             for v in &mut e_decl.variants {
                 match &mut v.payload {
                     SurfaceVariantPayload::Unit => {}
@@ -1236,6 +1243,7 @@ pub fn load_and_elaborate_package(
                     }
                 }
             }
+            resolver.clear_adt_type_params();
             merged_enums.push(e_decl);
         }
 
@@ -1600,10 +1608,41 @@ struct ModuleResolver<'a> {
     env_u: &'a BTreeMap<String, TopBinding>,
     synth_names: &'a BTreeSet<String>,
     exports_by_mod: &'a BTreeMap<String, BTreeMap<String, ExportDef>>,
+    active_type_params: BTreeSet<String>,
+    active_adt_owner: Option<(String, String, Vec<String>)>,
     diags: &'a mut Vec<Diagnostic>,
 }
 
 impl<'a> ModuleResolver<'a> {
+    fn set_adt_type_params(
+        &mut self,
+        decl_kind: &str,
+        display_name: &str,
+        type_params: &[(String, Span)],
+    ) {
+        self.active_type_params = type_params.iter().map(|(n, _)| n.clone()).collect();
+        if type_params.is_empty() {
+            self.active_adt_owner = None;
+        } else {
+            let mut unique_ordered = Vec::new();
+            let mut seen = BTreeSet::new();
+            for (n, _) in type_params {
+                if seen.insert(n.as_str()) {
+                    unique_ordered.push(n.clone());
+                }
+            }
+            self.active_adt_owner = Some((
+                decl_kind.to_string(),
+                display_name.to_string(),
+                unique_ordered,
+            ));
+        }
+    }
+
+    fn clear_adt_type_params(&mut self) {
+        self.active_type_params.clear();
+        self.active_adt_owner = None;
+    }
     fn resolve_param_type(&mut self, pty: &mut SurfaceParamType) {
         match pty {
             SurfaceParamType::Value(t) => self.resolve_type(t),
@@ -1645,6 +1684,9 @@ impl<'a> ModuleResolver<'a> {
                 self.resolve_ret_type(ret);
             }
             SurfaceTypeKind::Named(name) => {
+                if self.active_type_params.contains(name.as_str()) {
+                    return;
+                }
                 if is_builtin_base_type(name) {
                     return;
                 }
@@ -1689,6 +1731,39 @@ impl<'a> ModuleResolver<'a> {
                         );
                     }
                     None => {
+                        if let Some((owner_kind, owner_name, owner_params)) =
+                            &self.active_adt_owner
+                        {
+                            if !is_exported_adt_in_other_module(
+                                self.mod_id,
+                                name,
+                                self.exports_by_mod,
+                            ) {
+                                let in_scope = owner_params
+                                    .iter()
+                                    .map(|p| format!("`{p}`"))
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                let existing = owner_params.join(", ");
+                                self.diags.push(
+                                    Diagnostic::new(
+                                        E_ADT_UNBOUND_TYPE_PARAM,
+                                        sp,
+                                        format!(
+                                            "Unbound type parameter `{name}` in `{owner_kind} {owner_name}({existing})` (in-scope type parameters: {in_scope})."
+                                        ),
+                                    )
+                                    .with_repairs([
+                                        format!(
+                                            "Add `{name}` to the type parameter list `{owner_kind} {owner_name}({existing}, {name}) {{ ... }}`"
+                                        ),
+                                        format!("declare or import concrete type `{name}`"),
+                                    ])
+                                    .with_blind_spot(UNBOUND_TYPE_PARAM_BLIND_SPOT),
+                                );
+                                return;
+                            }
+                        }
                         let repairs = suggest_missing_adt_repairs(
                             self.mod_id,
                             name,
@@ -1710,24 +1785,69 @@ impl<'a> ModuleResolver<'a> {
                     }
                 }
             }
-            SurfaceTypeKind::NamedApp { name, arg } => {
-                if is_builtin_param_type(name) {
+            SurfaceTypeKind::NamedApp { name, args } => {
+                for arg in args.iter_mut() {
                     self.resolve_type(arg);
-                } else {
+                }
+                if self.active_type_params.contains(name.as_str()) {
+                    let arg_count = args.len();
                     self.diags.push(
                         Diagnostic::new(
-                            E_ADT_UNKNOWN_TYPE,
+                            E_ADT_TYPE_ARITY_MISMATCH,
                             sp,
                             format!(
-                                "Parameterized type `{name}({arg})` is not supported: only built-in `List(T)`, `Zip(T)`, `ZipNth(T)`, and `Maybe(T)` accept type arguments (generic ADTs are deferred to `OQ-015-1`)."
+                                "Type parameter `{name}` has kind `*` (0 type parameters) and cannot be applied to {arg_count} type argument(s)."
                             ),
                         )
-                        .with_repairs([
-                            format!("Define a concrete monomorphic `struct` or `enum` instead of `{name}({arg})`"),
-                            "use `List(T)` or `Maybe(T)` for built-in parameterized containers".to_string(),
-                        ])
-                        .with_blind_spot(UNKNOWN_TYPE_BLIND_SPOT),
+                        .with_repair(format!("Use bare type parameter `{name}` without type arguments"))
+                        .with_blind_spot(TYPE_ARITY_MISMATCH_BLIND_SPOT),
                     );
+                    return;
+                }
+                if is_builtin_param_type(name) || is_builtin_base_type(name) {
+                    return;
+                }
+                match self.env_u.get(name.as_str()) {
+                    Some(b) if matches!(b.kind, TopDeclKind::Struct | TopDeclKind::Enum) => {
+                        *name = b.canonical_name.clone();
+                    }
+                    Some(b) => {
+                        self.diags.push(
+                            Diagnostic::new(
+                                E_ADT_UNKNOWN_TYPE,
+                                sp,
+                                format!(
+                                    "`{name}` in `{}` is a `{}` declaration rather than a `struct` or `enum` type.",
+                                    self.mod_id,
+                                    kind_label(b.kind)
+                                ),
+                            )
+                            .with_repair(format!(
+                                "Replace `{name}` with a built-in type or a declared/imported `struct` or `enum` type"
+                            ))
+                            .with_blind_spot(UNKNOWN_TYPE_BLIND_SPOT),
+                        );
+                    }
+                    None => {
+                        let repairs = suggest_missing_adt_repairs(
+                            self.mod_id,
+                            name,
+                            None,
+                            self.exports_by_mod,
+                        );
+                        self.diags.push(
+                            Diagnostic::new(
+                                E_ADT_UNKNOWN_TYPE,
+                                sp,
+                                format!(
+                                    "Unknown type `{name}` in `{}` (not a built-in resource or declared/imported `struct`/`enum`).",
+                                    self.mod_id
+                                ),
+                            )
+                            .with_repairs(repairs)
+                            .with_blind_spot(UNKNOWN_TYPE_BLIND_SPOT),
+                        );
+                    }
                 }
             }
         }
@@ -1912,6 +2032,7 @@ impl<'a> ModuleResolver<'a> {
             SurfaceExprKind::LetStruct {
                 struct_name,
                 struct_span,
+                type_args,
                 fields,
                 scrutinee,
                 body,
@@ -1922,6 +2043,9 @@ impl<'a> ModuleResolver<'a> {
                     SurfaceScrutinee::Lens(l) => self.resolve_lens(l, locals, in_reaction),
                 }
                 self.resolve_adt_name(struct_name, struct_span, TopDeclKind::Struct);
+                for ta in type_args {
+                    self.resolve_type(ta);
+                }
                 let mut inserted = Vec::new();
                 for fp in fields {
                     if fp.binding != "_" && locals.insert(fp.binding.clone()) {
@@ -2008,12 +2132,16 @@ impl<'a> ModuleResolver<'a> {
                     if let SurfaceMatchPatKind::Variant {
                         enum_name,
                         enum_span,
+                        type_args,
                         payload,
                         ..
                     } = &mut arm.pat.kind
                     {
                         self.resolve_adt_name(enum_name, enum_span, TopDeclKind::Enum);
-                        match payload {
+                        for ta in type_args {
+                            self.resolve_type(ta);
+                        }
+                        match payload.as_mut() {
                             SurfaceMatchPatPayload::Unit => {}
                             SurfaceMatchPatPayload::Tuple(binds) => {
                                 for (b, _) in binds {
@@ -2041,9 +2169,13 @@ impl<'a> ModuleResolver<'a> {
             SurfaceExprKind::StructLit {
                 name,
                 name_span,
+                type_args,
                 fields,
             } => {
                 self.resolve_adt_name(name, name_span, TopDeclKind::Struct);
+                for ta in type_args {
+                    self.resolve_type(ta);
+                }
                 for f in fields {
                     self.resolve_expr(&mut f.value, locals, in_reaction);
                 }
@@ -2052,10 +2184,14 @@ impl<'a> ModuleResolver<'a> {
             SurfaceExprKind::EnumLit {
                 enum_name,
                 enum_span,
+                type_args,
                 payload,
                 ..
             } => {
                 self.resolve_adt_name(enum_name, enum_span, TopDeclKind::Enum);
+                for ta in type_args {
+                    self.resolve_type(ta);
+                }
                 match payload {
                     SurfaceVariantInit::Unit => {}
                     SurfaceVariantInit::Tuple(args) => {
@@ -2190,6 +2326,19 @@ impl<'a> ModuleResolver<'a> {
             }
         }
     }
+}
+
+fn is_exported_adt_in_other_module(
+    mod_id: &str,
+    sym: &str,
+    exports_by_mod: &BTreeMap<String, BTreeMap<String, ExportDef>>,
+) -> bool {
+    exports_by_mod.iter().any(|(other_mod, exps)| {
+        other_mod != mod_id
+            && exps
+                .get(sym)
+                .is_some_and(|ed| matches!(ed.kind, TopDeclKind::Struct | TopDeclKind::Enum))
+    })
 }
 
 fn suggest_missing_adt_repairs(

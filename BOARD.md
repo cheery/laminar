@@ -12,14 +12,6 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Ready
 
-### C-051: Implement Stage-1 monomorphized generic/parametric `struct`/`enum` ADTs in `crates/laminar-syntax/`
-- **depends_on**: `C-050`
-- **owns**: `crates/laminar-syntax/`
-- **effort**: `standard`
-- **because**: Realizing `C-050` brings reusable generic `struct` and `enum` containers to `.lam` via deterministic Stage-1 monomorphization while keeping `crates/laminar-lpvm/` and `crates/laminar-verify/` completely untouched (`OQ-015-1`, `docs/roadmap.md` Bridge 4).
-- **postcondition**: `crates/laminar-syntax/` lexes, parses, links across modules, linearity-checks, and monomorphizes parametric `struct`/`enum` declarations and instantiations (including exhaustive `match`, `!`-peeling, and infinite-instantiation/arity `E-ADT-*` diagnostics) directly onto existing `Tensor`/`Sum` IR per `C-050`, passing all `C-050` `POS`/`NEG` unit and integration tests with zero kernel edits and zero clippy warnings.
-- **verify**: `cargo test --offline -p laminar-syntax`
-
 ### C-053: Implement C99 `pthread` parallel reactor worker pool and deterministic slab free-list recycling
 - **depends_on**: `C-048`
 - **owns**: `crates/laminar-codegen/`
@@ -46,6 +38,7 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Done
 
+- `C-051`: Implement Stage-1 monomorphized generic/parametric `struct`/`enum` ADTs (`O(n)` `matching_rparen` parser, `ModuleResolver` shadowing & `extern proc` α-equivalence, acyclic `G_adt` DFS + `MonoKey` memoized monomorphization with `MAX_MONO_{DEPTH,INSTANCES,LAYOUT_NODES}` caps, compositional `!`-peeling, and 4 new `E-ADT-*` diagnostics) in `crates/laminar-syntax/` (`18` unit + `13` `adt_surface` + `8` `generic_adts` = `39/39` syntax tests, `2026-12-07`).
 - `C-052`: Fix `BUG-012` (`OQ-015-5` linear-sum `DCE-LinSumUnpack` preservation in `crates/laminar-verify/src/dce.rs`), implement 6 pure bitwise/shift/rotate `i64` builtins (`bitand_i64`, `bitor_i64`, `bitxor_i64`, `shl_i64`, `lshr_i64`, `rotr_i64`, `Oct_≠` folding, `--strict-i64` safe, `E-FFI-BUILTIN-SHADOW`), and add `#![forbid(unsafe_code)]` pure-`std` `ClockDriver`/`TimerDriver`/`LoopbackSocketDriver` OS host drivers (`23/23` lpvm + `46/46` verify + `32/32` pipeline tests, `2026-12-07`).
 - `C-049`: Specify pure UB-free bitwise/shift/rotate `i64` builtins (`shift & 63`, `Oct_≠` folding, `--strict-i64` safe), optional Layer-2/Layer-3 `lam_monitored_ext_*` C99 contract wrappers (`--monitored-ffi`, portable `lam_i65_t` math), and pure-`std` Rust/C99 clock/timer/loopback-socket host drivers in `specs/018-bitwise-and-monitored-c99-ffi.md` (`2026-12-07`).
 - `C-050`: Specify Stage-1 monomorphized generic `struct`/`enum` ADTs (`O(n)` syntax, compositional `!`-peeling, `G_adt` acyclicity + `MonoKey` zero-kernel-growth lowering, 4 new `E-ADT-*` codes) and Stage-4 linear-sum `DCE-LinSumUnpack` preservation (`BUG-012`) in `specs/019-generic-adts.md` (`2026-12-07`).

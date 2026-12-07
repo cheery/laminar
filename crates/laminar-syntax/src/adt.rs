@@ -1,9 +1,12 @@
-//! Stage-1c nominal `struct`/`enum` ADT validation, acyclic dependency checking
-//! (`G_adt`), compositional `Unrestricted(ADT)` / `!`-sharing checks, and
-//! deterministic structural erasure onto unboxed `Tensor`/`Sum` IR and
-//! complementary `CaseSum`/`CaseSumLens` guard trees (`specs/015-surface-adts.md`).
+//! Stage-1c nominal & generic `struct`/`enum` ADT validation, acyclic template
+//! dependency checking (`G_adt`), demand-driven memoized monomorphization,
+//! compositional `Unrestricted(ADT)` / `!`-sharing checks, and deterministic
+//! structural erasure onto unboxed `Tensor`/`Sum` IR and complementary
+//! `CaseSum`/`CaseSumLens` guard trees (`specs/015-surface-adts.md`,
+//! `specs/019-generic-adts.md`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use laminar_core::{Diagnostic, FlowType, ParamType, PlainType, RetType, Span};
 use laminar_flow::{
@@ -18,16 +21,25 @@ use crate::surface::{
     LoweredSurfaceProgram, SurfaceCallArg, SurfaceEnumDecl, SurfaceExpr, SurfaceExprKind,
     SurfaceExternProcDecl, SurfaceFieldDecl, SurfaceFieldInit, SurfaceFieldPat, SurfaceFlowBody,
     SurfaceFlowType, SurfaceLensExpr, SurfaceLensExprKind, SurfaceMatchArm, SurfaceMatchPatKind,
-    SurfaceMatchPatPayload, SurfaceParamType, SurfaceProcParam, SurfaceProgram, SurfaceReactorDecl,
-    SurfaceRetType, SurfaceScrutinee, SurfaceStructDecl, SurfaceTrigger, SurfaceType,
-    SurfaceTypeKind, SurfaceVariantInit, SurfaceVariantPayload, TopDeclKind,
+    SurfaceMatchPatPayload, SurfaceParamType, SurfaceProgram, SurfaceReactorDecl, SurfaceRetType,
+    SurfaceScrutinee, SurfaceStructDecl, SurfaceTrigger, SurfaceType, SurfaceTypeKind,
+    SurfaceVariantInit, SurfaceVariantPayload, TopDeclKind,
 };
 use crate::{
-    E_ADT_ARITY_MISMATCH, E_ADT_DUPLICATE_FIELD, E_ADT_DUPLICATE_VARIANT, E_ADT_EMPTY_ENUM,
-    E_ADT_FIELD_MISMATCH, E_ADT_LINEAR_FIELD_DROP, E_ADT_LINEAR_SHARED, E_ADT_NONEXHAUSTIVE_MATCH,
-    E_ADT_RECURSIVE_TYPE, E_ADT_REDUNDANT_ARM, E_ADT_RESERVED_TYPE_NAME, E_ADT_TYPE_MISMATCH,
-    E_ADT_UNKNOWN_FIELD, E_ADT_UNKNOWN_TYPE, E_ADT_UNKNOWN_VARIANT, E_IMPORT_COLLISION,
+    E_ADT_ARITY_MISMATCH, E_ADT_DUPLICATE_FIELD, E_ADT_DUPLICATE_TYPE_PARAM,
+    E_ADT_DUPLICATE_VARIANT, E_ADT_EMPTY_ENUM, E_ADT_FIELD_MISMATCH, E_ADT_LINEAR_FIELD_DROP,
+    E_ADT_LINEAR_SHARED, E_ADT_MONO_DEPTH, E_ADT_NONEXHAUSTIVE_MATCH, E_ADT_RECURSIVE_TYPE,
+    E_ADT_REDUNDANT_ARM, E_ADT_RESERVED_TYPE_NAME, E_ADT_TYPE_ARITY_MISMATCH, E_ADT_TYPE_MISMATCH,
+    E_ADT_UNBOUND_TYPE_PARAM, E_ADT_UNKNOWN_FIELD, E_ADT_UNKNOWN_TYPE, E_ADT_UNKNOWN_VARIANT,
+    E_IMPORT_COLLISION,
 };
+
+/// Maximum nested concrete type-application / monomorphization expansion depth (`specs/019` §3.3).
+pub const MAX_MONO_DEPTH: usize = 32;
+/// Maximum distinct concrete `MonoKey` instantiations materialized per compilation unit (`specs/019` §3.3).
+pub const MAX_MONO_INSTANCES: usize = 1024;
+/// Maximum `PlainType` AST nodes in a single monomorphized ADT's erased layout (`specs/019` §3.3).
+pub const MAX_MONO_LAYOUT_NODES: usize = 4096;
 
 pub(crate) const UNKNOWN_TYPE_BLIND_SPOT: &str =
     "Validates declared and imported nominal `struct`/`enum` type names at Stage 1, not downstream flow linearity (`Stage 2`).";
@@ -39,8 +51,16 @@ const DUPLICATE_FIELD_BLIND_SPOT: &str =
     "Checks syntactic uniqueness of field names within a `struct`, struct variant, literal, or pattern.";
 const DUPLICATE_VARIANT_BLIND_SPOT: &str =
     "Checks syntactic uniqueness of variant names within an `enum` declaration.";
+const DUPLICATE_TYPE_PARAM_BLIND_SPOT: &str =
+    "Checks syntactic uniqueness of declared type parameters at Stage 1.";
+pub(crate) const TYPE_ARITY_MISMATCH_BLIND_SPOT: &str =
+    "Validates syntactic type-argument counts at Stage 1, not downstream flow linearity (`Stage 2`).";
+pub(crate) const UNBOUND_TYPE_PARAM_BLIND_SPOT: &str =
+    "Checks lexical type-parameter scope within a generic `struct`/`enum` declaration at Stage 1.";
+const MONO_DEPTH_BLIND_SPOT: &str =
+    "Bounds Stage-1 compile-time monomorphization growth statically, not runtime C99 stack frame size on the target ABI.";
 const RECURSIVE_TYPE_BLIND_SPOT: &str =
-    "Enforces finite acyclic unboxed ADT definitions at Stage 1; recursive procedure termination over `List(A)` is checked separately via `decreases` (`Stage 4`).";
+    "Enforces finite acyclic unboxed ADT template graphs (`G_adt`) at Stage 1; recursive procedure termination over `List(A)` is checked separately via `decreases` (`Stage 4`).";
 const UNKNOWN_FIELD_BLIND_SPOT: &str =
     "Checks field existence against the declared `struct` schema, not semantic field meaning.";
 const UNKNOWN_VARIANT_BLIND_SPOT: &str =
@@ -93,8 +113,99 @@ pub(crate) fn make_reserved_type_name_diag(name: &str, decl_kind: &str, span: &S
 }
 
 // ============================================================================
-// ADT Registry & Erased Layouts
+// ADT Templates, Canonical Instantiation Keys (`MonoKey`) & Erased Layouts
 // ============================================================================
+
+/// Injective canonical key identifying a concrete monomorphized ADT instantiation
+/// (`specs/019-generic-adts.md` §4.1).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct MonoKey {
+    canon_name: String,
+    args: Vec<CanonTypeKey>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum CanonParamKey {
+    Value(CanonTypeKey),
+    Flow(CanonTypeKey, CanonTypeKey),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum CanonRetKey {
+    Plain(CanonTypeKey),
+    Flow(CanonTypeKey, CanonTypeKey),
+}
+
+/// Injective canonical structural/nominal type key used inside [`MonoKey`]
+/// (`specs/019-generic-adts.md` §4.1).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum CanonTypeKey {
+    Unit,
+    Empty,
+    Int,
+    Bool,
+    BuiltinBase(String),
+    BuiltinApp(String, Box<CanonTypeKey>),
+    Adt(MonoKey),
+    Tensor(Box<CanonTypeKey>, Box<CanonTypeKey>),
+    Sum(Box<CanonTypeKey>, Box<CanonTypeKey>),
+    Shared(Box<CanonTypeKey>),
+    Fn {
+        params: Vec<CanonParamKey>,
+        ret: Box<CanonRetKey>,
+    },
+}
+
+#[derive(Clone, Debug)]
+enum AdtTemplate {
+    Struct(SurfaceStructDecl),
+    Enum(SurfaceEnumDecl),
+}
+
+impl AdtTemplate {
+    fn kind_label(&self) -> &'static str {
+        match self {
+            Self::Struct(_) => "struct",
+            Self::Enum(_) => "enum",
+        }
+    }
+
+    fn kind_title(&self) -> &'static str {
+        match self {
+            Self::Struct(_) => "Struct",
+            Self::Enum(_) => "Enum",
+        }
+    }
+
+    fn display_name(&self) -> &str {
+        match self {
+            Self::Struct(s) => &s.display_name,
+            Self::Enum(e) => &e.display_name,
+        }
+    }
+
+    fn type_params(&self) -> &[(String, Span)] {
+        match self {
+            Self::Struct(s) => &s.type_params,
+            Self::Enum(e) => &e.type_params,
+        }
+    }
+
+    fn span(&self) -> &Span {
+        match self {
+            Self::Struct(s) => &s.span,
+            Self::Enum(e) => &e.span,
+        }
+    }
+
+    fn is_struct(&self) -> bool {
+        matches!(self, Self::Struct(_))
+    }
+
+    fn is_enum(&self) -> bool {
+        matches!(self, Self::Enum(_))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VariantKind {
@@ -115,6 +226,8 @@ struct FieldLayout {
 #[derive(Clone, Debug)]
 struct StructLayout {
     canon_name: String,
+    mono_key: MonoKey,
+    template_display_name: String,
     display_name: String,
     fields: Vec<FieldLayout>,
     live_fields: Vec<usize>,
@@ -136,6 +249,8 @@ struct VariantLayout {
 #[derive(Clone, Debug)]
 struct EnumLayout {
     canon_name: String,
+    mono_key: MonoKey,
+    template_display_name: String,
     display_name: String,
     variants: Vec<VariantLayout>,
     suffix_tys: Vec<PlainType>,
@@ -146,8 +261,8 @@ struct EnumLayout {
 
 #[derive(Clone, Debug)]
 enum AdtLayout {
-    Struct(StructLayout),
-    Enum(EnumLayout),
+    Struct(Rc<StructLayout>),
+    Enum(Rc<EnumLayout>),
 }
 
 impl AdtLayout {
@@ -182,21 +297,111 @@ impl AdtLayout {
 
 #[derive(Default)]
 struct AdtRegistry {
-    layouts: BTreeMap<String, AdtLayout>,
+    templates: BTreeMap<String, AdtTemplate>,
+    display_names: BTreeMap<String, String>,
+    layouts: BTreeMap<MonoKey, AdtLayout>,
+    failed_monos: BTreeSet<MonoKey>,
 }
 
 impl AdtRegistry {
-    fn get_struct(&self, canon: &str) -> Option<&StructLayout> {
-        match self.layouts.get(canon) {
+    fn get_struct(&self, key: &MonoKey) -> Option<&Rc<StructLayout>> {
+        match self.layouts.get(key) {
             Some(AdtLayout::Struct(s)) => Some(s),
             _ => None,
         }
     }
 
-    fn get_enum(&self, canon: &str) -> Option<&EnumLayout> {
-        match self.layouts.get(canon) {
+    fn get_enum(&self, key: &MonoKey) -> Option<&Rc<EnumLayout>> {
+        match self.layouts.get(key) {
             Some(AdtLayout::Enum(e)) => Some(e),
             _ => None,
+        }
+    }
+
+    fn template_display_name<'a>(&'a self, canon_name: &'a str) -> &'a str {
+        self.display_names
+            .get(canon_name)
+            .map(String::as_str)
+            .unwrap_or(canon_name)
+    }
+
+    fn display_mono_key(&self, key: &MonoKey) -> String {
+        let base = self.template_display_name(&key.canon_name);
+        if key.args.is_empty() {
+            base.to_string()
+        } else {
+            let args_str = key
+                .args
+                .iter()
+                .map(|a| self.display_canon_key(a))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{base}({args_str})")
+        }
+    }
+
+    fn display_canon_key(&self, key: &CanonTypeKey) -> String {
+        match key {
+            CanonTypeKey::Unit => "1".to_string(),
+            CanonTypeKey::Empty => "0".to_string(),
+            CanonTypeKey::Int => "Int".to_string(),
+            CanonTypeKey::Bool => "Bool".to_string(),
+            CanonTypeKey::BuiltinBase(name) => name.clone(),
+            CanonTypeKey::BuiltinApp(name, arg) => {
+                format!("{name}({})", self.display_canon_key(arg))
+            }
+            CanonTypeKey::Adt(mk) => self.display_mono_key(mk),
+            CanonTypeKey::Tensor(l, r) => {
+                format!(
+                    "{} ⊗ {}",
+                    self.display_canon_atom(l),
+                    self.display_canon_atom(r)
+                )
+            }
+            CanonTypeKey::Sum(l, r) => {
+                format!(
+                    "{} ⊕ {}",
+                    self.display_canon_atom(l),
+                    self.display_canon_atom(r)
+                )
+            }
+            CanonTypeKey::Shared(inner) => format!("!{}", self.display_canon_atom(inner)),
+            CanonTypeKey::Fn { params, ret } => {
+                let ps: Vec<String> = params
+                    .iter()
+                    .map(|p| match p {
+                        CanonParamKey::Value(t) => self.display_canon_key(t),
+                        CanonParamKey::Flow(a, b) => format!(
+                            "{} / {}",
+                            self.display_canon_key(a),
+                            self.display_canon_key(b)
+                        ),
+                    })
+                    .collect();
+                let p_str = if ps.len() == 1 {
+                    ps[0].clone()
+                } else {
+                    format!("({})", ps.join(", "))
+                };
+                let r_str = match ret.as_ref() {
+                    CanonRetKey::Plain(t) => self.display_canon_key(t),
+                    CanonRetKey::Flow(a, b) => format!(
+                        "{} / {}",
+                        self.display_canon_key(a),
+                        self.display_canon_key(b)
+                    ),
+                };
+                format!("Fn({p_str}, {r_str})")
+            }
+        }
+    }
+
+    fn display_canon_atom(&self, key: &CanonTypeKey) -> String {
+        let s = self.display_canon_key(key);
+        if matches!(key, CanonTypeKey::Tensor(_, _) | CanonTypeKey::Sum(_, _)) {
+            format!("({s})")
+        } else {
+            s
         }
     }
 
@@ -207,13 +412,15 @@ impl AdtRegistry {
             SurfaceTypeKind::Int => "Int".to_string(),
             SurfaceTypeKind::Bool => "Bool".to_string(),
             SurfaceTypeKind::Maybe(inner) => format!("Maybe({})", self.display_type(inner)),
-            SurfaceTypeKind::Named(name) => self
-                .layouts
-                .get(name)
-                .map(|l| l.display_name().to_string())
-                .unwrap_or_else(|| name.clone()),
-            SurfaceTypeKind::NamedApp { name, arg } => {
-                format!("{name}({})", self.display_type(arg))
+            SurfaceTypeKind::Named(name) => self.template_display_name(name).to_string(),
+            SurfaceTypeKind::NamedApp { name, args } => {
+                let base = self.template_display_name(name);
+                let args_str = args
+                    .iter()
+                    .map(|a| self.display_type(a))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{base}({args_str})")
             }
             SurfaceTypeKind::Tensor(l, r) => {
                 format!("{} ⊗ {}", self.display_atom(l), self.display_atom(r))
@@ -264,7 +471,122 @@ impl AdtRegistry {
         }
     }
 
-    /// Peels redundant `!` around unrestricted ADTs (`specs/015` §3.3 & §4.1).
+    fn canon_key_of_type(&self, ty: &SurfaceType) -> Option<CanonTypeKey> {
+        match &ty.kind {
+            SurfaceTypeKind::Unit => Some(CanonTypeKey::Unit),
+            SurfaceTypeKind::Empty => Some(CanonTypeKey::Empty),
+            SurfaceTypeKind::Int => Some(CanonTypeKey::Int),
+            SurfaceTypeKind::Bool => Some(CanonTypeKey::Bool),
+            SurfaceTypeKind::Maybe(inner) => Some(CanonTypeKey::Sum(
+                Box::new(CanonTypeKey::Unit),
+                Box::new(self.canon_key_of_type(inner)?),
+            )),
+            SurfaceTypeKind::Named(name) => {
+                if self.templates.contains_key(name) {
+                    Some(CanonTypeKey::Adt(MonoKey {
+                        canon_name: name.clone(),
+                        args: Vec::new(),
+                    }))
+                } else if is_builtin_base_type(name) {
+                    Some(CanonTypeKey::BuiltinBase(name.clone()))
+                } else {
+                    None
+                }
+            }
+            SurfaceTypeKind::NamedApp { name, args } => {
+                if is_builtin_param_type(name) {
+                    let arg0 = args.first()?;
+                    Some(CanonTypeKey::BuiltinApp(
+                        name.clone(),
+                        Box::new(self.canon_key_of_type(arg0)?),
+                    ))
+                } else if self.templates.contains_key(name) {
+                    let mut key_args = Vec::with_capacity(args.len());
+                    for a in args {
+                        key_args.push(self.canon_key_of_type(a)?);
+                    }
+                    Some(CanonTypeKey::Adt(MonoKey {
+                        canon_name: name.clone(),
+                        args: key_args,
+                    }))
+                } else {
+                    None
+                }
+            }
+            SurfaceTypeKind::Tensor(l, r) => Some(CanonTypeKey::Tensor(
+                Box::new(self.canon_key_of_type(l)?),
+                Box::new(self.canon_key_of_type(r)?),
+            )),
+            SurfaceTypeKind::Sum(l, r) => Some(CanonTypeKey::Sum(
+                Box::new(self.canon_key_of_type(l)?),
+                Box::new(self.canon_key_of_type(r)?),
+            )),
+            SurfaceTypeKind::Shared(inner) => {
+                let inner_key = self.canon_key_of_type(inner)?;
+                if let CanonTypeKey::Adt(ref mk) = inner_key {
+                    if self
+                        .layouts
+                        .get(mk)
+                        .is_some_and(AdtLayout::is_unrestricted)
+                    {
+                        return Some(inner_key);
+                    }
+                }
+                Some(CanonTypeKey::Shared(Box::new(inner_key)))
+            }
+            SurfaceTypeKind::Fn { params, ret } => {
+                let mut kp = Vec::with_capacity(params.len());
+                for p in params {
+                    match p {
+                        SurfaceParamType::Value(t) => {
+                            kp.push(CanonParamKey::Value(self.canon_key_of_type(t)?));
+                        }
+                        SurfaceParamType::Flow(ft) => {
+                            kp.push(CanonParamKey::Flow(
+                                self.canon_key_of_type(&ft.before)?,
+                                self.canon_key_of_type(&ft.after)?,
+                            ));
+                        }
+                    }
+                }
+                let kr = match ret.as_ref() {
+                    SurfaceRetType::Plain(t) => CanonRetKey::Plain(self.canon_key_of_type(t)?),
+                    SurfaceRetType::Flow(ft) => CanonRetKey::Flow(
+                        self.canon_key_of_type(&ft.before)?,
+                        self.canon_key_of_type(&ft.after)?,
+                    ),
+                };
+                Some(CanonTypeKey::Fn {
+                    params: kp,
+                    ret: Box::new(kr),
+                })
+            }
+        }
+    }
+
+    fn mono_key_of_type(&self, ty: &SurfaceType) -> Option<MonoKey> {
+        let base = peel_shared(ty);
+        match &base.kind {
+            SurfaceTypeKind::Named(name) if self.templates.contains_key(name) => Some(MonoKey {
+                canon_name: name.clone(),
+                args: Vec::new(),
+            }),
+            SurfaceTypeKind::NamedApp { name, args } if self.templates.contains_key(name) => {
+                let mut key_args = Vec::with_capacity(args.len());
+                for a in args {
+                    key_args.push(self.canon_key_of_type(a)?);
+                }
+                Some(MonoKey {
+                    canon_name: name.clone(),
+                    args: key_args,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Peels redundant `!` around unrestricted monomorphic and generic ADTs
+    /// (`specs/015` §3.3 & §4.1, `specs/019` §4.1–§4.2).
     fn normalize_type(&self, ty: &SurfaceType) -> SurfaceType {
         let sp = ty.span.clone();
         match &ty.kind {
@@ -274,9 +596,11 @@ impl AdtRegistry {
             | SurfaceTypeKind::Bool
             | SurfaceTypeKind::Named(_) => ty.clone(),
             SurfaceTypeKind::Maybe(inner) => SurfaceType::maybe(self.normalize_type(inner), sp),
-            SurfaceTypeKind::NamedApp { name, arg } => {
-                SurfaceType::named_app(name.clone(), self.normalize_type(arg), sp)
-            }
+            SurfaceTypeKind::NamedApp { name, args } => SurfaceType::named_app(
+                name.clone(),
+                args.iter().map(|a| self.normalize_type(a)).collect(),
+                sp,
+            ),
             SurfaceTypeKind::Tensor(l, r) => {
                 SurfaceType::tensor(self.normalize_type(l), self.normalize_type(r), sp)
             }
@@ -285,11 +609,13 @@ impl AdtRegistry {
             }
             SurfaceTypeKind::Shared(inner) => {
                 let norm_inner = self.normalize_type(inner);
-                if let SurfaceTypeKind::Named(name) = &norm_inner.kind {
-                    if let Some(layout) = self.layouts.get(name) {
-                        if layout.is_unrestricted() {
-                            return SurfaceType::named(name.clone(), sp);
-                        }
+                if let Some(mk) = self.mono_key_of_type(&norm_inner) {
+                    if self
+                        .layouts
+                        .get(&mk)
+                        .is_some_and(AdtLayout::is_unrestricted)
+                    {
+                        return SurfaceType::new(norm_inner.kind, sp);
                     }
                 }
                 SurfaceType::shared(norm_inner, sp)
@@ -324,7 +650,7 @@ impl AdtRegistry {
         }
     }
 
-    /// Structural erasure `⟦τ⟧ : SurfaceType -> PlainType` (`specs/015` §4.1).
+    /// Structural erasure `⟦τ⟧ : SurfaceType -> PlainType` (`specs/015` §4.1 & `specs/019` §4.2).
     fn erase_type(&self, ty: &SurfaceType) -> PlainType {
         match &ty.kind {
             SurfaceTypeKind::Unit => PlainType::unit(),
@@ -335,14 +661,30 @@ impl AdtRegistry {
                 PlainType::sum(PlainType::unit(), self.erase_type(inner))
             }
             SurfaceTypeKind::Named(name) => {
-                if let Some(layout) = self.layouts.get(name) {
-                    layout.erased_ty().clone()
+                if let Some(mk) = self.mono_key_of_type(ty) {
+                    self.layouts
+                        .get(&mk)
+                        .map(|l| l.erased_ty().clone())
+                        .unwrap_or_else(PlainType::unit)
                 } else {
                     PlainType::resource(name.clone())
                 }
             }
-            SurfaceTypeKind::NamedApp { name, arg } => {
-                PlainType::resource(format!("{name}({})", self.erase_type(arg)))
+            SurfaceTypeKind::NamedApp { name, args } => {
+                if is_builtin_param_type(name) {
+                    let inner_erased = args
+                        .first()
+                        .map(|a| self.erase_type(a))
+                        .unwrap_or_else(PlainType::unit);
+                    PlainType::resource(format!("{name}({inner_erased})"))
+                } else if let Some(mk) = self.mono_key_of_type(ty) {
+                    self.layouts
+                        .get(&mk)
+                        .map(|l| l.erased_ty().clone())
+                        .unwrap_or_else(PlainType::unit)
+                } else {
+                    PlainType::unit()
+                }
             }
             SurfaceTypeKind::Tensor(l, r) => {
                 PlainType::tensor(self.erase_type(l), self.erase_type(r))
@@ -350,8 +692,8 @@ impl AdtRegistry {
             SurfaceTypeKind::Sum(l, r) => PlainType::sum(self.erase_type(l), self.erase_type(r)),
             SurfaceTypeKind::Shared(inner) => {
                 let peeled = peel_shared(inner);
-                if let SurfaceTypeKind::Named(name) = &peeled.kind {
-                    if let Some(layout) = self.layouts.get(name) {
+                if let Some(mk) = self.mono_key_of_type(peeled) {
+                    if let Some(layout) = self.layouts.get(&mk) {
                         if layout.is_unrestricted() {
                             return layout.erased_ty().clone();
                         }
@@ -390,10 +732,13 @@ impl AdtRegistry {
             | SurfaceTypeKind::Empty
             | SurfaceTypeKind::Int
             | SurfaceTypeKind::Bool => false,
-            SurfaceTypeKind::Named(name) => self.layouts.contains_key(name),
-            SurfaceTypeKind::Maybe(inner)
-            | SurfaceTypeKind::Shared(inner)
-            | SurfaceTypeKind::NamedApp { arg: inner, .. } => self.involves_adt(inner),
+            SurfaceTypeKind::Named(name) => self.templates.contains_key(name),
+            SurfaceTypeKind::NamedApp { name, args } => {
+                self.templates.contains_key(name) || args.iter().any(|a| self.involves_adt(a))
+            }
+            SurfaceTypeKind::Maybe(inner) | SurfaceTypeKind::Shared(inner) => {
+                self.involves_adt(inner)
+            }
             SurfaceTypeKind::Tensor(l, r) | SurfaceTypeKind::Sum(l, r) => {
                 self.involves_adt(l) || self.involves_adt(r)
             }
@@ -414,88 +759,823 @@ impl AdtRegistry {
     }
 
     /// Finds the first linear ADT contained outside `Fn(...)` within `ty` (for `E-ADT-LINEAR-SHARED`).
-    fn find_linear_adt<'a>(&'a self, ty: &SurfaceType) -> Option<&'a AdtLayout> {
+    fn find_linear_adt(&self, ty: &SurfaceType) -> Option<AdtLayout> {
         match &ty.kind {
             SurfaceTypeKind::Unit
             | SurfaceTypeKind::Empty
             | SurfaceTypeKind::Int
             | SurfaceTypeKind::Bool
             | SurfaceTypeKind::Fn { .. } => None,
-            SurfaceTypeKind::Named(name) => {
-                let layout = self.layouts.get(name)?;
-                if !layout.is_unrestricted() {
-                    Some(layout)
+            SurfaceTypeKind::Named(_) => {
+                let mk = self.mono_key_of_type(ty)?;
+                let layout = self.layouts.get(&mk)?;
+                (!layout.is_unrestricted()).then(|| layout.clone())
+            }
+            SurfaceTypeKind::NamedApp { name, args } => {
+                if self.templates.contains_key(name) {
+                    let mk = self.mono_key_of_type(ty)?;
+                    let layout = self.layouts.get(&mk)?;
+                    (!layout.is_unrestricted()).then(|| layout.clone())
                 } else {
-                    None
+                    args.iter().find_map(|a| self.find_linear_adt(a))
                 }
             }
-            SurfaceTypeKind::Maybe(inner)
-            | SurfaceTypeKind::Shared(inner)
-            | SurfaceTypeKind::NamedApp { arg: inner, .. } => self.find_linear_adt(inner),
+            SurfaceTypeKind::Maybe(inner) | SurfaceTypeKind::Shared(inner) => {
+                self.find_linear_adt(inner)
+            }
             SurfaceTypeKind::Tensor(l, r) | SurfaceTypeKind::Sum(l, r) => {
                 self.find_linear_adt(l).or_else(|| self.find_linear_adt(r))
             }
         }
     }
 
-    fn check_shared_modality_in_type(&self, ty: &SurfaceType, diags: &mut Vec<Diagnostic>) {
-        match &ty.kind {
-            SurfaceTypeKind::Unit
-            | SurfaceTypeKind::Empty
-            | SurfaceTypeKind::Int
-            | SurfaceTypeKind::Bool
-            | SurfaceTypeKind::Named(_) => {}
-            SurfaceTypeKind::Maybe(inner) | SurfaceTypeKind::NamedApp { arg: inner, .. } => {
-                self.check_shared_modality_in_type(inner, diags);
+    /// Finds the first linear ADT contained outside `Fn(...)` within a canonical key.
+    fn find_linear_adt_in_key(&self, key: &CanonTypeKey) -> Option<AdtLayout> {
+        match key {
+            CanonTypeKey::Unit
+            | CanonTypeKey::Empty
+            | CanonTypeKey::Int
+            | CanonTypeKey::Bool
+            | CanonTypeKey::BuiltinBase(_)
+            | CanonTypeKey::Fn { .. } => None,
+            CanonTypeKey::BuiltinApp(_, inner) | CanonTypeKey::Shared(inner) => {
+                self.find_linear_adt_in_key(inner)
             }
-            SurfaceTypeKind::Tensor(l, r) | SurfaceTypeKind::Sum(l, r) => {
-                self.check_shared_modality_in_type(l, diags);
-                self.check_shared_modality_in_type(r, diags);
+            CanonTypeKey::Adt(mk) => {
+                let layout = self.layouts.get(mk)?;
+                (!layout.is_unrestricted()).then(|| layout.clone())
+            }
+            CanonTypeKey::Tensor(l, r) | CanonTypeKey::Sum(l, r) => self
+                .find_linear_adt_in_key(l)
+                .or_else(|| self.find_linear_adt_in_key(r)),
+        }
+    }
+
+    /// Demand-driven memoized monomorphization and `!`-sharing validation over a concrete
+    /// `SurfaceType` (`specs/019-generic-adts.md` §4.2).
+    fn monomorphize_type(
+        &mut self,
+        ty: &SurfaceType,
+        depth: usize,
+        trigger_span: &Span,
+        root_disp: Option<&str>,
+        inst_context: Option<&str>,
+        diags: &mut Vec<Diagnostic>,
+    ) -> Option<CanonTypeKey> {
+        match &ty.kind {
+            SurfaceTypeKind::Unit => Some(CanonTypeKey::Unit),
+            SurfaceTypeKind::Empty => Some(CanonTypeKey::Empty),
+            SurfaceTypeKind::Int => Some(CanonTypeKey::Int),
+            SurfaceTypeKind::Bool => Some(CanonTypeKey::Bool),
+            SurfaceTypeKind::Maybe(inner) => {
+                let k = self.monomorphize_type(
+                    inner,
+                    depth,
+                    trigger_span,
+                    root_disp,
+                    inst_context,
+                    diags,
+                )?;
+                Some(CanonTypeKey::Sum(
+                    Box::new(CanonTypeKey::Unit),
+                    Box::new(k),
+                ))
+            }
+            SurfaceTypeKind::Tensor(l, r) => {
+                let lk = self.monomorphize_type(
+                    l,
+                    depth,
+                    trigger_span,
+                    root_disp,
+                    inst_context,
+                    diags,
+                );
+                let rk = self.monomorphize_type(
+                    r,
+                    depth,
+                    trigger_span,
+                    root_disp,
+                    inst_context,
+                    diags,
+                );
+                Some(CanonTypeKey::Tensor(Box::new(lk?), Box::new(rk?)))
+            }
+            SurfaceTypeKind::Sum(l, r) => {
+                let lk = self.monomorphize_type(
+                    l,
+                    depth,
+                    trigger_span,
+                    root_disp,
+                    inst_context,
+                    diags,
+                );
+                let rk = self.monomorphize_type(
+                    r,
+                    depth,
+                    trigger_span,
+                    root_disp,
+                    inst_context,
+                    diags,
+                );
+                Some(CanonTypeKey::Sum(Box::new(lk?), Box::new(rk?)))
             }
             SurfaceTypeKind::Fn { params, ret } => {
+                let mut kp = Vec::with_capacity(params.len());
+                let mut all_ok = true;
                 for p in params {
                     match p {
-                        SurfaceParamType::Value(t) => self.check_shared_modality_in_type(t, diags),
+                        SurfaceParamType::Value(t) => {
+                            if let Some(k) = self.monomorphize_type(
+                                t,
+                                depth,
+                                trigger_span,
+                                root_disp,
+                                inst_context,
+                                diags,
+                            ) {
+                                kp.push(CanonParamKey::Value(k));
+                            } else {
+                                all_ok = false;
+                            }
+                        }
                         SurfaceParamType::Flow(ft) => {
-                            self.check_shared_modality_in_type(&ft.before, diags);
-                            self.check_shared_modality_in_type(&ft.after, diags);
+                            let bk = self.monomorphize_type(
+                                &ft.before,
+                                depth,
+                                trigger_span,
+                                root_disp,
+                                inst_context,
+                                diags,
+                            );
+                            let ak = self.monomorphize_type(
+                                &ft.after,
+                                depth,
+                                trigger_span,
+                                root_disp,
+                                inst_context,
+                                diags,
+                            );
+                            if let (Some(b), Some(a)) = (bk, ak) {
+                                kp.push(CanonParamKey::Flow(b, a));
+                            } else {
+                                all_ok = false;
+                            }
                         }
                     }
                 }
-                match ret.as_ref() {
-                    SurfaceRetType::Plain(t) => self.check_shared_modality_in_type(t, diags),
+                let kr = match ret.as_ref() {
+                    SurfaceRetType::Plain(t) => self
+                        .monomorphize_type(t, depth, trigger_span, root_disp, inst_context, diags)
+                        .map(CanonRetKey::Plain),
                     SurfaceRetType::Flow(ft) => {
-                        self.check_shared_modality_in_type(&ft.before, diags);
-                        self.check_shared_modality_in_type(&ft.after, diags);
+                        let bk = self.monomorphize_type(
+                            &ft.before,
+                            depth,
+                            trigger_span,
+                            root_disp,
+                            inst_context,
+                            diags,
+                        );
+                        let ak = self.monomorphize_type(
+                            &ft.after,
+                            depth,
+                            trigger_span,
+                            root_disp,
+                            inst_context,
+                            diags,
+                        );
+                        match (bk, ak) {
+                            (Some(b), Some(a)) => Some(CanonRetKey::Flow(b, a)),
+                            _ => None,
+                        }
                     }
+                };
+                if all_ok {
+                    Some(CanonTypeKey::Fn {
+                        params: kp,
+                        ret: Box::new(kr?),
+                    })
+                } else {
+                    None
                 }
             }
             SurfaceTypeKind::Shared(inner) => {
-                if let Some(lin_adt) = self.find_linear_adt(inner) {
-                    let adt_name = lin_adt.display_name();
+                let inner_key = self.monomorphize_type(
+                    inner,
+                    depth,
+                    trigger_span,
+                    root_disp,
+                    inst_context,
+                    diags,
+                )?;
+                if let Some(lin_adt) = self.find_linear_adt_in_key(&inner_key) {
+                    let adt_name = lin_adt.display_name().to_string();
                     let detail = lin_adt
                         .linear_witness()
                         .map(|w| format!(": `{adt_name}` contains {w} (`¬Unrestricted`)"))
                         .unwrap_or_default();
-                    let ty_disp = self.display_type(ty);
-                    diags.push(
-                        Diagnostic::new(
-                            E_ADT_LINEAR_SHARED,
-                            ty.span.clone(),
-                            format!(
-                                "Cannot apply `!` sharing modality to linear ADT `{adt_name}` (`{ty_disp}`){detail}, and Laminar forbids reference-counted sharing of linear capabilities."
-                            ),
+                    let ty_disp = format!("!{}", self.display_canon_atom(&inner_key));
+                    let err_span = if inst_context.is_some() {
+                        trigger_span.clone()
+                    } else {
+                        ty.span.clone()
+                    };
+                    let violation = if let Some(ctx) = inst_context {
+                        format!(
+                            "Cannot apply `!` sharing modality to linear ADT `{adt_name}` (`{ty_disp}`) while instantiating `{ctx}`{detail}, and Laminar forbids reference-counted sharing of linear capabilities."
                         )
-                        .with_repairs([
+                    } else {
+                        format!(
+                            "Cannot apply `!` sharing modality to linear ADT `{adt_name}` (`{ty_disp}`){detail}, and Laminar forbids reference-counted sharing of linear capabilities."
+                        )
+                    };
+                    let repairs = if inst_context.is_some() {
+                        vec![
+                            "Instantiate the generic ADT with an `Unrestricted` type argument (e.g., freezing linear fields via `freeze_buf`)".to_string(),
+                            "remove `!` from the generic field and borrow via a flow lens `x: T / T`".to_string(),
+                        ]
+                    } else {
+                        vec![
                             format!("Borrow `{adt_name}` linearly via a flow lens `x: {adt_name} / {adt_name}`"),
                             "freeze linear fields (e.g., via `freeze_buf`) into an unrestricted `struct` before sharing".to_string(),
-                        ])
-                        .with_blind_spot(LINEAR_SHARED_BLIND_SPOT),
+                        ]
+                    };
+                    diags.push(
+                        Diagnostic::new(E_ADT_LINEAR_SHARED, err_span, violation)
+                            .with_repairs(repairs)
+                            .with_blind_spot(LINEAR_SHARED_BLIND_SPOT),
                     );
-                } else {
-                    self.check_shared_modality_in_type(inner, diags);
+                    return Some(CanonTypeKey::Shared(Box::new(inner_key)));
                 }
+                if let CanonTypeKey::Adt(ref mk) = inner_key {
+                    if self
+                        .layouts
+                        .get(mk)
+                        .is_some_and(AdtLayout::is_unrestricted)
+                    {
+                        return Some(inner_key);
+                    }
+                }
+                Some(CanonTypeKey::Shared(Box::new(inner_key)))
             }
+            SurfaceTypeKind::Named(name) => {
+                if is_builtin_base_type(name) {
+                    return Some(CanonTypeKey::BuiltinBase(name.clone()));
+                }
+                let expected_k = self.templates.get(name)?.type_params().len();
+                if expected_k != 0 {
+                    return None;
+                }
+                let next_root = root_disp
+                    .map(str::to_string)
+                    .unwrap_or_else(|| self.display_type(ty));
+                let span_use = if root_disp.is_some() {
+                    trigger_span
+                } else {
+                    &ty.span
+                };
+                let mk =
+                    self.ensure_mono(name, &[], depth, span_use, Some(&next_root), diags)?;
+                Some(CanonTypeKey::Adt(mk))
+            }
+            SurfaceTypeKind::NamedApp { name, args } => {
+                if is_builtin_param_type(name) {
+                    if args.len() != 1 {
+                        return None;
+                    }
+                    let ak = self.monomorphize_type(
+                        &args[0],
+                        depth,
+                        trigger_span,
+                        root_disp,
+                        inst_context,
+                        diags,
+                    )?;
+                    return Some(CanonTypeKey::BuiltinApp(name.clone(), Box::new(ak)));
+                }
+                let expected_k = self.templates.get(name)?.type_params().len();
+                if args.len() != expected_k {
+                    return None;
+                }
+                let next_root = root_disp
+                    .map(str::to_string)
+                    .unwrap_or_else(|| self.display_type(ty));
+                let span_use = if root_disp.is_some() {
+                    trigger_span
+                } else {
+                    &ty.span
+                };
+                let mut arg_pairs = Vec::with_capacity(args.len());
+                for a in args {
+                    let ak = self.monomorphize_type(
+                        a,
+                        depth + 1,
+                        span_use,
+                        Some(&next_root),
+                        inst_context,
+                        diags,
+                    )?;
+                    arg_pairs.push((a.clone(), ak));
+                }
+                let mk =
+                    self.ensure_mono(name, &arg_pairs, depth, span_use, Some(&next_root), diags)?;
+                Some(CanonTypeKey::Adt(mk))
+            }
+        }
+    }
+
+    fn monomorphize_param_type(&mut self, pty: &SurfaceParamType, diags: &mut Vec<Diagnostic>) {
+        match pty {
+            SurfaceParamType::Value(t) => {
+                let _ = self.monomorphize_type(t, 0, &t.span, None, None, diags);
+            }
+            SurfaceParamType::Flow(ft) => {
+                let _ = self.monomorphize_type(&ft.before, 0, &ft.before.span, None, None, diags);
+                let _ = self.monomorphize_type(&ft.after, 0, &ft.after.span, None, None, diags);
+            }
+        }
+    }
+
+    fn monomorphize_ret_type(&mut self, rty: &SurfaceRetType, diags: &mut Vec<Diagnostic>) {
+        match rty {
+            SurfaceRetType::Plain(t) => {
+                let _ = self.monomorphize_type(t, 0, &t.span, None, None, diags);
+            }
+            SurfaceRetType::Flow(ft) => {
+                let _ = self.monomorphize_type(&ft.before, 0, &ft.before.span, None, None, diags);
+                let _ = self.monomorphize_type(&ft.after, 0, &ft.after.span, None, None, diags);
+            }
+        }
+    }
+
+    fn ensure_mono_for_site(
+        &mut self,
+        canon_name: &str,
+        type_args: &[SurfaceType],
+        site_span: &Span,
+        diags: &mut Vec<Diagnostic>,
+    ) -> Option<MonoKey> {
+        let site_ty = make_adt_surface_type(
+            canon_name.to_string(),
+            type_args.to_vec(),
+            site_span.clone(),
+        );
+        let root_disp = self.display_type(&site_ty);
+        let mut arg_pairs = Vec::with_capacity(type_args.len());
+        for a in type_args {
+            let ak = self.monomorphize_type(a, 1, site_span, Some(&root_disp), None, diags)?;
+            arg_pairs.push((a.clone(), ak));
+        }
+        self.ensure_mono(canon_name, &arg_pairs, 0, site_span, Some(&root_disp), diags)
+    }
+
+    fn ensure_mono(
+        &mut self,
+        canon_name: &str,
+        arg_pairs: &[(SurfaceType, CanonTypeKey)],
+        depth: usize,
+        trigger_span: &Span,
+        root_disp: Option<&str>,
+        diags: &mut Vec<Diagnostic>,
+    ) -> Option<MonoKey> {
+        let key = MonoKey {
+            canon_name: canon_name.to_string(),
+            args: arg_pairs.iter().map(|(_, k)| k.clone()).collect(),
+        };
+
+        if depth > MAX_MONO_DEPTH {
+            if self.failed_monos.insert(key.clone()) {
+                let disp = root_disp
+                    .map(str::to_string)
+                    .unwrap_or_else(|| self.display_mono_key(&key));
+                diags.push(make_mono_depth_diag(
+                    trigger_span,
+                    &disp,
+                    &format!("MAX_MONO_DEPTH = {MAX_MONO_DEPTH}"),
+                ));
+            }
+            return None;
+        }
+
+        if self.layouts.contains_key(&key) {
+            return Some(key);
+        }
+        if self.failed_monos.contains(&key) {
+            return None;
+        }
+
+        if self.layouts.len() >= MAX_MONO_INSTANCES {
+            self.failed_monos.insert(key.clone());
+            let disp = root_disp
+                .map(str::to_string)
+                .unwrap_or_else(|| self.display_mono_key(&key));
+            diags.push(make_mono_depth_diag(
+                trigger_span,
+                &disp,
+                &format!("MAX_MONO_INSTANCES = {MAX_MONO_INSTANCES}"),
+            ));
+            return None;
+        }
+
+        let tmpl = self.templates.get(canon_name)?.clone();
+        let inst_display = self.display_mono_key(&key);
+        let template_display_name = tmpl.display_name().to_string();
+        let inst_context_opt = if key.args.is_empty() {
+            None
+        } else {
+            Some(inst_display.as_str())
+        };
+        let report_root = root_disp
+            .map(str::to_string)
+            .unwrap_or_else(|| inst_display.clone());
+
+        let mut subst: BTreeMap<String, SurfaceType> = BTreeMap::new();
+        for ((p_name, _), (arg_ty, _)) in tmpl.type_params().iter().zip(arg_pairs.iter()) {
+            subst.insert(p_name.clone(), self.normalize_type(arg_ty));
+        }
+
+        match tmpl {
+            AdtTemplate::Struct(s) => {
+                let mut fields = Vec::with_capacity(s.fields.len());
+                let mut live_fields = Vec::new();
+                let mut live_tys = Vec::new();
+                let mut linear_witness = None;
+                let mut running_nodes: usize = 0;
+
+                for f in &s.fields {
+                    let sub_ty = if subst.is_empty() {
+                        f.ty.clone()
+                    } else {
+                        substitute_type(&f.ty, &subst, trigger_span)
+                    };
+                    if self
+                        .monomorphize_type(
+                            &sub_ty,
+                            depth + 1,
+                            trigger_span,
+                            Some(&report_root),
+                            inst_context_opt,
+                            diags,
+                        )
+                        .is_none()
+                    {
+                        self.failed_monos.insert(key);
+                        return None;
+                    }
+                    let norm_ty = self.normalize_type(&sub_ty);
+                    let erased_ty = self.erase_type(&norm_ty);
+                    let is_unr = erased_ty.is_unrestricted();
+                    if !is_unr && linear_witness.is_none() {
+                        linear_witness = Some(format!(
+                            "linear field `{}: {}`",
+                            f.name,
+                            self.display_type(&norm_ty)
+                        ));
+                    }
+                    let live_idx = if erased_ty.is_unit_erased() {
+                        None
+                    } else {
+                        let f_nodes = plain_type_node_count(&erased_ty);
+                        running_nodes = running_nodes
+                            .saturating_add(f_nodes)
+                            .saturating_add(usize::from(!live_tys.is_empty()));
+                        if running_nodes > MAX_MONO_LAYOUT_NODES {
+                            self.failed_monos.insert(key);
+                            diags.push(make_mono_depth_diag(
+                                trigger_span,
+                                &report_root,
+                                &format!("MAX_MONO_LAYOUT_NODES = {MAX_MONO_LAYOUT_NODES}"),
+                            ));
+                            return None;
+                        }
+                        let idx = live_fields.len();
+                        live_fields.push(fields.len());
+                        live_tys.push(erased_ty.clone());
+                        Some(idx)
+                    };
+                    fields.push(FieldLayout {
+                        name: f.name.clone(),
+                        surface_ty: norm_ty,
+                        erased_ty,
+                        is_unrestricted: is_unr,
+                        live_idx,
+                    });
+                }
+
+                let erased_ty = pack_fields_ty(&live_tys);
+                if plain_type_node_count(&erased_ty) > MAX_MONO_LAYOUT_NODES {
+                    self.failed_monos.insert(key);
+                    diags.push(make_mono_depth_diag(
+                        trigger_span,
+                        &report_root,
+                        &format!("MAX_MONO_LAYOUT_NODES = {MAX_MONO_LAYOUT_NODES}"),
+                    ));
+                    return None;
+                }
+                let is_unrestricted = erased_ty.is_unrestricted();
+                let layout = StructLayout {
+                    canon_name: s.name,
+                    mono_key: key.clone(),
+                    template_display_name,
+                    display_name: inst_display,
+                    fields,
+                    live_fields,
+                    erased_ty,
+                    is_unrestricted,
+                    linear_witness,
+                };
+                self.layouts
+                    .insert(key.clone(), AdtLayout::Struct(Rc::new(layout)));
+                Some(key)
+            }
+            AdtTemplate::Enum(e) => {
+                let mut variants = Vec::with_capacity(e.variants.len());
+                let mut linear_witness = None;
+                let mut total_sum_nodes: usize = 0;
+
+                for v in &e.variants {
+                    let (kind, raw_fields): (VariantKind, Vec<(String, SurfaceType)>) =
+                        match &v.payload {
+                            SurfaceVariantPayload::Unit => (VariantKind::Unit, Vec::new()),
+                            SurfaceVariantPayload::Tuple(tys) => (
+                                VariantKind::Tuple,
+                                tys.iter()
+                                    .enumerate()
+                                    .map(|(i, t)| (i.to_string(), t.clone()))
+                                    .collect(),
+                            ),
+                            SurfaceVariantPayload::Struct(fs) => (
+                                VariantKind::Struct,
+                                fs.iter().map(|f| (f.name.clone(), f.ty.clone())).collect(),
+                            ),
+                        };
+
+                    let mut fields = Vec::with_capacity(raw_fields.len());
+                    let mut live_fields = Vec::new();
+                    let mut live_tys = Vec::new();
+                    let mut v_lin_witness = None;
+                    let mut payload_nodes: usize = 0;
+
+                    for (fname, fty) in raw_fields {
+                        let sub_ty = if subst.is_empty() {
+                            fty
+                        } else {
+                            substitute_type(&fty, &subst, trigger_span)
+                        };
+                        if self
+                            .monomorphize_type(
+                                &sub_ty,
+                                depth + 1,
+                                trigger_span,
+                                Some(&report_root),
+                                inst_context_opt,
+                                diags,
+                            )
+                            .is_none()
+                        {
+                            self.failed_monos.insert(key);
+                            return None;
+                        }
+                        let norm_ty = self.normalize_type(&sub_ty);
+                        let erased_ty = self.erase_type(&norm_ty);
+                        let is_unr = erased_ty.is_unrestricted();
+                        if !is_unr && v_lin_witness.is_none() {
+                            v_lin_witness = Some(match kind {
+                                VariantKind::Struct => format!(
+                                    "linear field `{}: {}` in variant `{}::{}`",
+                                    fname,
+                                    self.display_type(&norm_ty),
+                                    inst_display,
+                                    v.name
+                                ),
+                                _ => format!(
+                                    "linear payload `{}` in variant `{}::{}`",
+                                    self.display_type(&norm_ty),
+                                    inst_display,
+                                    v.name
+                                ),
+                            });
+                        }
+                        let live_idx = if erased_ty.is_unit_erased() {
+                            None
+                        } else {
+                            let f_nodes = plain_type_node_count(&erased_ty);
+                            payload_nodes = payload_nodes
+                                .saturating_add(f_nodes)
+                                .saturating_add(usize::from(!live_tys.is_empty()));
+                            if payload_nodes > MAX_MONO_LAYOUT_NODES {
+                                self.failed_monos.insert(key);
+                                diags.push(make_mono_depth_diag(
+                                    trigger_span,
+                                    &report_root,
+                                    &format!("MAX_MONO_LAYOUT_NODES = {MAX_MONO_LAYOUT_NODES}"),
+                                ));
+                                return None;
+                            }
+                            let idx = live_fields.len();
+                            live_fields.push(fields.len());
+                            live_tys.push(erased_ty.clone());
+                            Some(idx)
+                        };
+                        fields.push(FieldLayout {
+                            name: fname,
+                            surface_ty: norm_ty,
+                            erased_ty,
+                            is_unrestricted: is_unr,
+                            live_idx,
+                        });
+                    }
+
+                    let payload_erased_ty = pack_fields_ty(&live_tys);
+                    let v_nodes = plain_type_node_count(&payload_erased_ty);
+                    total_sum_nodes = total_sum_nodes
+                        .saturating_add(v_nodes)
+                        .saturating_add(usize::from(!variants.is_empty()));
+                    if total_sum_nodes > MAX_MONO_LAYOUT_NODES {
+                        self.failed_monos.insert(key);
+                        diags.push(make_mono_depth_diag(
+                            trigger_span,
+                            &report_root,
+                            &format!("MAX_MONO_LAYOUT_NODES = {MAX_MONO_LAYOUT_NODES}"),
+                        ));
+                        return None;
+                    }
+                    let is_unrestricted = payload_erased_ty.is_unrestricted();
+                    if !is_unrestricted && linear_witness.is_none() {
+                        linear_witness = v_lin_witness;
+                    }
+                    variants.push(VariantLayout {
+                        name: v.name.clone(),
+                        kind,
+                        fields,
+                        live_fields,
+                        payload_erased_ty,
+                        is_unrestricted,
+                    });
+                }
+
+                let n = variants.len();
+                let mut suffix_tys = vec![PlainType::unit(); n];
+                if n > 0 {
+                    suffix_tys[n - 1] = variants[n - 1].payload_erased_ty.clone();
+                    for i in (0..n - 1).rev() {
+                        suffix_tys[i] = PlainType::sum(
+                            variants[i].payload_erased_ty.clone(),
+                            suffix_tys[i + 1].clone(),
+                        );
+                    }
+                }
+
+                let erased_ty = suffix_tys.first().cloned().unwrap_or_else(PlainType::unit);
+                if plain_type_node_count(&erased_ty) > MAX_MONO_LAYOUT_NODES {
+                    self.failed_monos.insert(key);
+                    diags.push(make_mono_depth_diag(
+                        trigger_span,
+                        &report_root,
+                        &format!("MAX_MONO_LAYOUT_NODES = {MAX_MONO_LAYOUT_NODES}"),
+                    ));
+                    return None;
+                }
+                let is_unrestricted = erased_ty.is_unrestricted();
+                let layout = EnumLayout {
+                    canon_name: e.name,
+                    mono_key: key.clone(),
+                    template_display_name,
+                    display_name: inst_display,
+                    variants,
+                    suffix_tys,
+                    erased_ty,
+                    is_unrestricted,
+                    linear_witness,
+                };
+                self.layouts
+                    .insert(key.clone(), AdtLayout::Enum(Rc::new(layout)));
+                Some(key)
+            }
+        }
+    }
+}
+
+fn make_adt_surface_type(
+    canon_name: String,
+    arg_tys: Vec<SurfaceType>,
+    span: Span,
+) -> SurfaceType {
+    if arg_tys.is_empty() {
+        SurfaceType::named(canon_name, span)
+    } else {
+        SurfaceType::named_app(canon_name, arg_tys, span)
+    }
+}
+
+fn make_mono_depth_diag(span: &Span, disp: &str, cap_detail: &str) -> Diagnostic {
+    Diagnostic::new(
+        E_ADT_MONO_DEPTH,
+        span.clone(),
+        format!(
+            "Monomorphization of `{disp}` exceeded static Stage-1 expansion cap (`{cap_detail}`; caps: depth <= {MAX_MONO_DEPTH}, instances <= {MAX_MONO_INSTANCES}, layout nodes <= {MAX_MONO_LAYOUT_NODES})."
+        ),
+    )
+    .with_repairs([
+        format!("Reduce generic type nesting depth or fan-out in `{disp}`"),
+        "store repeated elements in `List(T)` / `Buf` instead of unboxed exponentially nested structs".to_string(),
+    ])
+    .with_blind_spot(MONO_DEPTH_BLIND_SPOT)
+}
+
+fn plain_type_node_count(ty: &PlainType) -> usize {
+    match ty {
+        PlainType::Scalar(_) | PlainType::Empty | PlainType::Resource(_) => 1,
+        PlainType::Tensor(l, r) | PlainType::Sum(l, r) => {
+            1usize
+                .saturating_add(plain_type_node_count(l))
+                .saturating_add(plain_type_node_count(r))
+        }
+        PlainType::Shared(inner) => 1usize.saturating_add(plain_type_node_count(inner)),
+        PlainType::Fn { params, ret } => {
+            let p_cnt: usize = params.iter().fold(0usize, |acc, p| match p {
+                ParamType::Value(t) => acc.saturating_add(plain_type_node_count(t)),
+                ParamType::Flow(ft) => acc
+                    .saturating_add(1)
+                    .saturating_add(plain_type_node_count(&ft.before))
+                    .saturating_add(plain_type_node_count(&ft.after)),
+            });
+            let r_cnt = match ret.as_ref() {
+                RetType::Plain(t) => plain_type_node_count(t),
+                RetType::Flow(ft) => 1usize
+                    .saturating_add(plain_type_node_count(&ft.before))
+                    .saturating_add(plain_type_node_count(&ft.after)),
+            };
+            1usize.saturating_add(p_cnt).saturating_add(r_cnt)
+        }
+    }
+}
+
+fn substitute_type(
+    ty: &SurfaceType,
+    subst: &BTreeMap<String, SurfaceType>,
+    inst_span: &Span,
+) -> SurfaceType {
+    match &ty.kind {
+        SurfaceTypeKind::Unit => SurfaceType::unit(inst_span.clone()),
+        SurfaceTypeKind::Empty => SurfaceType::empty(inst_span.clone()),
+        SurfaceTypeKind::Int => SurfaceType::int(inst_span.clone()),
+        SurfaceTypeKind::Bool => SurfaceType::bool_ty(inst_span.clone()),
+        SurfaceTypeKind::Maybe(inner) => {
+            SurfaceType::maybe(substitute_type(inner, subst, inst_span), inst_span.clone())
+        }
+        SurfaceTypeKind::Named(name) => {
+            if let Some(rep) = subst.get(name) {
+                SurfaceType::new(rep.kind.clone(), inst_span.clone())
+            } else {
+                SurfaceType::named(name.clone(), inst_span.clone())
+            }
+        }
+        SurfaceTypeKind::NamedApp { name, args } => SurfaceType::named_app(
+            name.clone(),
+            args.iter()
+                .map(|a| substitute_type(a, subst, inst_span))
+                .collect(),
+            inst_span.clone(),
+        ),
+        SurfaceTypeKind::Tensor(l, r) => SurfaceType::tensor(
+            substitute_type(l, subst, inst_span),
+            substitute_type(r, subst, inst_span),
+            inst_span.clone(),
+        ),
+        SurfaceTypeKind::Sum(l, r) => SurfaceType::sum(
+            substitute_type(l, subst, inst_span),
+            substitute_type(r, subst, inst_span),
+            inst_span.clone(),
+        ),
+        SurfaceTypeKind::Shared(inner) => {
+            SurfaceType::shared(substitute_type(inner, subst, inst_span), inst_span.clone())
+        }
+        SurfaceTypeKind::Fn { params, ret } => {
+            let sp_params = params
+                .iter()
+                .map(|p| match p {
+                    SurfaceParamType::Value(t) => {
+                        SurfaceParamType::Value(substitute_type(t, subst, inst_span))
+                    }
+                    SurfaceParamType::Flow(ft) => SurfaceParamType::Flow(SurfaceFlowType::new(
+                        substitute_type(&ft.before, subst, inst_span),
+                        substitute_type(&ft.after, subst, inst_span),
+                        inst_span.clone(),
+                    )),
+                })
+                .collect();
+            let sp_ret = match ret.as_ref() {
+                SurfaceRetType::Plain(t) => {
+                    SurfaceRetType::Plain(substitute_type(t, subst, inst_span))
+                }
+                SurfaceRetType::Flow(ft) => SurfaceRetType::Flow(SurfaceFlowType::new(
+                    substitute_type(&ft.before, subst, inst_span),
+                    substitute_type(&ft.after, subst, inst_span),
+                    inst_span.clone(),
+                )),
+            };
+            SurfaceType::func(sp_params, sp_ret, inst_span.clone())
         }
     }
 }
@@ -590,23 +1670,19 @@ pub(crate) fn elaborate_adts(
         }
     }
 
-    // 2. Duplicate fields/variants & empty-enum checks:
-    #[derive(Clone, Copy)]
-    enum RawAdtRef {
-        Struct(usize),
-        Enum(usize),
-    }
-
-    let mut raw_adts: BTreeMap<String, RawAdtRef> = BTreeMap::new();
+    // 2. Phase A: Validate type parameters, duplicate fields/variants & empty-enum checks
+    //    on ALL templates (used or unused):
+    let mut templates: BTreeMap<String, AdtTemplate> = BTreeMap::new();
     let mut decl_order: Vec<String> = Vec::new();
     let mut display_names: BTreeMap<String, String> = BTreeMap::new();
 
     // Preserve interleaved source order across structs & enums via (file, start_line, start_col):
     let mut ordered_entries: Vec<((String, u32, u32), String)> = Vec::new();
-    for (idx, s) in surface.structs.iter().enumerate() {
+    for s in &surface.structs {
+        check_type_params_decl("struct", &s.display_name, &s.type_params, &mut def_diags);
         check_duplicate_field_decls(&s.display_name, &s.fields, &mut def_diags);
-        if !is_reserved_builtin_type(&s.display_name) && !raw_adts.contains_key(&s.name) {
-            raw_adts.insert(s.name.clone(), RawAdtRef::Struct(idx));
+        if !is_reserved_builtin_type(&s.display_name) && !templates.contains_key(&s.name) {
+            templates.insert(s.name.clone(), AdtTemplate::Struct(s.clone()));
             display_names.insert(s.name.clone(), s.display_name.clone());
             ordered_entries.push((
                 (
@@ -618,7 +1694,8 @@ pub(crate) fn elaborate_adts(
             ));
         }
     }
-    for (idx, e) in surface.enums.iter().enumerate() {
+    for e in &surface.enums {
+        check_type_params_decl("enum", &e.display_name, &e.type_params, &mut def_diags);
         if e.variants.is_empty() {
             def_diags.push(
                 Diagnostic::new(
@@ -662,8 +1739,8 @@ pub(crate) fn elaborate_adts(
                 check_duplicate_field_decls(&owner, fields, &mut def_diags);
             }
         }
-        if !is_reserved_builtin_type(&e.display_name) && !raw_adts.contains_key(&e.name) {
-            raw_adts.insert(e.name.clone(), RawAdtRef::Enum(idx));
+        if !is_reserved_builtin_type(&e.display_name) && !templates.contains_key(&e.name) {
+            templates.insert(e.name.clone(), AdtTemplate::Enum(e.clone()));
             display_names.insert(e.name.clone(), e.display_name.clone());
             ordered_entries.push((
                 (
@@ -680,153 +1757,78 @@ pub(crate) fn elaborate_adts(
         decl_order.push(canon.clone());
     }
 
-    // 3. Single-file unknown type validation across all `SurfaceType` positions:
-    if !already_resolved {
-        let valid_adt_names: BTreeSet<String> = raw_adts.keys().cloned().collect();
-        for s in &surface.structs {
-            for f in &s.fields {
-                validate_type_single_file(&f.ty, &valid_adt_names, &non_adt_top, &mut def_diags);
-            }
+    // 3. Validate types, unbound type params & type-argument arities inside ALL ADT templates
+    //    (both single-file and multi-file; template errors belong to Phase A `def_diags`):
+    for s in &surface.structs {
+        let active_tp: BTreeSet<String> = s.type_params.iter().map(|(n, _)| n.clone()).collect();
+        let unique_tp = unique_ordered_type_params(&s.type_params);
+        let owner = (!unique_tp.is_empty()).then_some(("struct", s.display_name.as_str(), unique_tp.as_slice()));
+        let vctx = TypeValidateCtx {
+            templates: &templates,
+            non_adt_top: &non_adt_top,
+            active_type_params: &active_tp,
+            owner_ctx: owner,
+            already_resolved,
+        };
+        for f in &s.fields {
+            let _ = validate_type_decl_and_arity(&f.ty, &vctx, &mut def_diags);
         }
-        for e in &surface.enums {
-            for v in &e.variants {
-                match &v.payload {
-                    SurfaceVariantPayload::Unit => {}
-                    SurfaceVariantPayload::Tuple(tys) => {
-                        for t in tys {
-                            validate_type_single_file(
-                                t,
-                                &valid_adt_names,
-                                &non_adt_top,
-                                &mut def_diags,
-                            );
-                        }
-                    }
-                    SurfaceVariantPayload::Struct(fields) => {
-                        for f in fields {
-                            validate_type_single_file(
-                                &f.ty,
-                                &valid_adt_names,
-                                &non_adt_top,
-                                &mut def_diags,
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        for ext in &surface.externs {
-            for p in &ext.params {
-                validate_param_type_single_file(
-                    &p.ty,
-                    &valid_adt_names,
-                    &non_adt_top,
-                    &mut def_diags,
-                );
-            }
-            validate_ret_type_single_file(&ext.ret, &valid_adt_names, &non_adt_top, &mut def_diags);
-        }
-        for proc_decl in &surface.procs {
-            for p in &proc_decl.params {
-                validate_param_type_single_file(
-                    &p.ty,
-                    &valid_adt_names,
-                    &non_adt_top,
-                    &mut def_diags,
-                );
-            }
-            validate_ret_type_single_file(
-                &proc_decl.ret,
-                &valid_adt_names,
-                &non_adt_top,
-                &mut def_diags,
-            );
-        }
-        for r in &surface.reactors {
-            if let Some(st) = &r.state {
-                validate_type_single_file(&st.ty, &valid_adt_names, &non_adt_top, &mut def_diags);
-            }
-            for p in &r.inputs {
-                validate_type_single_file(&p.ty, &valid_adt_names, &non_adt_top, &mut def_diags);
-            }
-            for p in &r.outputs {
-                validate_type_single_file(&p.ty, &valid_adt_names, &non_adt_top, &mut def_diags);
-            }
-            for a in &r.actions {
-                validate_type_single_file(
-                    &a.payload_ty,
-                    &valid_adt_names,
-                    &non_adt_top,
-                    &mut def_diags,
-                );
-            }
-            for rxn in &r.reactions {
-                if let Some((_, ft, _)) = &rxn.state_clause {
-                    validate_type_single_file(
-                        &ft.before,
-                        &valid_adt_names,
-                        &non_adt_top,
-                        &mut def_diags,
-                    );
-                    validate_type_single_file(
-                        &ft.after,
-                        &valid_adt_names,
-                        &non_adt_top,
-                        &mut def_diags,
-                    );
-                }
-                for (_, opt_ty) in &rxn.sources {
-                    if let Some(t) = opt_ty {
-                        validate_type_single_file(
-                            t,
-                            &valid_adt_names,
-                            &non_adt_top,
-                            &mut def_diags,
-                        );
+    }
+    for e in &surface.enums {
+        let active_tp: BTreeSet<String> = e.type_params.iter().map(|(n, _)| n.clone()).collect();
+        let unique_tp = unique_ordered_type_params(&e.type_params);
+        let owner = (!unique_tp.is_empty()).then_some(("enum", e.display_name.as_str(), unique_tp.as_slice()));
+        let vctx = TypeValidateCtx {
+            templates: &templates,
+            non_adt_top: &non_adt_top,
+            active_type_params: &active_tp,
+            owner_ctx: owner,
+            already_resolved,
+        };
+        for v in &e.variants {
+            match &v.payload {
+                SurfaceVariantPayload::Unit => {}
+                SurfaceVariantPayload::Tuple(tys) => {
+                    for t in tys {
+                        let _ = validate_type_decl_and_arity(t, &vctx, &mut def_diags);
                     }
                 }
-                for eff in &rxn.effects {
-                    validate_type_single_file(
-                        &eff.payload_ty,
-                        &valid_adt_names,
-                        &non_adt_top,
-                        &mut def_diags,
-                    );
-                }
-                for act in &rxn.actions {
-                    validate_type_single_file(
-                        &act.payload_ty,
-                        &valid_adt_names,
-                        &non_adt_top,
-                        &mut def_diags,
-                    );
+                SurfaceVariantPayload::Struct(fields) => {
+                    for f in fields {
+                        let _ = validate_type_decl_and_arity(&f.ty, &vctx, &mut def_diags);
+                    }
                 }
             }
         }
     }
 
-    // 4. Build `G_adt` and run deterministic 3-color DFS for `E-ADT-RECURSIVE-TYPE`:
+    // 4. Build template graph `G_adt` and run deterministic 3-color DFS for `E-ADT-RECURSIVE-TYPE`
+    //    (rejecting direct, mutual, container, and polymorphic recursion):
     let mut adj: BTreeMap<String, Vec<(String, Span)>> = BTreeMap::new();
     for canon in &decl_order {
         let mut refs = Vec::new();
-        match raw_adts[canon] {
-            RawAdtRef::Struct(idx) => {
-                for f in &surface.structs[idx].fields {
-                    collect_adt_refs(&f.ty, &raw_adts, &mut refs);
+        match &templates[canon] {
+            AdtTemplate::Struct(s) => {
+                let active_tp: BTreeSet<String> =
+                    s.type_params.iter().map(|(n, _)| n.clone()).collect();
+                for f in &s.fields {
+                    collect_adt_refs(&f.ty, &active_tp, &templates, &mut refs);
                 }
             }
-            RawAdtRef::Enum(idx) => {
-                for v in &surface.enums[idx].variants {
+            AdtTemplate::Enum(e) => {
+                let active_tp: BTreeSet<String> =
+                    e.type_params.iter().map(|(n, _)| n.clone()).collect();
+                for v in &e.variants {
                     match &v.payload {
                         SurfaceVariantPayload::Unit => {}
                         SurfaceVariantPayload::Tuple(tys) => {
                             for t in tys {
-                                collect_adt_refs(t, &raw_adts, &mut refs);
+                                collect_adt_refs(t, &active_tp, &templates, &mut refs);
                             }
                         }
                         SurfaceVariantPayload::Struct(fields) => {
                             for f in fields {
-                                collect_adt_refs(&f.ty, &raw_adts, &mut refs);
+                                collect_adt_refs(&f.ty, &active_tp, &templates, &mut refs);
                             }
                         }
                     }
@@ -859,66 +1861,116 @@ pub(crate) fn elaborate_adts(
         return Err(def_diags);
     }
 
-    // 5. Compute topological ADT layouts & validate `!`-sharing (`E-ADT-LINEAR-SHARED`):
-    let mut registry = AdtRegistry::default();
+    // 5. Phase B: Initialize `AdtRegistry`, materialize all monomorphic ADTs eagerly in
+    //    topological order (preserving Horizon-6 unused-struct `!`-check behavior), and
+    //    validate & demand-monomorphize all signature types across externs, procs, and reactors:
+    let mut registry = AdtRegistry {
+        templates,
+        display_names,
+        layouts: BTreeMap::new(),
+        failed_monos: BTreeSet::new(),
+    };
     let mut diags = Vec::new();
 
     for canon in &topo_adts {
-        match raw_adts[canon] {
-            RawAdtRef::Struct(idx) => {
-                let s = &surface.structs[idx];
-                let layout = build_struct_layout(s, &registry, &mut diags);
-                registry
-                    .layouts
-                    .insert(canon.clone(), AdtLayout::Struct(layout));
-            }
-            RawAdtRef::Enum(idx) => {
-                let e = &surface.enums[idx];
-                let layout = build_enum_layout(e, &registry, &mut diags);
-                registry
-                    .layouts
-                    .insert(canon.clone(), AdtLayout::Enum(layout));
+        if let Some(tmpl) = registry.templates.get(canon) {
+            if tmpl.type_params().is_empty() {
+                let sp = tmpl.span().clone();
+                let _ = registry.ensure_mono(canon, &[], 0, &sp, None, &mut diags);
             }
         }
     }
 
-    // Check `!`-sharing modality on all procedure & reactor signatures:
+    // Validate arity/unknown types and demand-monomorphize all extern, proc, and reactor signatures:
+    let empty_tp = BTreeSet::new();
     for ext in &surface.externs {
-        check_shared_in_params(&ext.params, &registry, &mut diags);
-        check_shared_in_ret(&ext.ret, &registry, &mut diags);
+        for p in &ext.params {
+            let vctx = TypeValidateCtx {
+                templates: &registry.templates,
+                non_adt_top: &non_adt_top,
+                active_type_params: &empty_tp,
+                owner_ctx: None,
+                already_resolved,
+            };
+            if validate_param_type_decl_and_arity(&p.ty, &vctx, &mut diags) {
+                registry.monomorphize_param_type(&p.ty, &mut diags);
+            }
+        }
+        let vctx = TypeValidateCtx {
+            templates: &registry.templates,
+            non_adt_top: &non_adt_top,
+            active_type_params: &empty_tp,
+            owner_ctx: None,
+            already_resolved,
+        };
+        if validate_ret_type_decl_and_arity(&ext.ret, &vctx, &mut diags) {
+            registry.monomorphize_ret_type(&ext.ret, &mut diags);
+        }
     }
-    for p in &surface.procs {
-        check_shared_in_params(&p.params, &registry, &mut diags);
-        check_shared_in_ret(&p.ret, &registry, &mut diags);
+    for proc_decl in &surface.procs {
+        for p in &proc_decl.params {
+            let vctx = TypeValidateCtx {
+                templates: &registry.templates,
+                non_adt_top: &non_adt_top,
+                active_type_params: &empty_tp,
+                owner_ctx: None,
+                already_resolved,
+            };
+            if validate_param_type_decl_and_arity(&p.ty, &vctx, &mut diags) {
+                registry.monomorphize_param_type(&p.ty, &mut diags);
+            }
+        }
+        let vctx = TypeValidateCtx {
+            templates: &registry.templates,
+            non_adt_top: &non_adt_top,
+            active_type_params: &empty_tp,
+            owner_ctx: None,
+            already_resolved,
+        };
+        if validate_ret_type_decl_and_arity(&proc_decl.ret, &vctx, &mut diags) {
+            registry.monomorphize_ret_type(&proc_decl.ret, &mut diags);
+        }
     }
     for r in &surface.reactors {
+        let mut check_mono_sig_ty = |t: &SurfaceType| {
+            let vctx = TypeValidateCtx {
+                templates: &registry.templates,
+                non_adt_top: &non_adt_top,
+                active_type_params: &empty_tp,
+                owner_ctx: None,
+                already_resolved,
+            };
+            if validate_type_decl_and_arity(t, &vctx, &mut diags) {
+                let _ = registry.monomorphize_type(t, 0, &t.span, None, None, &mut diags);
+            }
+        };
         if let Some(st) = &r.state {
-            registry.check_shared_modality_in_type(&st.ty, &mut diags);
+            check_mono_sig_ty(&st.ty);
         }
         for p in &r.inputs {
-            registry.check_shared_modality_in_type(&p.ty, &mut diags);
+            check_mono_sig_ty(&p.ty);
         }
         for p in &r.outputs {
-            registry.check_shared_modality_in_type(&p.ty, &mut diags);
+            check_mono_sig_ty(&p.ty);
         }
         for a in &r.actions {
-            registry.check_shared_modality_in_type(&a.payload_ty, &mut diags);
+            check_mono_sig_ty(&a.payload_ty);
         }
         for rxn in &r.reactions {
             if let Some((_, ft, _)) = &rxn.state_clause {
-                registry.check_shared_modality_in_type(&ft.before, &mut diags);
-                registry.check_shared_modality_in_type(&ft.after, &mut diags);
+                check_mono_sig_ty(&ft.before);
+                check_mono_sig_ty(&ft.after);
             }
             for (_, opt_ty) in &rxn.sources {
                 if let Some(t) = opt_ty {
-                    registry.check_shared_modality_in_type(t, &mut diags);
+                    check_mono_sig_ty(t);
                 }
             }
             for eff in &rxn.effects {
-                registry.check_shared_modality_in_type(&eff.payload_ty, &mut diags);
+                check_mono_sig_ty(&eff.payload_ty);
             }
             for act in &rxn.actions {
-                registry.check_shared_modality_in_type(&act.payload_ty, &mut diags);
+                check_mono_sig_ty(&act.payload_ty);
             }
         }
     }
@@ -979,75 +2031,79 @@ pub(crate) fn elaborate_adts(
             vars.insert(p.name.clone(), Some(ty));
         }
 
-        let mut ctx = LowerCtx {
-            registry: &registry,
-            sigs: &sigs,
-            non_adt_top: &non_adt_top,
-            vars,
-            in_reaction: false,
-            reactor_children: BTreeSet::new(),
-            effect_payloads: BTreeMap::new(),
-            action_payloads: BTreeMap::new(),
-            fresh_counter: &mut fresh_counter,
-            extra_procs: &mut extra_procs,
-            diags: &mut diags,
-        };
-
         let norm_ret = registry.normalize_ret_type(&proc_decl.ret);
-        let lowered_body = match &proc_decl.body {
-            SurfaceFlowBody::Plain(expr) => {
-                let (body_ty, lowered_expr) = ctx.lower_expr(expr);
-                if let (Some(found), SurfaceRetType::Plain(expected)) = (&body_ty, &norm_ret) {
-                    if (registry.involves_adt(expected) || registry.involves_adt(found))
-                        && !found.eq_ignore_span(expected)
-                    {
-                        ctx.diags.push(make_type_mismatch_diag(
-                            &expr.span,
-                            format!(
-                                "Procedure `{}` returns nominal type `{}`, but body evaluates to `{}`.",
-                                proc_decl.name,
-                                registry.display_type(expected),
-                                registry.display_type(found)
-                            ),
-                            vec![
+        let lowered_body = {
+            let mut ctx = LowerCtx {
+                registry: &mut registry,
+                sigs: &sigs,
+                non_adt_top: &non_adt_top,
+                already_resolved,
+                vars,
+                in_reaction: false,
+                reactor_children: BTreeSet::new(),
+                effect_payloads: BTreeMap::new(),
+                action_payloads: BTreeMap::new(),
+                fresh_counter: &mut fresh_counter,
+                extra_procs: &mut extra_procs,
+                diags: &mut diags,
+            };
+
+            match &proc_decl.body {
+                SurfaceFlowBody::Plain(expr) => {
+                    let (body_ty, lowered_expr) = ctx.lower_expr(expr);
+                    if let (Some(found), SurfaceRetType::Plain(expected)) = (&body_ty, &norm_ret) {
+                        if (ctx.registry.involves_adt(expected) || ctx.registry.involves_adt(found))
+                            && !found.eq_ignore_span(expected)
+                        {
+                            ctx.diags.push(make_type_mismatch_diag(
+                                &expr.span,
                                 format!(
-                                    "Return a `{}` value from `{}`",
-                                    registry.display_type(expected),
-                                    proc_decl.name
-                                ),
-                                format!(
-                                    "update return type of `{}` to `{}`",
+                                    "Procedure `{}` returns nominal type `{}`, but body evaluates to `{}`.",
                                     proc_decl.name,
-                                    registry.display_type(found)
+                                    ctx.registry.display_type(expected),
+                                    ctx.registry.display_type(found)
                                 ),
-                            ],
-                        ));
+                                vec![
+                                    format!(
+                                        "Return a `{}` value from `{}`",
+                                        ctx.registry.display_type(expected),
+                                        proc_decl.name
+                                    ),
+                                    format!(
+                                        "update return type of `{}` to `{}`",
+                                        proc_decl.name,
+                                        ctx.registry.display_type(found)
+                                    ),
+                                ],
+                            ));
+                        }
                     }
+                    FlowBody::Plain(lowered_expr)
                 }
-                FlowBody::Plain(lowered_expr)
-            }
-            SurfaceFlowBody::Lens(lens) => {
-                let (lens_ty, lowered_lens) = ctx.lower_lens(lens);
-                if let (Some(found), SurfaceRetType::Flow(ft)) = (&lens_ty, &norm_ret) {
-                    if (registry.involves_adt(&ft.before) || registry.involves_adt(found))
-                        && !found.eq_ignore_span(&ft.before)
-                    {
-                        ctx.diags.push(make_type_mismatch_diag(
-                            &lens.span,
-                            format!(
-                                "Lens procedure `{}` returns focus type `{}`, found `{}`.",
-                                proc_decl.name,
-                                registry.display_type(&ft.before),
-                                registry.display_type(found)
-                            ),
-                            vec![format!(
-                                "Return a lens focusing on `{}`",
-                                registry.display_type(&ft.before)
-                            )],
-                        ));
+                SurfaceFlowBody::Lens(lens) => {
+                    let (lens_ty, lowered_lens) = ctx.lower_lens(lens);
+                    if let (Some(found), SurfaceRetType::Flow(ft)) = (&lens_ty, &norm_ret) {
+                        if (ctx.registry.involves_adt(&ft.before)
+                            || ctx.registry.involves_adt(found))
+                            && !found.eq_ignore_span(&ft.before)
+                        {
+                            ctx.diags.push(make_type_mismatch_diag(
+                                &lens.span,
+                                format!(
+                                    "Lens procedure `{}` returns focus type `{}`, found `{}`.",
+                                    proc_decl.name,
+                                    ctx.registry.display_type(&ft.before),
+                                    ctx.registry.display_type(found)
+                                ),
+                                vec![format!(
+                                    "Return a lens focusing on `{}`",
+                                    ctx.registry.display_type(&ft.before)
+                                )],
+                            ));
+                        }
                     }
+                    FlowBody::Lens(lowered_lens)
                 }
-                FlowBody::Lens(lowered_lens)
             }
         };
 
@@ -1078,9 +2134,10 @@ pub(crate) fn elaborate_adts(
             let norm_st_ty = registry.normalize_type(&st.ty);
             let lowered_init = st.init_expr.as_ref().map(|init_e| {
                 let mut ctx = LowerCtx {
-                    registry: &registry,
+                    registry: &mut registry,
                     sigs: &sigs,
                     non_adt_top: &non_adt_top,
+                    already_resolved,
                     vars: BTreeMap::new(),
                     in_reaction: false,
                     reactor_children: BTreeSet::new(),
@@ -1092,7 +2149,7 @@ pub(crate) fn elaborate_adts(
                 };
                 let (init_ty, lowered_e) = ctx.lower_expr(init_e);
                 if let Some(found) = &init_ty {
-                    if (registry.involves_adt(&norm_st_ty) || registry.involves_adt(found))
+                    if (ctx.registry.involves_adt(&norm_st_ty) || ctx.registry.involves_adt(found))
                         && !found.eq_ignore_span(&norm_st_ty)
                     {
                         ctx.diags.push(make_type_mismatch_diag(
@@ -1101,13 +2158,13 @@ pub(crate) fn elaborate_adts(
                                 "Reactor `{}` state `{}` expects nominal type `{}`, found `{}`.",
                                 r.name,
                                 st.name,
-                                registry.display_type(&norm_st_ty),
-                                registry.display_type(found)
+                                ctx.registry.display_type(&norm_st_ty),
+                                ctx.registry.display_type(found)
                             ),
                             vec![format!(
                                 "Initialize state `{}` with a `{}` constant value",
                                 st.name,
-                                registry.display_type(&norm_st_ty)
+                                ctx.registry.display_type(&norm_st_ty)
                             )],
                         ));
                     }
@@ -1165,14 +2222,14 @@ pub(crate) fn elaborate_adts(
             .map(|c| c.instance_name.clone())
             .collect();
 
-        let resolve_port_surf_ty = |pref: &PortRef| -> Option<SurfaceType> {
+        let resolve_port_surf_ty = |reg: &AdtRegistry, pref: &PortRef| -> Option<SurfaceType> {
             match pref {
                 PortRef::Local(p) => r
                     .inputs
                     .iter()
                     .chain(r.outputs.iter())
                     .find(|pd| &pd.name == p)
-                    .map(|pd| registry.normalize_type(&pd.ty)),
+                    .map(|pd| reg.normalize_type(&pd.ty)),
                 PortRef::Child { child, port } => {
                     let c_decl_name = r
                         .children
@@ -1186,7 +2243,7 @@ pub(crate) fn elaborate_adts(
                         .iter()
                         .chain(c_surf.outputs.iter())
                         .find(|pd| &pd.name == port)
-                        .map(|pd| registry.normalize_type(&pd.ty))
+                        .map(|pd| reg.normalize_type(&pd.ty))
                 }
             }
         };
@@ -1211,8 +2268,8 @@ pub(crate) fn elaborate_adts(
                             .iter()
                             .find(|a| &a.name == name)
                             .map(|a| registry.normalize_type(&a.payload_ty))
-                            .or_else(|| resolve_port_surf_ty(target)),
-                        PortRef::Child { .. } => resolve_port_surf_ty(target),
+                            .or_else(|| resolve_port_surf_ty(&registry, target)),
+                        PortRef::Child { .. } => resolve_port_surf_ty(&registry, target),
                     };
                     let bound_ty = base_ty.map(|t| {
                         if multi_trig {
@@ -1228,7 +2285,7 @@ pub(crate) fn elaborate_adts(
                 let p_ty = opt_annot
                     .as_ref()
                     .map(|t| registry.normalize_type(t))
-                    .or_else(|| resolve_port_surf_ty(&sb.port));
+                    .or_else(|| resolve_port_surf_ty(&registry, &sb.port));
                 vars.insert(
                     sb.param_reg.clone(),
                     p_ty.map(|t| SurfaceType::maybe(t, sb.span.clone())),
@@ -1250,21 +2307,23 @@ pub(crate) fn elaborate_adts(
                 );
             }
 
-            let mut ctx = LowerCtx {
-                registry: &registry,
-                sigs: &sigs,
-                non_adt_top: &non_adt_top,
-                vars,
-                in_reaction: true,
-                reactor_children: children_set.clone(),
-                effect_payloads,
-                action_payloads,
-                fresh_counter: &mut fresh_counter,
-                extra_procs: &mut extra_procs,
-                diags: &mut diags,
+            let (_, lowered_body) = {
+                let mut ctx = LowerCtx {
+                    registry: &mut registry,
+                    sigs: &sigs,
+                    non_adt_top: &non_adt_top,
+                    already_resolved,
+                    vars,
+                    in_reaction: true,
+                    reactor_children: children_set.clone(),
+                    effect_payloads,
+                    action_payloads,
+                    fresh_counter: &mut fresh_counter,
+                    extra_procs: &mut extra_procs,
+                    diags: &mut diags,
+                };
+                ctx.lower_expr(&rxn.body)
             };
-
-            let (_, lowered_body) = ctx.lower_expr(&rxn.body);
 
             lowered_reactions.push(LoweredReactionDecl {
                 name: rxn.name.clone(),
@@ -1382,146 +2441,403 @@ fn check_duplicate_field_decls(
     }
 }
 
-fn validate_param_type_single_file(
+fn unique_ordered_type_params(type_params: &[(String, Span)]) -> Vec<String> {
+    let mut out = Vec::with_capacity(type_params.len());
+    let mut seen = BTreeSet::new();
+    for (n, _) in type_params {
+        if seen.insert(n.as_str()) {
+            out.push(n.clone());
+        }
+    }
+    out
+}
+
+fn check_type_params_decl(
+    decl_kind: &str,
+    owner: &str,
+    type_params: &[(String, Span)],
+    diags: &mut Vec<Diagnostic>,
+) {
+    let mut seen: BTreeMap<&str, Span> = BTreeMap::new();
+    for (p_name, p_span) in type_params {
+        if is_reserved_builtin_type(p_name) {
+            diags.push(
+                Diagnostic::new(
+                    E_ADT_RESERVED_TYPE_NAME,
+                    p_span.clone(),
+                    format!(
+                        "Cannot declare type parameter `{p_name}` on `{decl_kind} {owner}`: `{p_name}` is a reserved built-in Laminar type name."
+                    ),
+                )
+                .with_repair(format!(
+                    "Rename type parameter `{p_name}` in `{decl_kind} {owner}(...)` to a non-reserved identifier (e.g., `T`)"
+                ))
+                .with_blind_spot(RESERVED_TYPE_BLIND_SPOT),
+            );
+            continue;
+        }
+        if let Some(first_sp) = seen.get(p_name.as_str()) {
+            diags.push(
+                Diagnostic::new(
+                    E_ADT_DUPLICATE_TYPE_PARAM,
+                    p_span.clone(),
+                    format!(
+                        "Duplicate type parameter `{p_name}` in `{decl_kind} {owner}` (first declared at `{first_sp}`)."
+                    ),
+                )
+                .with_repair(format!(
+                    "Rename or remove the duplicate type parameter `{p_name}` in `{decl_kind} {owner}(...)`"
+                ))
+                .with_blind_spot(DUPLICATE_TYPE_PARAM_BLIND_SPOT),
+            );
+        } else {
+            seen.insert(p_name.as_str(), p_span.clone());
+        }
+    }
+}
+
+struct TypeValidateCtx<'a> {
+    templates: &'a BTreeMap<String, AdtTemplate>,
+    non_adt_top: &'a BTreeMap<String, TopDeclKind>,
+    active_type_params: &'a BTreeSet<String>,
+    owner_ctx: Option<(&'a str, &'a str, &'a [String])>,
+    already_resolved: bool,
+}
+
+fn validate_param_type_decl_and_arity(
     pty: &SurfaceParamType,
-    valid_adts: &BTreeSet<String>,
-    non_adt_top: &BTreeMap<String, TopDeclKind>,
+    ctx: &TypeValidateCtx<'_>,
     diags: &mut Vec<Diagnostic>,
-) {
+) -> bool {
     match pty {
-        SurfaceParamType::Value(t) => validate_type_single_file(t, valid_adts, non_adt_top, diags),
+        SurfaceParamType::Value(t) => validate_type_decl_and_arity(t, ctx, diags),
         SurfaceParamType::Flow(ft) => {
-            validate_type_single_file(&ft.before, valid_adts, non_adt_top, diags);
-            validate_type_single_file(&ft.after, valid_adts, non_adt_top, diags);
+            let a = validate_type_decl_and_arity(&ft.before, ctx, diags);
+            let b = validate_type_decl_and_arity(&ft.after, ctx, diags);
+            a && b
         }
     }
 }
 
-fn validate_ret_type_single_file(
+fn validate_ret_type_decl_and_arity(
     rty: &SurfaceRetType,
-    valid_adts: &BTreeSet<String>,
-    non_adt_top: &BTreeMap<String, TopDeclKind>,
+    ctx: &TypeValidateCtx<'_>,
     diags: &mut Vec<Diagnostic>,
-) {
+) -> bool {
     match rty {
-        SurfaceRetType::Plain(t) => validate_type_single_file(t, valid_adts, non_adt_top, diags),
+        SurfaceRetType::Plain(t) => validate_type_decl_and_arity(t, ctx, diags),
         SurfaceRetType::Flow(ft) => {
-            validate_type_single_file(&ft.before, valid_adts, non_adt_top, diags);
-            validate_type_single_file(&ft.after, valid_adts, non_adt_top, diags);
+            let a = validate_type_decl_and_arity(&ft.before, ctx, diags);
+            let b = validate_type_decl_and_arity(&ft.after, ctx, diags);
+            a && b
         }
     }
 }
 
-fn validate_type_single_file(
+fn format_template_params(tmpl: &AdtTemplate) -> String {
+    tmpl.type_params()
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn make_adt_arity_diag(
+    tmpl: &AdtTemplate,
+    found_args: usize,
+    written: &str,
+    span: &Span,
+) -> Diagnostic {
+    let expected = tmpl.type_params().len();
+    let disp = tmpl.display_name();
+    let title = tmpl.kind_title();
+    let lower = tmpl.kind_label();
+    if expected == 0 {
+        let placeholder_params = (0..found_args)
+            .map(|i| format!("T{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Diagnostic::new(
+            E_ADT_TYPE_ARITY_MISMATCH,
+            span.clone(),
+            format!(
+                "{title} `{disp}` declares 0 type parameter(s), but {found_args} type argument(s) were supplied in `{written}`."
+            ),
+        )
+        .with_repairs([
+            format!("Remove the type argument list and write monomorphic `{disp}`"),
+            format!("add {found_args} type parameter(s) to `{lower} {disp}({placeholder_params}) {{ ... }}`"),
+        ])
+        .with_blind_spot(TYPE_ARITY_MISMATCH_BLIND_SPOT)
+    } else {
+        let tparams = format_template_params(tmpl);
+        Diagnostic::new(
+            E_ADT_TYPE_ARITY_MISMATCH,
+            span.clone(),
+            format!(
+                "{title} `{disp}` declares {expected} type parameter(s) `({tparams})`, but {found_args} type argument(s) were supplied in `{written}`."
+            ),
+        )
+        .with_repair(format!(
+            "Supply exactly {expected} type argument(s) to `{disp}` (e.g., `{disp}({tparams})`)"
+        ))
+        .with_blind_spot(TYPE_ARITY_MISMATCH_BLIND_SPOT)
+    }
+}
+
+fn validate_type_decl_and_arity(
     ty: &SurfaceType,
-    valid_adts: &BTreeSet<String>,
-    non_adt_top: &BTreeMap<String, TopDeclKind>,
+    ctx: &TypeValidateCtx<'_>,
     diags: &mut Vec<Diagnostic>,
-) {
+) -> bool {
     match &ty.kind {
         SurfaceTypeKind::Unit
         | SurfaceTypeKind::Empty
         | SurfaceTypeKind::Int
-        | SurfaceTypeKind::Bool => {}
+        | SurfaceTypeKind::Bool => true,
         SurfaceTypeKind::Maybe(inner) | SurfaceTypeKind::Shared(inner) => {
-            validate_type_single_file(inner, valid_adts, non_adt_top, diags);
+            validate_type_decl_and_arity(inner, ctx, diags)
         }
         SurfaceTypeKind::Tensor(l, r) | SurfaceTypeKind::Sum(l, r) => {
-            validate_type_single_file(l, valid_adts, non_adt_top, diags);
-            validate_type_single_file(r, valid_adts, non_adt_top, diags);
+            let a = validate_type_decl_and_arity(l, ctx, diags);
+            let b = validate_type_decl_and_arity(r, ctx, diags);
+            a && b
         }
         SurfaceTypeKind::Fn { params, ret } => {
+            let mut ok = true;
             for p in params {
-                validate_param_type_single_file(p, valid_adts, non_adt_top, diags);
+                if !validate_param_type_decl_and_arity(p, ctx, diags) {
+                    ok = false;
+                }
             }
-            validate_ret_type_single_file(ret, valid_adts, non_adt_top, diags);
+            if !validate_ret_type_decl_and_arity(ret, ctx, diags) {
+                ok = false;
+            }
+            ok
         }
         SurfaceTypeKind::Named(name) => {
-            if is_builtin_base_type(name) || valid_adts.contains(name) {
-                return;
+            if ctx.active_type_params.contains(name.as_str()) {
+                return true;
+            }
+            if is_builtin_base_type(name) {
+                return true;
             }
             if is_builtin_param_type(name) || name == "Fn" {
-                let repair = if name == "Fn" {
-                    "Write explicit closure type `Fn(ArgType, RetType)`".to_string()
+                if !ctx.already_resolved {
+                    let repair = if name == "Fn" {
+                        "Write explicit closure type `Fn(ArgType, RetType)`".to_string()
+                    } else {
+                        format!(
+                            "Supply a type argument to `{name}` (e.g., `{name}(Int)` or `{name}(Buf)`)"
+                        )
+                    };
+                    diags.push(
+                        Diagnostic::new(
+                            E_ADT_UNKNOWN_TYPE,
+                            ty.span.clone(),
+                            format!(
+                                "Built-in type `{name}` requires explicit type argument(s) and cannot be used bare."
+                            ),
+                        )
+                        .with_repair(repair)
+                        .with_blind_spot(UNKNOWN_TYPE_BLIND_SPOT),
+                    );
+                }
+                return false;
+            }
+            if let Some(tmpl) = ctx.templates.get(name) {
+                if tmpl.type_params().is_empty() {
+                    return true;
+                }
+                diags.push(make_adt_arity_diag(
+                    tmpl,
+                    0,
+                    tmpl.display_name(),
+                    &ty.span,
+                ));
+                return false;
+            }
+            if !ctx.already_resolved {
+                if let Some(kind) = ctx.non_adt_top.get(name) {
+                    let kind_str = match kind {
+                        TopDeclKind::Proc => "proc",
+                        TopDeclKind::ExternProc => "extern proc",
+                        TopDeclKind::Reactor => "reactor",
+                        TopDeclKind::Struct => "struct",
+                        TopDeclKind::Enum => "enum",
+                    };
+                    diags.push(
+                        Diagnostic::new(
+                            E_ADT_UNKNOWN_TYPE,
+                            ty.span.clone(),
+                            format!(
+                                "`{name}` is a `{kind_str}` declaration rather than a `struct` or `enum` type."
+                            ),
+                        )
+                        .with_repair(format!(
+                            "Replace `{name}` with a built-in type or a declared `struct`/`enum` type"
+                        ))
+                        .with_blind_spot(UNKNOWN_TYPE_BLIND_SPOT),
+                    );
+                } else if let Some((owner_kind, owner_name, owner_params)) = ctx.owner_ctx {
+                    let in_scope = owner_params
+                        .iter()
+                        .map(|p| format!("`{p}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let existing = owner_params.join(", ");
+                    diags.push(
+                        Diagnostic::new(
+                            E_ADT_UNBOUND_TYPE_PARAM,
+                            ty.span.clone(),
+                            format!(
+                                "Unbound type parameter `{name}` in `{owner_kind} {owner_name}({existing})` (in-scope type parameters: {in_scope})."
+                            ),
+                        )
+                        .with_repairs([
+                            format!(
+                                "Add `{name}` to the type parameter list `{owner_kind} {owner_name}({existing}, {name}) {{ ... }}`"
+                            ),
+                            format!("declare or import concrete type `{name}`"),
+                        ])
+                        .with_blind_spot(UNBOUND_TYPE_PARAM_BLIND_SPOT),
+                    );
                 } else {
-                    format!("Supply a type argument to `{name}` (e.g., `{name}(Int)` or `{name}(Buf)`)")
-                };
-                diags.push(
-                    Diagnostic::new(
-                        E_ADT_UNKNOWN_TYPE,
-                        ty.span.clone(),
-                        format!(
-                            "Built-in type `{name}` requires explicit type argument(s) and cannot be used bare."
-                        ),
-                    )
-                    .with_repair(repair)
-                    .with_blind_spot(UNKNOWN_TYPE_BLIND_SPOT),
-                );
-                return;
+                    diags.push(
+                        Diagnostic::new(
+                            E_ADT_UNKNOWN_TYPE,
+                            ty.span.clone(),
+                            format!(
+                                "Unknown type `{name}` (not a built-in resource or declared `struct`/`enum`)."
+                            ),
+                        )
+                        .with_repairs([
+                            format!("Declare `struct {name} {{ ... }}` or `enum {name} {{ ... }}`"),
+                            format!("import `{name}` via `import \"...\" exposing ({name});`"),
+                        ])
+                        .with_blind_spot(UNKNOWN_TYPE_BLIND_SPOT),
+                    );
+                }
             }
-            if let Some(kind) = non_adt_top.get(name) {
-                let kind_str = match kind {
-                    TopDeclKind::Proc => "proc",
-                    TopDeclKind::ExternProc => "extern proc",
-                    TopDeclKind::Reactor => "reactor",
-                    TopDeclKind::Struct => "struct",
-                    TopDeclKind::Enum => "enum",
-                };
-                diags.push(
-                    Diagnostic::new(
-                        E_ADT_UNKNOWN_TYPE,
-                        ty.span.clone(),
-                        format!(
-                            "`{name}` is a `{kind_str}` declaration rather than a `struct` or `enum` type."
-                        ),
-                    )
-                    .with_repair(format!(
-                        "Replace `{name}` with a built-in type or a declared `struct`/`enum` type"
-                    ))
-                    .with_blind_spot(UNKNOWN_TYPE_BLIND_SPOT),
-                );
-            } else {
-                diags.push(
-                    Diagnostic::new(
-                        E_ADT_UNKNOWN_TYPE,
-                        ty.span.clone(),
-                        format!(
-                            "Unknown type `{name}` (not a built-in resource or declared `struct`/`enum`)."
-                        ),
-                    )
-                    .with_repairs([
-                        format!("Declare `struct {name} {{ ... }}` or `enum {name} {{ ... }}`"),
-                        format!("import `{name}` via `import \"...\" exposing ({name});`"),
-                    ])
-                    .with_blind_spot(UNKNOWN_TYPE_BLIND_SPOT),
-                );
-            }
+            false
         }
-        SurfaceTypeKind::NamedApp { name, arg } => {
-            if is_builtin_param_type(name) {
-                validate_type_single_file(arg, valid_adts, non_adt_top, diags);
-            } else {
+        SurfaceTypeKind::NamedApp { name, args } => {
+            let mut args_ok = true;
+            for arg in args {
+                if !validate_type_decl_and_arity(arg, ctx, diags) {
+                    args_ok = false;
+                }
+            }
+            if ctx.active_type_params.contains(name.as_str()) {
                 diags.push(
                     Diagnostic::new(
-                        E_ADT_UNKNOWN_TYPE,
+                        E_ADT_TYPE_ARITY_MISMATCH,
                         ty.span.clone(),
                         format!(
-                            "Parameterized type `{name}({arg})` is not supported: only built-in `List(T)`, `Zip(T)`, `ZipNth(T)`, and `Maybe(T)` accept type arguments (generic ADTs are deferred to `OQ-015-1`)."
+                            "Type parameter `{name}` has kind `*` (0 type parameters) and cannot be applied to {} type argument(s) in `{ty}`.",
+                            args.len()
                         ),
                     )
-                    .with_repairs([
-                        format!("Define a concrete monomorphic `struct` or `enum` instead of `{name}({arg})`"),
-                        "use `List(T)` or `Maybe(T)` for built-in parameterized containers".to_string(),
-                    ])
-                    .with_blind_spot(UNKNOWN_TYPE_BLIND_SPOT),
+                    .with_repair(format!("Use bare type parameter `{name}` without type arguments"))
+                    .with_blind_spot(TYPE_ARITY_MISMATCH_BLIND_SPOT),
                 );
+                return false;
             }
+            if is_builtin_param_type(name) {
+                if args.len() != 1 {
+                    diags.push(
+                        Diagnostic::new(
+                            E_ADT_TYPE_ARITY_MISMATCH,
+                            ty.span.clone(),
+                            format!(
+                                "Built-in type `{name}` expects 1 type argument, but {} were supplied in `{ty}`.",
+                                args.len()
+                            ),
+                        )
+                        .with_repair(format!(
+                            "Supply exactly 1 type argument to `{name}` (e.g., `{name}(Int)`)"
+                        ))
+                        .with_blind_spot(TYPE_ARITY_MISMATCH_BLIND_SPOT),
+                    );
+                    return false;
+                }
+                return args_ok;
+            }
+            if is_builtin_base_type(name) {
+                diags.push(
+                    Diagnostic::new(
+                        E_ADT_TYPE_ARITY_MISMATCH,
+                        ty.span.clone(),
+                        format!(
+                            "Built-in resource type `{name}` declares 0 type parameter(s), but {} type argument(s) were supplied in `{ty}`.",
+                            args.len()
+                        ),
+                    )
+                    .with_repair(format!("Remove the type argument list and write `{name}`"))
+                    .with_blind_spot(TYPE_ARITY_MISMATCH_BLIND_SPOT),
+                );
+                return false;
+            }
+            if let Some(tmpl) = ctx.templates.get(name) {
+                if args.len() != tmpl.type_params().len() {
+                    let args_str = args
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let written = format!("{}({args_str})", tmpl.display_name());
+                    diags.push(make_adt_arity_diag(tmpl, args.len(), &written, &ty.span));
+                    return false;
+                }
+                return args_ok;
+            }
+            if !ctx.already_resolved {
+                if let Some(kind) = ctx.non_adt_top.get(name) {
+                    let kind_str = match kind {
+                        TopDeclKind::Proc => "proc",
+                        TopDeclKind::ExternProc => "extern proc",
+                        TopDeclKind::Reactor => "reactor",
+                        TopDeclKind::Struct => "struct",
+                        TopDeclKind::Enum => "enum",
+                    };
+                    diags.push(
+                        Diagnostic::new(
+                            E_ADT_UNKNOWN_TYPE,
+                            ty.span.clone(),
+                            format!(
+                                "`{name}` is a `{kind_str}` declaration rather than a `struct` or `enum` type."
+                            ),
+                        )
+                        .with_repair(format!(
+                            "Replace `{name}` with a built-in type or a declared `struct`/`enum` type"
+                        ))
+                        .with_blind_spot(UNKNOWN_TYPE_BLIND_SPOT),
+                    );
+                } else {
+                    diags.push(
+                        Diagnostic::new(
+                            E_ADT_UNKNOWN_TYPE,
+                            ty.span.clone(),
+                            format!(
+                                "Unknown type `{name}` (not a built-in resource or declared `struct`/`enum`)."
+                            ),
+                        )
+                        .with_repairs([
+                            format!("Declare `struct {name} {{ ... }}` or `enum {name} {{ ... }}`"),
+                            format!("import `{name}` via `import \"...\" exposing ({name});`"),
+                        ])
+                        .with_blind_spot(UNKNOWN_TYPE_BLIND_SPOT),
+                    );
+                }
+            }
+            false
         }
     }
 }
 
 fn collect_adt_refs<T>(
     ty: &SurfaceType,
+    active_type_params: &BTreeSet<String>,
     known_adts: &BTreeMap<String, T>,
     out: &mut Vec<(String, Span)>,
 ) {
@@ -1531,34 +2847,44 @@ fn collect_adt_refs<T>(
         | SurfaceTypeKind::Int
         | SurfaceTypeKind::Bool => {}
         SurfaceTypeKind::Named(name) => {
-            if known_adts.contains_key(name) {
+            if !active_type_params.contains(name.as_str()) && known_adts.contains_key(name) {
                 out.push((name.clone(), ty.span.clone()));
             }
         }
-        SurfaceTypeKind::Maybe(inner)
-        | SurfaceTypeKind::Shared(inner)
-        | SurfaceTypeKind::NamedApp { arg: inner, .. } => {
-            collect_adt_refs(inner, known_adts, out);
+        SurfaceTypeKind::NamedApp { name, args } => {
+            if !active_type_params.contains(name.as_str()) && known_adts.contains_key(name) {
+                out.push((name.clone(), ty.span.clone()));
+            }
+            for arg in args {
+                collect_adt_refs(arg, active_type_params, known_adts, out);
+            }
+        }
+        SurfaceTypeKind::Maybe(inner) | SurfaceTypeKind::Shared(inner) => {
+            collect_adt_refs(inner, active_type_params, known_adts, out);
         }
         SurfaceTypeKind::Tensor(l, r) | SurfaceTypeKind::Sum(l, r) => {
-            collect_adt_refs(l, known_adts, out);
-            collect_adt_refs(r, known_adts, out);
+            collect_adt_refs(l, active_type_params, known_adts, out);
+            collect_adt_refs(r, active_type_params, known_adts, out);
         }
         SurfaceTypeKind::Fn { params, ret } => {
             for p in params {
                 match p {
-                    SurfaceParamType::Value(t) => collect_adt_refs(t, known_adts, out),
+                    SurfaceParamType::Value(t) => {
+                        collect_adt_refs(t, active_type_params, known_adts, out);
+                    }
                     SurfaceParamType::Flow(ft) => {
-                        collect_adt_refs(&ft.before, known_adts, out);
-                        collect_adt_refs(&ft.after, known_adts, out);
+                        collect_adt_refs(&ft.before, active_type_params, known_adts, out);
+                        collect_adt_refs(&ft.after, active_type_params, known_adts, out);
                     }
                 }
             }
             match ret.as_ref() {
-                SurfaceRetType::Plain(t) => collect_adt_refs(t, known_adts, out),
+                SurfaceRetType::Plain(t) => {
+                    collect_adt_refs(t, active_type_params, known_adts, out);
+                }
                 SurfaceRetType::Flow(ft) => {
-                    collect_adt_refs(&ft.before, known_adts, out);
-                    collect_adt_refs(&ft.after, known_adts, out);
+                    collect_adt_refs(&ft.before, active_type_params, known_adts, out);
+                    collect_adt_refs(&ft.after, active_type_params, known_adts, out);
                 }
             }
         }
@@ -1608,11 +2934,11 @@ fn dfs_adt_cycles(
                             E_ADT_RECURSIVE_TYPE,
                             ref_span.clone(),
                             format!(
-                                "Recursive ADT cycle detected: `{chain_str}`. Surface `struct` and `enum` types elaborate to unboxed finite `Tensor`/`Sum` layouts and cannot form direct, mutual, or container cycles."
+                                "Recursive ADT cycle detected: `{chain_str}`. Surface `struct` and `enum` templates elaborate to finite unboxed `Tensor`/`Sum` layouts and cannot form direct, mutual, container, or polymorphic-recursive cycles."
                             ),
                         )
                         .with_repairs([
-                            "Break the cycle using Laminar's built-in uniquely-owned recursive container `List(Int)` (or `List(Elem)` over a non-recursive `Elem`)".to_string(),
+                            "Break the cycle using Laminar's built-in uniquely-owned recursive container `List(Elem)` over a non-recursive `Elem`".to_string(),
                             "flatten bounded-depth states into non-recursive `struct`/`enum` layers".to_string(),
                         ])
                         .with_blind_spot(RECURSIVE_TYPE_BLIND_SPOT),
@@ -1628,196 +2954,6 @@ fn dfs_adt_cycles(
     topo_out.push(node.to_string());
 }
 
-fn build_struct_layout(
-    s: &SurfaceStructDecl,
-    registry: &AdtRegistry,
-    diags: &mut Vec<Diagnostic>,
-) -> StructLayout {
-    let mut fields = Vec::with_capacity(s.fields.len());
-    let mut live_fields = Vec::new();
-    let mut live_tys = Vec::new();
-    let mut linear_witness = None;
-
-    for f in &s.fields {
-        registry.check_shared_modality_in_type(&f.ty, diags);
-        let norm_ty = registry.normalize_type(&f.ty);
-        let erased_ty = registry.erase_type(&norm_ty);
-        let is_unr = erased_ty.is_unrestricted();
-        if !is_unr && linear_witness.is_none() {
-            linear_witness = Some(format!(
-                "linear field `{}: {}`",
-                f.name,
-                registry.display_type(&norm_ty)
-            ));
-        }
-        let live_idx = if erased_ty.is_unit_erased() {
-            None
-        } else {
-            let idx = live_fields.len();
-            live_fields.push(fields.len());
-            live_tys.push(erased_ty.clone());
-            Some(idx)
-        };
-        fields.push(FieldLayout {
-            name: f.name.clone(),
-            surface_ty: norm_ty,
-            erased_ty,
-            is_unrestricted: is_unr,
-            live_idx,
-        });
-    }
-
-    let erased_ty = pack_fields_ty(&live_tys);
-    let is_unrestricted = erased_ty.is_unrestricted();
-    StructLayout {
-        canon_name: s.name.clone(),
-        display_name: s.display_name.clone(),
-        fields,
-        live_fields,
-        erased_ty,
-        is_unrestricted,
-        linear_witness,
-    }
-}
-
-fn build_enum_layout(
-    e: &SurfaceEnumDecl,
-    registry: &AdtRegistry,
-    diags: &mut Vec<Diagnostic>,
-) -> EnumLayout {
-    let mut variants = Vec::with_capacity(e.variants.len());
-    let mut linear_witness = None;
-
-    for v in &e.variants {
-        let (kind, raw_fields): (VariantKind, Vec<(String, &SurfaceType)>) = match &v.payload {
-            SurfaceVariantPayload::Unit => (VariantKind::Unit, Vec::new()),
-            SurfaceVariantPayload::Tuple(tys) => (
-                VariantKind::Tuple,
-                tys.iter()
-                    .enumerate()
-                    .map(|(i, t)| (i.to_string(), t))
-                    .collect(),
-            ),
-            SurfaceVariantPayload::Struct(fs) => (
-                VariantKind::Struct,
-                fs.iter().map(|f| (f.name.clone(), &f.ty)).collect(),
-            ),
-        };
-
-        let mut fields = Vec::with_capacity(raw_fields.len());
-        let mut live_fields = Vec::new();
-        let mut live_tys = Vec::new();
-        let mut v_lin_witness = None;
-
-        for (fname, fty) in raw_fields {
-            registry.check_shared_modality_in_type(fty, diags);
-            let norm_ty = registry.normalize_type(fty);
-            let erased_ty = registry.erase_type(&norm_ty);
-            let is_unr = erased_ty.is_unrestricted();
-            if !is_unr && v_lin_witness.is_none() {
-                v_lin_witness = Some(match kind {
-                    VariantKind::Struct => format!(
-                        "linear field `{}: {}` in variant `{}::{}`",
-                        fname,
-                        registry.display_type(&norm_ty),
-                        e.display_name,
-                        v.name
-                    ),
-                    _ => format!(
-                        "linear payload `{}` in variant `{}::{}`",
-                        registry.display_type(&norm_ty),
-                        e.display_name,
-                        v.name
-                    ),
-                });
-            }
-            let live_idx = if erased_ty.is_unit_erased() {
-                None
-            } else {
-                let idx = live_fields.len();
-                live_fields.push(fields.len());
-                live_tys.push(erased_ty.clone());
-                Some(idx)
-            };
-            fields.push(FieldLayout {
-                name: fname,
-                surface_ty: norm_ty,
-                erased_ty,
-                is_unrestricted: is_unr,
-                live_idx,
-            });
-        }
-
-        let payload_erased_ty = pack_fields_ty(&live_tys);
-        let is_unrestricted = payload_erased_ty.is_unrestricted();
-        if !is_unrestricted && linear_witness.is_none() {
-            linear_witness = v_lin_witness.clone();
-        }
-        variants.push(VariantLayout {
-            name: v.name.clone(),
-            kind,
-            fields,
-            live_fields,
-            payload_erased_ty,
-            is_unrestricted,
-        });
-    }
-
-    let n = variants.len();
-    let mut suffix_tys = vec![PlainType::unit(); n];
-    if n > 0 {
-        suffix_tys[n - 1] = variants[n - 1].payload_erased_ty.clone();
-        for i in (0..n - 1).rev() {
-            suffix_tys[i] = PlainType::sum(
-                variants[i].payload_erased_ty.clone(),
-                suffix_tys[i + 1].clone(),
-            );
-        }
-    }
-
-    let erased_ty = suffix_tys.first().cloned().unwrap_or_else(PlainType::unit);
-    let is_unrestricted = erased_ty.is_unrestricted();
-    EnumLayout {
-        canon_name: e.name.clone(),
-        display_name: e.display_name.clone(),
-        variants,
-        suffix_tys,
-        erased_ty,
-        is_unrestricted,
-        linear_witness,
-    }
-}
-
-fn check_shared_in_params(
-    params: &[SurfaceProcParam],
-    registry: &AdtRegistry,
-    diags: &mut Vec<Diagnostic>,
-) {
-    for p in params {
-        match &p.ty {
-            SurfaceParamType::Value(t) => registry.check_shared_modality_in_type(t, diags),
-            SurfaceParamType::Flow(ft) => {
-                registry.check_shared_modality_in_type(&ft.before, diags);
-                registry.check_shared_modality_in_type(&ft.after, diags);
-            }
-        }
-    }
-}
-
-fn check_shared_in_ret(
-    ret: &SurfaceRetType,
-    registry: &AdtRegistry,
-    diags: &mut Vec<Diagnostic>,
-) {
-    match ret {
-        SurfaceRetType::Plain(t) => registry.check_shared_modality_in_type(t, diags),
-        SurfaceRetType::Flow(ft) => {
-            registry.check_shared_modality_in_type(&ft.before, diags);
-            registry.check_shared_modality_in_type(&ft.after, diags);
-        }
-    }
-}
-
 // ============================================================================
 // Expression & Lens Lowering Context
 // ============================================================================
@@ -1829,9 +2965,10 @@ struct ProcSig {
 }
 
 struct LowerCtx<'a> {
-    registry: &'a AdtRegistry,
+    registry: &'a mut AdtRegistry,
     sigs: &'a BTreeMap<String, ProcSig>,
     non_adt_top: &'a BTreeMap<String, TopDeclKind>,
+    already_resolved: bool,
     vars: BTreeMap<String, Option<SurfaceType>>,
     in_reaction: bool,
     reactor_children: BTreeSet<String>,
@@ -1847,6 +2984,35 @@ impl<'a> LowerCtx<'a> {
         let id = *self.fresh_counter;
         *self.fresh_counter += 1;
         format!("{prefix}_{id}")
+    }
+
+    fn prepare_surface_type(&mut self, ty: &SurfaceType) -> bool {
+        let empty_tp = BTreeSet::new();
+        let vctx = TypeValidateCtx {
+            templates: &self.registry.templates,
+            non_adt_top: self.non_adt_top,
+            active_type_params: &empty_tp,
+            owner_ctx: None,
+            already_resolved: self.already_resolved,
+        };
+        if !validate_type_decl_and_arity(ty, &vctx, self.diags) {
+            return false;
+        }
+        self.registry
+            .monomorphize_type(ty, 0, &ty.span, None, None, self.diags)
+            .is_some()
+    }
+
+    fn prepare_param_type(&mut self, pty: &SurfaceParamType) {
+        match pty {
+            SurfaceParamType::Value(t) => {
+                let _ = self.prepare_surface_type(t);
+            }
+            SurfaceParamType::Flow(ft) => {
+                let _ = self.prepare_surface_type(&ft.before);
+                let _ = self.prepare_surface_type(&ft.after);
+            }
+        }
     }
 
     fn lower_expr(&mut self, expr: &SurfaceExpr) -> (Option<SurfaceType>, Expr) {
@@ -1997,6 +3163,7 @@ impl<'a> LowerCtx<'a> {
             SurfaceExprKind::LetStruct {
                 struct_name,
                 struct_span,
+                type_args,
                 fields,
                 has_rest,
                 rest_span,
@@ -2006,6 +3173,7 @@ impl<'a> LowerCtx<'a> {
                 &LetStructInput {
                     struct_name,
                     struct_span,
+                    type_args,
                     pats: fields,
                     has_rest: *has_rest,
                     rest_span: rest_span.as_ref(),
@@ -2024,8 +3192,7 @@ impl<'a> LowerCtx<'a> {
                 (ty, Expr::pair(ea, eb, sp))
             }
             SurfaceExprKind::Inl { val, right_ty } => {
-                self.registry
-                    .check_shared_modality_in_type(right_ty, self.diags);
+                let _ = self.prepare_surface_type(right_ty);
                 let (vt, ve) = self.lower_expr(val);
                 let norm_r = self.registry.normalize_type(right_ty);
                 let erased_r = self.registry.erase_type(&norm_r);
@@ -2033,8 +3200,7 @@ impl<'a> LowerCtx<'a> {
                 (ty, Expr::inl(ve, erased_r, sp))
             }
             SurfaceExprKind::Inr { left_ty, val } => {
-                self.registry
-                    .check_shared_modality_in_type(left_ty, self.diags);
+                let _ = self.prepare_surface_type(left_ty);
                 let (vt, ve) = self.lower_expr(val);
                 let norm_l = self.registry.normalize_type(left_ty);
                 let erased_l = self.registry.erase_type(&norm_l);
@@ -2163,15 +3329,25 @@ impl<'a> LowerCtx<'a> {
             SurfaceExprKind::StructLit {
                 name,
                 name_span,
+                type_args,
                 fields,
-            } => self.lower_struct_lit(name, name_span, fields, &sp),
+            } => self.lower_struct_lit(name, name_span, type_args, fields, &sp),
             SurfaceExprKind::EnumLit {
                 enum_name,
                 enum_span,
+                type_args,
                 variant_name,
                 variant_span,
                 payload,
-            } => self.lower_enum_lit(enum_name, enum_span, variant_name, variant_span, payload, &sp),
+            } => self.lower_enum_lit(&EnumLitInput {
+                enum_name,
+                enum_span,
+                type_args,
+                variant_name,
+                variant_span,
+                payload,
+                sp: &sp,
+            }),
             SurfaceExprKind::FieldAccess {
                 target,
                 field,
@@ -2183,19 +3359,8 @@ impl<'a> LowerCtx<'a> {
                 ret_ty,
                 body,
             } => {
-                match param_ty {
-                    SurfaceParamType::Value(t) => {
-                        self.registry.check_shared_modality_in_type(t, self.diags);
-                    }
-                    SurfaceParamType::Flow(ft) => {
-                        self.registry
-                            .check_shared_modality_in_type(&ft.before, self.diags);
-                        self.registry
-                            .check_shared_modality_in_type(&ft.after, self.diags);
-                    }
-                }
-                self.registry
-                    .check_shared_modality_in_type(ret_ty, self.diags);
+                self.prepare_param_type(param_ty);
+                let _ = self.prepare_surface_type(ret_ty);
                 let norm_pty = self.registry.normalize_param_type(param_ty);
                 let norm_rty = self.registry.normalize_type(ret_ty);
                 let bind_ty = match &norm_pty {
@@ -2303,13 +3468,17 @@ impl<'a> LowerCtx<'a> {
                         );
                         return (in_ty, in_e);
                     }
-                    // Peel redundant `!` on unrestricted ADTs (`specs/015` §3.3 & §4.1):
+                    // Peel redundant `!` on unrestricted monomorphic and generic ADTs
+                    // (`specs/015` §3.3 & §4.1, `specs/019` §4.2):
                     let peeled = peel_shared(ty);
-                    if let SurfaceTypeKind::Named(name) = &peeled.kind {
-                        if let Some(layout) = self.registry.layouts.get(name) {
-                            if layout.is_unrestricted() {
-                                return (Some(peeled.clone()), in_e);
-                            }
+                    if let Some(mk) = self.registry.mono_key_of_type(peeled) {
+                        if self
+                            .registry
+                            .layouts
+                            .get(&mk)
+                            .is_some_and(AdtLayout::is_unrestricted)
+                        {
+                            return (Some(peeled.clone()), in_e);
                         }
                     }
                 }
@@ -2601,8 +3770,7 @@ impl<'a> LowerCtx<'a> {
                 put_ty,
                 put_body,
             } => {
-                self.registry
-                    .check_shared_modality_in_type(put_ty, self.diags);
+                let _ = self.prepare_surface_type(put_ty);
                 let norm_put = self.registry.normalize_type(put_ty);
                 let erased_put = self.registry.erase_type(&norm_put);
                 let (get_ty, g_e) = self.lower_expr(get_expr);
@@ -2693,35 +3861,21 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    fn resolve_struct_from_type(&self, ty: &SurfaceType) -> Option<&'a StructLayout> {
-        let base = peel_shared(ty);
-        if let SurfaceTypeKind::Named(canon) = &base.kind {
-            self.registry.get_struct(canon)
-        } else {
-            None
-        }
+    fn resolve_struct_from_type(&self, ty: &SurfaceType) -> Option<Rc<StructLayout>> {
+        let mk = self.registry.mono_key_of_type(ty)?;
+        self.registry.get_struct(&mk).cloned()
     }
 
-    fn resolve_enum_from_type(&self, ty: &SurfaceType) -> Option<&'a EnumLayout> {
-        let base = peel_shared(ty);
-        if let SurfaceTypeKind::Named(canon) = &base.kind {
-            self.registry.get_enum(canon)
-        } else {
-            None
-        }
+    fn resolve_enum_from_type(&self, ty: &SurfaceType) -> Option<Rc<EnumLayout>> {
+        let mk = self.registry.mono_key_of_type(ty)?;
+        self.registry.get_enum(&mk).cloned()
     }
 
     fn emit_unknown_adt(&mut self, name: &str, span: &Span, expected_kind: &str) {
-        let msg = if let Some(layout) = self.registry.layouts.get(name) {
-            let actual = match layout {
-                AdtLayout::Struct(_) => "struct",
-                AdtLayout::Enum(_) => "enum",
-            };
-            format!(
-                "Expected `{expected_kind}` type `{}`, but `{}` is declared as `{actual}`.",
-                layout.display_name(),
-                layout.display_name()
-            )
+        let msg = if let Some(tmpl) = self.registry.templates.get(name) {
+            let actual = tmpl.kind_label();
+            let disp = tmpl.display_name();
+            format!("Expected `{expected_kind}` type `{disp}`, but `{disp}` is declared as `{actual}`.")
         } else if let Some(kind) = self.non_adt_top.get(name) {
             let kstr = match kind {
                 TopDeclKind::Proc => "proc",
@@ -2745,21 +3899,94 @@ impl<'a> LowerCtx<'a> {
     }
 
     // ------------------------------------------------------------------------
-    // Struct Literal Lowering (`S { f: e, ... }`)
+    // Struct Literal Lowering (`S(T1..Tk)? { f: e, ... }`)
     // ------------------------------------------------------------------------
 
     fn lower_struct_lit(
         &mut self,
         name: &str,
         name_span: &Span,
+        type_args: &[SurfaceType],
         inits: &[SurfaceFieldInit],
         sp: &Span,
     ) -> (Option<SurfaceType>, Expr) {
-        let Some(s_layout) = self.registry.get_struct(name) else {
+        let mut args_ok = true;
+        for ta in type_args {
+            if !self.prepare_surface_type(ta) {
+                args_ok = false;
+            }
+        }
+
+        let Some(tmpl) = self.registry.templates.get(name).cloned() else {
             for f in inits {
                 let _ = self.lower_expr(&f.value);
             }
             self.emit_unknown_adt(name, name_span, "struct");
+            return (None, Expr::unit(sp.clone()));
+        };
+        if !tmpl.is_struct() {
+            for f in inits {
+                let _ = self.lower_expr(&f.value);
+            }
+            self.emit_unknown_adt(name, name_span, "struct");
+            return (None, Expr::unit(sp.clone()));
+        }
+
+        let expected_k = tmpl.type_params().len();
+        if type_args.len() != expected_k {
+            for f in inits {
+                let _ = self.lower_expr(&f.value);
+            }
+            let disp = tmpl.display_name();
+            if expected_k > 0 && type_args.is_empty() {
+                let tparams = format_template_params(&tmpl);
+                self.diags.push(
+                    Diagnostic::new(
+                        E_ADT_TYPE_ARITY_MISMATCH,
+                        name_span.clone(),
+                        format!(
+                            "Generic struct literal `{disp}` requires {expected_k} explicit type argument(s) `({tparams})` at construction sites, found 0."
+                        ),
+                    )
+                    .with_repair(format!(
+                        "Supply explicit type arguments on the struct literal: `{disp}({tparams}) {{ ... }}`"
+                    ))
+                    .with_blind_spot(TYPE_ARITY_MISMATCH_BLIND_SPOT),
+                );
+            } else {
+                let args_str = type_args
+                    .iter()
+                    .map(|a| self.registry.display_type(a))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let written = if type_args.is_empty() {
+                    disp.to_string()
+                } else {
+                    format!("{disp}({args_str})")
+                };
+                self.diags
+                    .push(make_adt_arity_diag(&tmpl, type_args.len(), &written, name_span));
+            }
+            return (None, Expr::unit(sp.clone()));
+        }
+
+        if !args_ok {
+            for f in inits {
+                let _ = self.lower_expr(&f.value);
+            }
+            return (None, Expr::unit(sp.clone()));
+        }
+
+        let Some(mk) = self
+            .registry
+            .ensure_mono_for_site(name, type_args, sp, self.diags)
+        else {
+            for f in inits {
+                let _ = self.lower_expr(&f.value);
+            }
+            return (None, Expr::unit(sp.clone()));
+        };
+        let Some(s_layout) = self.registry.get_struct(&mk).cloned() else {
             return (None, Expr::unit(sp.clone()));
         };
 
@@ -2770,8 +3997,16 @@ impl<'a> LowerCtx<'a> {
             inits,
             sp,
         );
+        let norm_args: Vec<SurfaceType> = type_args
+            .iter()
+            .map(|t| self.registry.normalize_type(t))
+            .collect();
         (
-            Some(SurfaceType::named(s_layout.canon_name.clone(), sp.clone())),
+            Some(make_adt_surface_type(
+                s_layout.canon_name.clone(),
+                norm_args,
+                sp.clone(),
+            )),
             packed,
         )
     }
@@ -2914,18 +4149,83 @@ impl<'a> LowerCtx<'a> {
     // Enum Variant Constructor Lowering (`E::V(...)`)
     // ------------------------------------------------------------------------
 
-    fn lower_enum_lit(
-        &mut self,
-        enum_name: &str,
-        enum_span: &Span,
-        variant_name: &str,
-        variant_span: &Span,
-        payload: &SurfaceVariantInit,
-        sp: &Span,
-    ) -> (Option<SurfaceType>, Expr) {
-        let Some(e_layout) = self.registry.get_enum(enum_name) else {
+    fn lower_enum_lit(&mut self, input: &EnumLitInput<'_>) -> (Option<SurfaceType>, Expr) {
+        let enum_name = input.enum_name;
+        let enum_span = input.enum_span;
+        let type_args = input.type_args;
+        let variant_name = input.variant_name;
+        let variant_span = input.variant_span;
+        let payload = input.payload;
+        let sp = input.sp;
+
+        let mut args_ok = true;
+        for ta in type_args {
+            if !self.prepare_surface_type(ta) {
+                args_ok = false;
+            }
+        }
+
+        let Some(tmpl) = self.registry.templates.get(enum_name).cloned() else {
             self.lower_variant_init_fallback(payload);
             self.emit_unknown_adt(enum_name, enum_span, "enum");
+            return (None, Expr::unit(sp.clone()));
+        };
+        if !tmpl.is_enum() {
+            self.lower_variant_init_fallback(payload);
+            self.emit_unknown_adt(enum_name, enum_span, "enum");
+            return (None, Expr::unit(sp.clone()));
+        }
+
+        let expected_k = tmpl.type_params().len();
+        if type_args.len() != expected_k {
+            self.lower_variant_init_fallback(payload);
+            let disp = tmpl.display_name();
+            if expected_k > 0 && type_args.is_empty() {
+                let tparams = format_template_params(&tmpl);
+                self.diags.push(
+                    Diagnostic::new(
+                        E_ADT_TYPE_ARITY_MISMATCH,
+                        enum_span.clone(),
+                        format!(
+                            "Generic enum constructor `{disp}::{variant_name}` requires {expected_k} explicit type argument(s) `({tparams})` at construction sites, found 0."
+                        ),
+                    )
+                    .with_repair(format!(
+                        "Supply explicit type arguments on the constructor: `{disp}({tparams})::{variant_name}(...)`"
+                    ))
+                    .with_blind_spot(TYPE_ARITY_MISMATCH_BLIND_SPOT),
+                );
+            } else {
+                let args_str = type_args
+                    .iter()
+                    .map(|a| self.registry.display_type(a))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let written = if type_args.is_empty() {
+                    disp.to_string()
+                } else {
+                    format!("{disp}({args_str})")
+                };
+                self.diags
+                    .push(make_adt_arity_diag(&tmpl, type_args.len(), &written, enum_span));
+            }
+            return (None, Expr::unit(sp.clone()));
+        }
+
+        if !args_ok {
+            self.lower_variant_init_fallback(payload);
+            return (None, Expr::unit(sp.clone()));
+        }
+
+        let Some(mk) = self
+            .registry
+            .ensure_mono_for_site(enum_name, type_args, sp, self.diags)
+        else {
+            self.lower_variant_init_fallback(payload);
+            return (None, Expr::unit(sp.clone()));
+        };
+        let Some(e_layout) = self.registry.get_enum(&mk).cloned() else {
+            self.lower_variant_init_fallback(payload);
             return (None, Expr::unit(sp.clone()));
         };
 
@@ -3080,8 +4380,16 @@ impl<'a> LowerCtx<'a> {
             acc
         };
 
+        let norm_args: Vec<SurfaceType> = type_args
+            .iter()
+            .map(|t| self.registry.normalize_type(t))
+            .collect();
         (
-            Some(SurfaceType::named(e_layout.canon_name.clone(), sp.clone())),
+            Some(make_adt_surface_type(
+                e_layout.canon_name.clone(),
+                norm_args,
+                sp.clone(),
+            )),
             injected,
         )
     }
@@ -3189,11 +4497,12 @@ impl<'a> LowerCtx<'a> {
                 .with_repairs([
                     format!(
                         "Destructure all linear fields explicitly via `let {} {{ {all_fields} }} = {tgt_var_hint};` and consume or return them",
-                        s_layout.display_name
+                        s_layout.template_display_name
                     ),
                     format!(
-                        "change `{tgt_var_hint}` to a flow borrow `{tgt_var_hint}: {0} / {0}` and use `let {0} {{ {field}, .. }} = ~{tgt_var_hint};` to read `{field}` without dropping linear siblings",
-                        s_layout.display_name
+                        "change `{tgt_var_hint}` to a flow borrow `{tgt_var_hint}: {0} / {0}` and use `let {1} {{ {field}, .. }} = ~{tgt_var_hint};` to read `{field}` without dropping linear siblings",
+                        s_layout.display_name,
+                        s_layout.template_display_name,
                     ),
                 ])
                 .with_blind_spot(LINEAR_FIELD_DROP_BLIND_SPOT),
@@ -3224,13 +4533,22 @@ impl<'a> LowerCtx<'a> {
     fn lower_let_struct(&mut self, input: &LetStructInput<'_>) -> (Option<SurfaceType>, Expr) {
         let struct_name = input.struct_name;
         let struct_span = input.struct_span;
+        let type_args = input.type_args;
         let pats = input.pats;
         let has_rest = input.has_rest;
         let rest_span = input.rest_span;
         let scrutinee = input.scrutinee;
         let body = input.body;
         let sp = input.sp;
-        let Some(s_layout) = self.registry.get_struct(struct_name) else {
+
+        let mut args_ok = true;
+        for ta in type_args {
+            if !self.prepare_surface_type(ta) {
+                args_ok = false;
+            }
+        }
+
+        let Some(tmpl) = self.registry.templates.get(struct_name).cloned() else {
             match scrutinee {
                 SurfaceScrutinee::Val(e) => {
                     let _ = self.lower_expr(e);
@@ -3243,6 +4561,19 @@ impl<'a> LowerCtx<'a> {
             let _ = self.lower_expr(body);
             return (None, Expr::unit(sp.clone()));
         };
+        if !tmpl.is_struct() {
+            match scrutinee {
+                SurfaceScrutinee::Val(e) => {
+                    let _ = self.lower_expr(e);
+                }
+                SurfaceScrutinee::Lens(l) => {
+                    let _ = self.lower_lens(l);
+                }
+            }
+            self.emit_unknown_adt(struct_name, struct_span, "struct");
+            let _ = self.lower_expr(body);
+            return (None, Expr::unit(sp.clone()));
+        }
 
         let is_borrowed = matches!(scrutinee, SurfaceScrutinee::Lens(_));
         let scrut_lowered = match scrutinee {
@@ -3256,25 +4587,143 @@ impl<'a> LowerCtx<'a> {
             }
         };
 
-        if let Some(found) = &scrut_lowered.0 {
-            let expected = SurfaceType::named(s_layout.canon_name.clone(), struct_span.clone());
-            if !found.eq_ignore_span(&expected) {
-                self.diags.push(make_type_mismatch_diag(
-                    &scrut_lowered.1,
-                    format!(
-                        "Struct destructuring `let {} {{ ... }}` expects nominal type `{}`, found `{}`.",
-                        s_layout.display_name,
-                        s_layout.display_name,
-                        self.registry.display_type(found)
-                    ),
-                    vec![format!(
-                        "Match a `{}` value or change the pattern struct name to `{}`",
-                        s_layout.display_name,
-                        self.registry.display_type(found)
-                    )],
-                ));
+        let expected_k = tmpl.type_params().len();
+        let s_layout: Rc<StructLayout> = if type_args.is_empty() {
+            if expected_k == 0 {
+                let mk = MonoKey {
+                    canon_name: struct_name.to_string(),
+                    args: Vec::new(),
+                };
+                let Some(layout) = self.registry.get_struct(&mk).cloned() else {
+                    let _ = self.lower_expr(body);
+                    return (None, Expr::unit(sp.clone()));
+                };
+                if let Some(found) = &scrut_lowered.0 {
+                    let expected =
+                        SurfaceType::named(layout.canon_name.clone(), struct_span.clone());
+                    if !found.eq_ignore_span(&expected) {
+                        self.diags.push(make_type_mismatch_diag(
+                            &scrut_lowered.1,
+                            format!(
+                                "Struct destructuring `let {} {{ ... }}` expects nominal type `{}`, found `{}`.",
+                                layout.display_name,
+                                layout.display_name,
+                                self.registry.display_type(found)
+                            ),
+                            vec![format!(
+                                "Match a `{}` value or change the pattern struct name to `{}`",
+                                layout.display_name,
+                                self.registry.display_type(found)
+                            )],
+                        ));
+                    }
+                }
+                layout
+            } else {
+                // Omitted type arguments on generic struct pattern: inherit from scrutinee!
+                match &scrut_lowered.0 {
+                    Some(found) => {
+                        if let Some(scrut_s) = self.resolve_struct_from_type(found) {
+                            if scrut_s.canon_name == struct_name {
+                                scrut_s
+                            } else {
+                                self.diags.push(make_type_mismatch_diag(
+                                    &scrut_lowered.1,
+                                    format!(
+                                        "Struct destructuring `let {} {{ ... }}` expects a `{}` instantiation, found `{}`.",
+                                        tmpl.display_name(),
+                                        tmpl.display_name(),
+                                        scrut_s.display_name
+                                    ),
+                                    vec![format!(
+                                        "Match a `{}` value or change the pattern struct name to `{}`",
+                                        tmpl.display_name(),
+                                        scrut_s.template_display_name
+                                    )],
+                                ));
+                                let _ = self.lower_expr(body);
+                                return (None, Expr::unit(sp.clone()));
+                            }
+                        } else {
+                            self.diags.push(make_type_mismatch_diag(
+                                &scrut_lowered.1,
+                                format!(
+                                    "Struct destructuring `let {} {{ ... }}` expects a `{}` struct, found `{}`.",
+                                    tmpl.display_name(),
+                                    tmpl.display_name(),
+                                    self.registry.display_type(found)
+                                ),
+                                vec![format!(
+                                    "Destructure a `{}` value here",
+                                    tmpl.display_name()
+                                )],
+                            ));
+                            let _ = self.lower_expr(body);
+                            return (None, Expr::unit(sp.clone()));
+                        }
+                    }
+                    None => {
+                        let _ = self.lower_expr(body);
+                        return (None, Expr::unit(sp.clone()));
+                    }
+                }
             }
-        }
+        } else {
+            if type_args.len() != expected_k {
+                let args_str = type_args
+                    .iter()
+                    .map(|a| self.registry.display_type(a))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let written = format!("{}({args_str})", tmpl.display_name());
+                self.diags.push(make_adt_arity_diag(
+                    &tmpl,
+                    type_args.len(),
+                    &written,
+                    struct_span,
+                ));
+                let _ = self.lower_expr(body);
+                return (None, Expr::unit(sp.clone()));
+            }
+            if !args_ok {
+                let _ = self.lower_expr(body);
+                return (None, Expr::unit(sp.clone()));
+            }
+            let Some(mk) = self
+                .registry
+                .ensure_mono_for_site(struct_name, type_args, struct_span, self.diags)
+            else {
+                let _ = self.lower_expr(body);
+                return (None, Expr::unit(sp.clone()));
+            };
+            let Some(layout) = self.registry.get_struct(&mk).cloned() else {
+                let _ = self.lower_expr(body);
+                return (None, Expr::unit(sp.clone()));
+            };
+            if let Some(found) = &scrut_lowered.0 {
+                let matches_nominal = self
+                    .registry
+                    .mono_key_of_type(found)
+                    .is_some_and(|fmk| fmk == layout.mono_key);
+                if !matches_nominal {
+                    self.diags.push(make_type_mismatch_diag(
+                        &scrut_lowered.1,
+                        format!(
+                            "Struct destructuring `let {} {{ ... }}` expects nominal type `{}`, found `{}`.",
+                            layout.display_name,
+                            layout.display_name,
+                            self.registry.display_type(found)
+                        ),
+                        vec![format!(
+                            "Match a `{}` value or update the pattern type annotation to `{}`",
+                            layout.display_name,
+                            self.registry.display_type(found)
+                        )],
+                    ));
+                }
+            }
+            layout
+        };
 
         let binding_map = self.validate_struct_field_pats(
             &FieldPatCheckCtx {
@@ -3524,12 +4973,7 @@ impl<'a> LowerCtx<'a> {
                         variant_name,
                         ..
                     } => {
-                        let disp = self
-                            .registry
-                            .layouts
-                            .get(enum_name)
-                            .map(|l| l.display_name())
-                            .unwrap_or(enum_name.as_str());
+                        let disp = self.registry.template_display_name(enum_name);
                         format!("{disp}::{variant_name}")
                     }
                 };
@@ -3608,24 +5052,78 @@ impl<'a> LowerCtx<'a> {
                 SurfaceMatchPatKind::Variant {
                     enum_name,
                     enum_span,
+                    type_args,
                     variant_name,
                     variant_span,
                     payload,
                 } => {
-                    let Some(pat_enum) = self.registry.get_enum(enum_name) else {
+                    let Some(pat_tmpl) = self.registry.templates.get(enum_name).cloned() else {
                         self.emit_unknown_adt(enum_name, enum_span, "enum");
                         continue;
                     };
-                    if pat_enum.canon_name != e_layout.canon_name {
+                    if !pat_tmpl.is_enum() {
+                        self.emit_unknown_adt(enum_name, enum_span, "enum");
+                        continue;
+                    }
+                    if !type_args.is_empty() {
+                        let mut args_ok = true;
+                        for ta in type_args {
+                            if !self.prepare_surface_type(ta) {
+                                args_ok = false;
+                            }
+                        }
+                        if type_args.len() != pat_tmpl.type_params().len() {
+                            let args_str = type_args
+                                .iter()
+                                .map(|a| self.registry.display_type(a))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            let written = format!("{}({args_str})", pat_tmpl.display_name());
+                            self.diags.push(make_adt_arity_diag(
+                                &pat_tmpl,
+                                type_args.len(),
+                                &written,
+                                enum_span,
+                            ));
+                            continue;
+                        }
+                        if !args_ok {
+                            continue;
+                        }
+                        let Some(pat_mk) = self.registry.ensure_mono_for_site(
+                            enum_name,
+                            type_args,
+                            enum_span,
+                            self.diags,
+                        ) else {
+                            continue;
+                        };
+                        if pat_mk != e_layout.mono_key {
+                            let pat_disp = self.registry.display_mono_key(&pat_mk);
+                            self.diags.push(make_type_mismatch_diag(
+                                &arm.pat.span,
+                                format!(
+                                    "`match` arm pattern uses enum `{pat_disp}`, but scrutinee has nominal enum type `{}`.",
+                                    e_layout.display_name
+                                ),
+                                vec![format!(
+                                    "Match variants of `{}` instead of `{pat_disp}`",
+                                    e_layout.display_name
+                                )],
+                            ));
+                            continue;
+                        }
+                    } else if enum_name != &e_layout.canon_name {
+                        let pat_disp = pat_tmpl.display_name();
                         self.diags.push(make_type_mismatch_diag(
                             &arm.pat.span,
                             format!(
-                                "`match` arm pattern uses enum `{}`, but scrutinee has nominal enum type `{}`.",
-                                pat_enum.display_name, e_layout.display_name
+                                "`match` arm pattern uses enum `{pat_disp}`, but scrutinee has nominal enum type `{}`.",
+                                e_layout.display_name
                             ),
                             vec![format!(
-                                "Match variants of `{}` instead of `{}`",
-                                e_layout.display_name, pat_enum.display_name
+                                "Match variants of `{}` instead of `{pat_disp}`",
+                                e_layout.display_name
                             )],
                         ));
                         continue;
@@ -3680,7 +5178,7 @@ impl<'a> LowerCtx<'a> {
                     }
 
                     let qual_name = format!("{}::{}", e_layout.display_name, v_layout.name);
-                    let binding_map = match (v_layout.kind, payload) {
+                    let binding_map = match (v_layout.kind, payload.as_ref()) {
                         (VariantKind::Unit, SurfaceMatchPatPayload::Unit) => BTreeMap::new(),
                         (VariantKind::Tuple, SurfaceMatchPatPayload::Tuple(binds)) => {
                             if binds.len() != v_layout.fields.len() {
@@ -3764,7 +5262,7 @@ impl<'a> LowerCtx<'a> {
                                 )
                                 .with_repair(format!(
                                     "Match `{qual_name}` using `{}`",
-                                    variant_stub(&e_layout.display_name, v_layout)
+                                    variant_stub(&e_layout.template_display_name, v_layout)
                                 ))
                                 .with_blind_spot(FIELD_MISMATCH_BLIND_SPOT),
                             );
@@ -3793,7 +5291,7 @@ impl<'a> LowerCtx<'a> {
                 .join(", ");
             let stubs = missing
                 .iter()
-                .map(|v| format!("`{} => ...`", variant_stub(&e_layout.display_name, v)))
+                .map(|v| format!("`{} => ...`", variant_stub(&e_layout.template_display_name, v)))
                 .collect::<Vec<_>>()
                 .join(", ");
             self.diags.push(
@@ -4316,11 +5814,22 @@ struct LoweredVariantArm {
 struct LetStructInput<'a> {
     struct_name: &'a str,
     struct_span: &'a Span,
+    type_args: &'a [SurfaceType],
     pats: &'a [SurfaceFieldPat],
     has_rest: bool,
     rest_span: Option<&'a Span>,
     scrutinee: &'a SurfaceScrutinee,
     body: &'a SurfaceExpr,
+    sp: &'a Span,
+}
+
+struct EnumLitInput<'a> {
+    enum_name: &'a str,
+    enum_span: &'a Span,
+    type_args: &'a [SurfaceType],
+    variant_name: &'a str,
+    variant_span: &'a Span,
+    payload: &'a SurfaceVariantInit,
     sp: &'a Span,
 }
 

@@ -140,6 +140,24 @@ pub const E_ADT_LINEAR_SHARED: &str = "E-ADT-LINEAR-SHARED";
 /// `match` on non-enum, wrong `Enum::V`, or type-changing `~s.f := v` (`specs/015-surface-adts.md` §6).
 pub const E_ADT_TYPE_MISMATCH: &str = "E-ADT-TYPE-MISMATCH";
 
+/// Diagnostic code emitted when a type parameter name repeats in a generic `struct`/`enum`
+/// declaration (`specs/019-generic-adts.md` §3.1 & §6).
+pub const E_ADT_DUPLICATE_TYPE_PARAM: &str = "E-ADT-DUPLICATE-TYPE-PARAM";
+
+/// Diagnostic code emitted when a declared `struct`/`enum`, built-in type, or kind-`*` type
+/// parameter is applied to the wrong number of type arguments (`specs/019-generic-adts.md` §3.2 & §6).
+pub const E_ADT_TYPE_ARITY_MISMATCH: &str = "E-ADT-TYPE-ARITY-MISMATCH";
+
+/// Diagnostic code emitted when a bare type identifier inside a parameterized `struct`/`enum`
+/// declaration is not bound in its type parameter list, `B_res`, `Env_top(u)`, or `Exports(G_mod)`
+/// (`specs/019-generic-adts.md` §3.1 & §6).
+pub const E_ADT_UNBOUND_TYPE_PARAM: &str = "E-ADT-UNBOUND-TYPE-PARAM";
+
+/// Diagnostic code emitted when Stage-1 monomorphization exceeds static compile-time expansion
+/// caps (`MAX_MONO_DEPTH`, `MAX_MONO_INSTANCES`, or `MAX_MONO_LAYOUT_NODES`)
+/// (`specs/019-generic-adts.md` §3.3 & §6).
+pub const E_ADT_MONO_DEPTH: &str = "E-ADT-MONO-DEPTH";
+
 /// Lexes, parses, and elaborates a UTF-8 `.lam` source file into a
 /// [`ParsedSurfaceProgram`].
 pub fn parse_program(file: &str, source: &str) -> Result<ParsedSurfaceProgram, Vec<Diagnostic>> {

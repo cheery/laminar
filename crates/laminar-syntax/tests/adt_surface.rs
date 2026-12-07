@@ -13,9 +13,10 @@ use laminar_syntax::{
     verified_summary_counts, InMemoryLoader, Keyword, TokenKind, E_ADT_ARITY_MISMATCH,
     E_ADT_DUPLICATE_FIELD, E_ADT_DUPLICATE_VARIANT, E_ADT_EMPTY_ENUM, E_ADT_FIELD_MISMATCH,
     E_ADT_LINEAR_FIELD_DROP, E_ADT_LINEAR_SHARED, E_ADT_NONEXHAUSTIVE_MATCH, E_ADT_RECURSIVE_TYPE,
-    E_ADT_REDUNDANT_ARM, E_ADT_RESERVED_TYPE_NAME, E_ADT_TYPE_MISMATCH, E_ADT_UNKNOWN_FIELD,
-    E_ADT_UNKNOWN_TYPE, E_ADT_UNKNOWN_VARIANT, E_IMPORT_COLLISION, E_IMPORT_EXTERN_MISMATCH,
-    E_IMPORT_UNKNOWN_SYMBOL, E_PARSE_MISSING_TILDE, E_PARSE_UNEXPECTED_TOKEN,
+    E_ADT_REDUNDANT_ARM, E_ADT_RESERVED_TYPE_NAME, E_ADT_TYPE_ARITY_MISMATCH, E_ADT_TYPE_MISMATCH,
+    E_ADT_UNKNOWN_FIELD, E_ADT_UNKNOWN_TYPE, E_ADT_UNKNOWN_VARIANT, E_IMPORT_COLLISION,
+    E_IMPORT_EXTERN_MISMATCH, E_IMPORT_UNKNOWN_SYMBOL, E_PARSE_MISSING_TILDE,
+    E_PARSE_UNEXPECTED_TOKEN,
 };
 
 // ============================================================================
@@ -713,8 +714,8 @@ fn spec_015_all_remaining_adt_diagnostic_codes() {
         "ut2.lam",
         "struct Pair { a: Int }\nproc f(p: Pair(Int)) -> Int { 0 }\n",
     )
-    .expect_err("parameterized ADT application must fail");
-    assert_eq!(e_ut2[0].code, E_ADT_UNKNOWN_TYPE);
+    .expect_err("type arguments on 0-parameter struct must fail with arity mismatch");
+    assert_eq!(e_ut2[0].code, E_ADT_TYPE_ARITY_MISMATCH);
 
     let e_ut3 = parse_program("ut3.lam", "proc f(xs: List) -> Int { 0 }\n")
         .expect_err("bare List must fail");

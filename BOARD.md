@@ -12,7 +12,69 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Ready
 
-_Empty — Horizon 6 complete; awaiting Horizon 7 scoping._
+### C-048: Specify POSIX/C99 `pthread` parallel reactor worker pool and deterministic slab free-list recycling
+- **depends_on**: `C-047`
+- **owns**: `specs/017-c99-parallel-and-slab-pools.md`
+- **effort**: `deep`
+- **because**: Native ISO C99 reactors currently execute single-threaded and return reclaimed `!Bytes` slabs directly to libc `free()`; specifying how `specs/013-parallel-reactor-scheduler.md`'s stratified 64-bit `i_anc` mask scheduler maps onto POSIX/C99 `pthread` worker pools (`OQ-013-3`) with thread-local frozen slab lists (`OQ-014-2`) and deterministic fixed-size slab free-list recycling (`OQ-014-3`) locks concurrency, epoch-reclamation, and CLI contracts before codegen work (`DEC-004`, `docs/roadmap.md` Bridges 1 & 2).
+- **postcondition**: Specification 017 conforms to `G06` (all 5 canonical sections), formalizing (1) POSIX/C99 `pthread` multi-worker reactor lowering over stratified 64-bit `γ_N` chain masks (`M_pending(< L) & anc_mask_strict == 0`, quiescent-barrier splicing of thread-local frozen slab lists into `lam_rt_frozen_head`, deterministic lowest-`topo_rank` fault selection, and `emit-c --threads <N>` semantics), (2) opt-in deterministic fixed-size slab free-list recycling (`--slab-pool`) beneath `lam_alloc_buf_*` / `lam_rt_epoch_reclaim` preserving `lam_rt_epoch_stats_t` and zero GC/refcounting on linear types, and (3) worked `POS-01`..`04` & `NEG-01`..`04` repair diagnostics.
+- **verify**: `./gate && ./gate --self-test`
+
+### C-049: Specify pure bitwise/shift/rotate `i64` builtins, monitored C99 FFI wrappers, and OS host drivers
+- **depends_on**: `C-047`
+- **owns**: `specs/018-bitwise-and-monitored-c99-ffi.md`
+- **effort**: `deep`
+- **because**: Cryptographic and wire-protocol kernels need pure UB-free bitwise, shift, and rotate `i64` primitives (`OQ-016-1`), raw C99 foreign functions behind `lam_ext_*` lack optional Layer-2/Layer-3 runtime contract monitors (`OQ-012-3`), and real systems reactors require reusable monotonic clock, timer, and loopback-socket host drivers across Rust `HostRegistry` and C99 headers (`DEC-004`, `docs/roadmap.md` Bridge 4).
+- **postcondition**: Specification 018 conforms to `G06` (all 5 canonical sections), formalizing (1) pure bitwise/shift/rotate `i64` builtins (`bitand_i64`, `bitor_i64`, `bitxor_i64`, `shl_i64`, `lshr_i64`, `rotr_i64`, and any companion unary/rotate ops) with masked shift counts (`shift & 63`) eliminating ISO C99 §6.5.7¶3 UB, `Oct_≠` singleton folding + `[MIN_I64, MAX_I64]` `--strict-i64` safety, and `E-FFI-BUILTIN-SHADOW`, (2) optional Layer-2/Layer-3 C99 contract wrappers (`lam_monitored_ext_*`, `--monitored-ffi`) enforcing linear ledger and `PreCallSnapshot` `ensures` blame attribution around `lam_ext_*`, (3) pure-`std` Rust `HostRegistry` and C99 clock/timer/loopback-socket driver contracts with `HostPurity` thread-safety rules, and (4) worked `POS-01`..`04` & `NEG-01`..`04` repair diagnostics.
+- **verify**: `./gate && ./gate --self-test`
+
+### C-050: Specify Stage-1 monomorphized generic `struct`/`enum` ADTs and linear-enum dead payload preservation
+- **depends_on**: `C-047`
+- **owns**: `specs/019-generic-adts.md`
+- **effort**: `deep`
+- **because**: Horizon-6 named ADTs (`specs/015-surface-adts.md`) are monomorphic, forcing boilerplate duplication for generic containers (`Pair(A, B)`, `Option(T)`, `Result(T, E)`) (`OQ-015-1`), while `crates/laminar-verify/src/dce.rs:1435` currently drops `UnpackInl`/`UnpackInr` on linear sums when an unrestricted payload is unused, triggering spurious Stage-5 `E-LPVM-LINEAR-DROP` (`OQ-015-5`); specifying both together preserves zero kernel growth for generic ADTs while formalizing the exact DCE preservation invariant (`DEC-004`, `docs/roadmap.md` Bridge 4).
+- **postcondition**: Specification 019 conforms to `G06` (all 5 canonical sections), formalizing (1) Stage-1 parametric `struct`/`enum` syntax, type-argument instantiation, linearity/`!`-peeling propagation over type parameters, recursive/infinite instantiation rejection (`E-ADT-*`), module-import linking, and deterministic monomorphization directly onto monomorphic unboxed `Tensor`/`Sum` in `crates/laminar-syntax/` with zero changes to `crates/laminar-lpvm/` or `crates/laminar-verify/`, (2) the exact Stage-4 DCE preservation rule retaining `UnpackInl`/`UnpackInr` whenever `sum_in` has linear `PlainType` (`OQ-015-5`, tracked as `BUG-012`), and (3) worked `POS-01`..`04` & `NEG-01`..`04` repair diagnostics.
+- **verify**: `./gate && ./gate --self-test`
+
+### C-051: Implement Stage-1 monomorphized generic/parametric `struct`/`enum` ADTs in `crates/laminar-syntax/`
+- **depends_on**: `C-050`
+- **owns**: `crates/laminar-syntax/`
+- **effort**: `standard`
+- **because**: Realizing `C-050` brings reusable generic `struct` and `enum` containers to `.lam` via deterministic Stage-1 monomorphization while keeping `crates/laminar-lpvm/` and `crates/laminar-verify/` completely untouched (`OQ-015-1`, `docs/roadmap.md` Bridge 4).
+- **postcondition**: `crates/laminar-syntax/` lexes, parses, links across modules, linearity-checks, and monomorphizes parametric `struct`/`enum` declarations and instantiations (including exhaustive `match`, `!`-peeling, and infinite-instantiation/arity `E-ADT-*` diagnostics) directly onto existing `Tensor`/`Sum` IR per `C-050`, passing all `C-050` `POS`/`NEG` unit and integration tests with zero kernel edits and zero clippy warnings.
+- **verify**: `cargo test --offline -p laminar-syntax`
+
+### C-052: Fix `OQ-015-5` (`BUG-012`), implement pure bitwise/shift/rotate builtins, and add OS `HostRegistry` drivers
+- **depends_on**: `C-049`, `C-050`
+- **owns**: `BUGS.md`, `crates/laminar-lpvm/`, `crates/laminar-verify/`, `crates/laminar-pipeline/`
+- **effort**: `standard`
+- **because**: Owned `match` arms discarding an unused unrestricted payload of a linear enum currently fail Stage-5 linearity due to `crates/laminar-verify/src/dce.rs:1435` (`OQ-015-5`), cryptographic/protocol workloads need pure bitwise/shift/rotate `i64` builtins (`OQ-016-1`), and systems reactors need reusable `#![forbid(unsafe_code)]` pure-`std` clock, timer, and loopback-socket `HostRegistry` drivers per `C-049` and `C-050`.
+- **postcondition**: `BUG-012` is registered in `BUGS.md` before fixing (`DEC-005`) and closed with a regression test proving linear-sum `UnpackInl`/`UnpackInr` preservation in `crates/laminar-verify/src/dce.rs`; pure bitwise/shift/rotate `i64` builtins (`OQ-016-1`, `E-FFI-BUILTIN-SHADOW`, `Oct_≠` singleton folding + `[MIN_I64, MAX_I64]` `--strict-i64` safety) and reusable pure-`std` monotonic clock, timer, and loopback-socket `HostRegistry` drivers pass all `C-049`/`C-050` unit and pipeline tests with zero clippy warnings.
+- **verify**: `cargo test --offline -p laminar-lpvm && cargo test --offline -p laminar-verify && cargo test --offline -p laminar-pipeline`
+
+### C-053: Implement C99 `pthread` parallel reactor worker pool and deterministic slab free-list recycling
+- **depends_on**: `C-048`
+- **owns**: `crates/laminar-codegen/`
+- **effort**: `deep`
+- **because**: Realizing `C-048` ports Laminar's stratified 64-bit `i_anc` parallel reactor scheduler (`OQ-013-3`) onto POSIX/C99 `pthread` worker pools with thread-local frozen slab lists (`OQ-014-2`) and layers deterministic fixed-size slab free-list recycling (`OQ-014-3`) beneath `lam_alloc_buf_*` / `lam_rt_epoch_reclaim` for multi-core, jitter-free native daemons (`docs/roadmap.md` Bridges 1 & 2).
+- **postcondition**: `crates/laminar-codegen/` emits strictly conforming POSIX/C99 `pthread` parallel reactor worker pools over 64-bit `γ_N` chain masks with quiescent-barrier thread-local slab splicing and opt-in fixed-size slab free-list recycling per `C-048`, verified with `cc -std=c99 -Wall -Wextra -Werror -pedantic -O2 -pthread` differential oracle tests proving `1`-vs-`N` byte-identical outputs, bounded `O(1)` live slabs, and zero post-warmup allocator churn with zero clippy warnings.
+- **verify**: `cargo test --offline -p laminar-codegen`
+
+### C-054: Implement UB-free C99 bitwise/shift/rotate lowering, `lam_monitored_ext_*` wrappers, and OS driver headers
+- **depends_on**: `C-049`, `C-053`
+- **owns**: `crates/laminar-codegen/`
+- **effort**: `standard`
+- **because**: Sequencing the second focused `crates/laminar-codegen/` pass after `C-053` avoids write conflicts while realizing `C-049`'s UB-free `uint64_t` bitwise/shift/rotate lowering (`OQ-016-1`), optional Layer-2/Layer-3 `lam_monitored_ext_*` C99 contract wrappers (`OQ-012-3`), and C99 clock/timer/socket driver headers (`docs/roadmap.md` Bridge 4).
+- **postcondition**: `crates/laminar-codegen/` lowers pure bitwise/shift/rotate builtins to UB-free `uint64_t` C99 expressions with masked shift counts (`shift & 63`), generates optional `lam_monitored_ext_*` Layer-2/Layer-3 C99 contract wrappers checking linear ledger and `PreCallSnapshot` `ensures` blame attribution, and emits reusable C99 clock/timer/loopback-socket driver headers per `C-049`, verified with `cc -std=c99 -Wall -Wextra -Werror -pedantic -O2` differential and negative contract-violation oracle tests with zero clippy warnings.
+- **verify**: `cargo test --offline -p laminar-codegen`
+
+### C-055: Wire Horizon-7 CLI flags, showcase examples, repair benchmarks, and full CLI/C99 differential e2e checks
+- **depends_on**: `C-051`, `C-052`, `C-054`
+- **owns**: `examples/`, `benchmarks/`, `crates/laminar-cli/src/`, `crates/laminar-cli/tests/cli_e2e.rs`, `crates/laminar-cli/tests/examples_gallery.rs`, `crates/laminar-cli/tests/repair_benchmarks.rs`
+- **effort**: `light`
+- **because**: Closing Horizon 7 exposes `emit-c --threads <N>`, `--slab-pool`, and `--monitored-ffi` in `laminar-cli`, expands `examples/` and `benchmarks/` with Horizon-7 generic-ADT, bitwise-crypto, parallel/pooled-C99, and monitored-FFI workloads, and locks full CLI/C99 differential equivalence across the workspace.
+- **postcondition**: `crates/laminar-cli/` supports `emit-c --threads <N>`, `--slab-pool`, and `--monitored-ffi` with deterministic exit codes and structured text/JSON diagnostics; `examples/` and `benchmarks/` include Horizon-7 showcase programs and broken/gold repair cases; and `crates/laminar-cli/tests/cli_e2e.rs`, `crates/laminar-cli/tests/examples_gallery.rs`, and `crates/laminar-cli/tests/repair_benchmarks.rs` pass end-to-end differential checks alongside the full workspace test and gate suites.
+- **verify**: `cargo test --offline && ./gate && ./gate --self-test`
 
 ## Done
 
@@ -52,17 +114,6 @@ _Empty — Horizon 6 complete; awaiting Horizon 7 scoping._
 - `C-015`: Specify capability-safe safe-Rust host FFI bindings (`HostRegistry`, `HostCallCtx`, `Extern-Effect-Default`) and bounded `physical action` ingress (`PushOutcome`, `ShutdownMode`) in `specs/007-host-ffi.md` (`2026-12-06`).
 - `C-014`: Specify immutable byte-slice literals (`b"..." : !Bytes`), companion `!Bytes` primitives, and static `Oct_≠` `len` seeding in `specs/006-byte-literals.md` (`2026-12-06`).
 - `C-013`: Specify multi-file `.lam` module imports (`import "..." exposing (...);`), `package_root`-confined 3-color DFS DAGs (`G_mod`), and prefix-free symbol linking in `specs/005-module-imports.md` (`2026-12-06`).
-- `C-012`: Implement `crates/laminar-cli/` `laminar` executable (`check`, `verify`, `emit-lpvm`, `run`) with `--diagnostics=text|json` and deterministic exit codes `0`/`1`/`2` (`4/4` unit + binary e2e tests, `2026-12-05`).
-- `C-011`: Implement `crates/laminar-syntax/` UTF-8 `.lam` lexer, `LL(1)` recursive-descent parser, and Flow/Reactor/Invariant elaborator (`8/8` tests, `2026-12-05`).
-
-- `C-010`: Implement `crates/laminar-pipeline/` cross-crate Flow + Reactor -> `Oct_≠` verify & DCE -> `LPVM_L` translation validation -> multi-tag execution engine (`7/7` end-to-end tests, `2026-12-05`).
-- `C-009`: Specify `.lam` `LL(1)` surface grammar, 6-stage translation-validated pipeline, and CLI protocol in `specs/004-surface-and-pipeline.md` (`2026-12-05`).
-- `C-008`: Implement `crates/laminar-reactor/` causality DAG (`γ_N`), 64-bit chain masks, port/action ownership checker, and `step_tag` lowerer (`20/20` tests, `2026-12-05`).
-- `C-007`: Implement `crates/laminar-verify/` tight integer `Oct_≠` Horn verifier, witness extractor, and 2-phase neededness DCE (`22/22` tests, `2026-12-05`).
-- `C-006`: Implement `crates/laminar-flow/` bidirectional `λ_F⁰` typechecker and two-tier split-lens/zipper `LPVM_L` lowerer (`15/15` tests, `2026-12-05`).
-- `C-005`: Implement `crates/laminar-lpvm/` well-formedness & linear single-consumer verifier and zero-copy evaluator (`12/12` tests, `2026-12-05`).
-- `C-004`: Specify backward Horn safety verification (`Oct_≠`) and linearity-preserving 2-phase neededness DCE in `specs/003-horn-verification.md` (`2026-12-05`).
-- `C-003`: Select Rust (`std`-only) toolchain and scaffold `crates/laminar-core` shared types, diagnostics, and `LPVM_L` IR (`2026-12-05`).
-- `C-002`: Specify Reactor causality, state lenses (`OutLin` / `OutShare`), and static port ownership in `specs/002-reactor-ownership.md` (`2026-12-05`).
-- `C-001`: Specify core `λ_F` to Typed LPVM lowering and residual defunctionalization in `specs/001-flow-to-lpvm.md` (`2026-12-05`).
 - `C-000`: Bootstrap repository governance, foundations synthesis, and sub-second mechanical gates (`2026-12-05`).
+
+_Archived Horizon-1 completed cards `C-001`–`C-012` (core compiler, `specs/` `001`–`004`, `2026-12-05`; preserved in git history) to keep `## Done` within `G04`'s 50-entry rolling cap while retaining `C-000` and all `JOURNAL.md`-cited cards._

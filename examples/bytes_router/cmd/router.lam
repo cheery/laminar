@@ -1,0 +1,62 @@
+// Zero-Copy `!Bytes` Multicast Router (`examples/bytes_router/cmd/router.lam`)
+//
+// Multi-file package entrypoint demonstrating:
+// - Package-root confined relative imports (`../pkg/framing.lam`, `../pkg/sinks.lam`)
+//   forming a diamond `G_mod` DAG (deduplicated once per module).
+// - Zero-copy `b"..."` byte literals, `slice_bytes`, `eq_bytes`, and
+//   `OutShare(!Bytes)` fan-out to two independent `BodySink` replicas.
+// - Cross-reactor inductive invariant `s1.bytes_seen - s2.bytes_seen == 0`
+//   statically verified by Stage-4 `Oct_!=`.
+
+import "../pkg/framing.lam" exposing (extract_payload, FrameSplitter);
+import "../pkg/sinks.lam" exposing (HeaderSink, BodySink);
+
+// Procedure entrypoint exposing `extract_payload` for CLI `--entry` testing.
+ensures 0 <= len(result) && len(result) <= len(pkt)
+proc inspect_payload(pkt: !Bytes) -> !Bytes {
+  extract_payload(pkt)
+}
+
+// Deterministic two-frame logical-time source driving `PacketRouter`:
+//   tag (0, 0): b"LAM\x01hello" (valid header, 5-byte payload)
+//   tag (1, 0): b"BAD\x00skip"   (invalid header, 4-byte payload)
+reactor FrameSource {
+  state  emitted : Int = 0;
+  output frame   : !Bytes;
+  logical action next_pkt : Int [min_delay: 1, min_spacing: 0, policy: Defer];
+
+  reaction boot priority 1 (
+    state:    emitted : Int / Int,
+    triggers: (startup),
+    effects:  (frame : OutShare(!Bytes)),
+    actions:  (next_pkt : ActCap(Int))
+  ) -> 1 {
+    ~emitted := 1;
+    set(~frame, b"LAM\x01hello");
+    schedule(~next_pkt, 0, 1);
+  }
+
+  reaction send_second priority 2 (
+    state:    emitted : Int / Int,
+    triggers: (seq : next_pkt),
+    effects:  (frame : OutShare(!Bytes))
+  ) -> 1 {
+    ~emitted := emitted + seq;
+    set(~frame, b"BAD\x00skip");
+  }
+}
+
+// Top-level multicast routing topology: `split.body` fans out zero-copy
+// `!Bytes` views to `s1` and `s2` with a statically proven lockstep invariant.
+reactor PacketRouter {
+  child src   = FrameSource;
+  child split = FrameSplitter;
+  child audit = HeaderSink;
+  child s1    = BodySink;
+  child s2    = BodySink;
+  connect src.frame  -> split.frame;
+  connect split.hdr  -> audit.hdr;
+  connect split.body -> s1.body;
+  connect split.body -> s2.body;
+  invariant s1.bytes_seen - s2.bytes_seen == 0;
+}

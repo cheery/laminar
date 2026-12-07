@@ -1,0 +1,101 @@
+// `--strict-i64` Overflow-Verified Arithmetic Kernel Showcase
+//
+// Demonstrates:
+// - Stage-4 `Oct_!=` fixed-width signed 64-bit (`[-2^63, 2^63 - 1]`) overflow
+//   verification (`--strict-i64`, `specs/011-fixed-width-overflow.md`).
+// - Divide-by-zero and `i64::MIN / -1` exclusion via `!=`-Tighten.
+// - Interval-product multiplication proofs (`a * weight`, `b * (100 - weight)`)
+//   and constant-weight fixed-point exponential moving average (`ema_step`).
+// - Tail-recursive saturating range accumulator lowering to O(1)-stack
+//   `while (1)` self-TCO in C99 with zero `lam_*_i64_checked` runtime traps.
+
+// Clamps `x` into `[lo, hi]` with a statically verified postcondition.
+requires lo <= hi
+ensures  lo <= result && result <= hi
+proc clamp_i64(x: Int, lo: Int, hi: Int) -> Int {
+  if x < lo {
+    lo
+  } else {
+    if x > hi {
+      hi
+    } else {
+      x
+    }
+  }
+}
+
+// Overflow-free absolute value on `[-9223372036854775807, 9223372036854775807]`.
+// Excluding `i64::MIN` lets `Oct_!=` prove `0 - x` fits in signed 64-bit `Int`.
+requires -9223372036854775807 <= x
+ensures  0 <= result
+proc safe_abs(x: Int) -> Int {
+  if x < 0 {
+    0 - x
+  } else {
+    x
+  }
+}
+
+// Total signed 64-bit integer division guarding both `den == 0` and the sole
+// signed division overflow case (`num == i64::MIN && den == -1`).
+proc safe_div_or_zero(num: Int, den: Int) -> Int {
+  if den == 0 {
+    0
+  } else {
+    if den == -1 {
+      if num < -9223372036854775807 {
+        9223372036854775807
+      } else {
+        num / den
+      }
+    } else {
+      num / den
+    }
+  }
+}
+
+// Fixed-point exponential moving average `(3 * prev + 5 * sample + 4) / 8`.
+// Constant weights allow `Oct_!=` to prove the exact tight output range
+// `0 <= result <= 1000000` with zero overflow checks in C99.
+requires 0 <= prev && prev <= 1000000
+requires 0 <= sample && sample <= 1000000
+ensures  0 <= result && result <= 1000000
+proc ema_step(prev: Int, sample: Int) -> Int {
+  let num = prev * 3 + sample * 5 + 4;
+  num / 8
+}
+
+// Variable-weight linear blend `(a * weight + b * (100 - weight)) / 100`.
+// Interval-product reasoning proves every multiplication, addition, and
+// division stays strictly within signed 64-bit bounds under `--strict-i64`.
+requires 0 <= a && a <= 1000000
+requires 0 <= b && b <= 1000000
+requires 0 <= weight && weight <= 100
+ensures  0 <= result && result <= 2000000
+proc weighted_blend(a: Int, b: Int, weight: Int) -> Int {
+  let inv = 100 - weight;
+  let lhs = a * weight;
+  let rhs = b * inv;
+  let sum = lhs + rhs;
+  sum / 100
+}
+
+// Tail-recursive saturating range accumulator `min(1000000000, acc + sum_{k=i}^{n-1} k)`.
+// Proven terminating (`decreases n - i`) and overflow-free under `--strict-i64`,
+// lowering to an O(1)-stack `while (1)` loop in C99.
+requires 0 <= i && i <= n && n <= 10000
+requires 0 <= acc && acc <= 1000000000
+ensures  0 <= result && result <= 1000000000
+decreases n - i
+proc saturating_sum_range(i: Int, n: Int, acc: Int) -> Int {
+  if i >= n {
+    acc
+  } else {
+    let next_acc = acc + i;
+    if next_acc > 1000000000 {
+      1000000000
+    } else {
+      saturating_sum_range(i + 1, n, next_acc)
+    }
+  }
+}

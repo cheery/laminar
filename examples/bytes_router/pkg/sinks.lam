@@ -1,0 +1,39 @@
+// Zero-Copy `!Bytes` Multicast Sinks (`examples/bytes_router/pkg/sinks.lam`)
+//
+// Part of the multi-file `bytes_router` package showcase (`--package-root`).
+// Demonstrates cross-module imports (`is_lam_v1` from `framing.lam`) and
+// causally independent multicast subscribers reading shared `!Bytes` views.
+
+import "framing.lam" exposing (is_lam_v1);
+
+extern proc len_bytes(s: !Bytes) -> Int;
+
+// Counts frames carrying a valid `b"LAM\x01"` header slice.
+reactor HeaderSink {
+  state auth_hits : Int = 0;
+  input hdr       : !Bytes;
+
+  reaction check_hdr priority 1 (
+    state:    auth_hits : Int / Int,
+    triggers: (h : hdr)
+  ) -> 1 {
+    if is_lam_v1(h) {
+      ~auth_hits := auth_hits + 1;
+    } else {
+      ()
+    }
+  }
+}
+
+// Accumulates total payload octets observed on a shared multicast `body` port.
+reactor BodySink {
+  state bytes_seen : Int = 0;
+  input body       : !Bytes;
+
+  reaction ingest priority 1 (
+    state:    bytes_seen : Int / Int,
+    triggers: (b : body)
+  ) -> 1 {
+    ~bytes_seen := bytes_seen + len_bytes(b);
+  }
+}

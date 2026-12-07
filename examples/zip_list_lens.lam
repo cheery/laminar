@@ -1,0 +1,86 @@
+// Recursive `Zip` List Lenses Showcase
+//
+// Demonstrates:
+// - Bidirectional flow-typed recursive lens `nth_buf` focusing an arbitrary
+//   linear `Buf` inside `List(Buf)` (`Buf / Buf` returned from `List(Buf) / List(Buf)`).
+// - Automatic defunctionalization in `laminar-flow` into a linear `ZipNth`
+//   zipper (`pack_zhere`, `pack_znext`, `unpack_zhere`, `unpack_znext`,
+//   `inspect_ztag`) with `decreases i` termination verification.
+// - Composing user-defined flow procedures (`append_and_measure`,
+//   `read_head_or_default` on `Buf / Buf`) with `~nth_buf(~xs, i)` for
+//   in-place indexed update and read without copying sibling buffers,
+//   reference counting, or garbage collection.
+
+extern proc uncons_buf(xs: List(Buf)) -> Buf * List(Buf)
+  requires 1 <= len(xs)
+  ensures  len(xs) >= 1;
+extern proc cons_buf(h: Buf, t: List(Buf)) -> List(Buf);
+extern proc len_list(xs: List(Buf) / List(Buf)) -> Int;
+extern proc len_buf(b: Buf / Buf) -> Int;
+extern proc get_buf(b: Buf / Buf, idx: Int) -> Int;
+extern proc append_int(b: Buf / Buf, x: Int) -> 1;
+
+// Recursive lens indexing the `i`-th linear `Buf` inside `xs : List(Buf)`.
+// Stage 4 verifies `0 <= i && i < len(xs)` bounds and strict termination
+// (`decreases i`) on every recursive descent.
+requires  0 <= i && i < len(xs)
+decreases i
+proc nth_buf(xs: List(Buf) / List(Buf), i: Int) -> Buf / Buf {
+  let (h, t) = ~(lens (p: Buf * List(Buf)) <- uncons_buf(xs) {
+    let (h_new, t_new) = p;
+    ~xs := cons_buf(h_new, t_new)
+  });
+  if i == 0 {
+    ~h
+  } else {
+    ~nth_buf(~t, i - 1)
+  }
+}
+
+// Flow procedure mutating a focused linear `Buf` in-place and returning its
+// updated length via capability-threaded `len_buf` (`T05`).
+requires 0 <= tag && tag <= 255
+ensures  1 <= result
+proc append_and_measure(b: Buf / Buf, tag: Int) -> Int {
+  append_int(~b, tag);
+  len_buf(~b)
+}
+
+// Flow procedure reading element 0 of a focused linear `Buf` in-place when
+// non-empty, or returning `fallback` without altering buffer ownership.
+proc read_head_or_default(b: Buf / Buf, fallback: Int) -> Int {
+  let n = len_buf(~b);
+  if n > 0 {
+    get_buf(~b, 0)
+  } else {
+    fallback
+  }
+}
+
+// Appends `tag` in-place to the `i`-th buffer through `nth_buf` and returns
+// the focused buffer's updated length while rebuilding the surrounding list
+// linearly via the defunctionalized zipper.
+requires 0 <= i && i < len(xs) && 0 <= tag && tag <= 255
+ensures  1 <= result
+proc append_tag_at(xs: List(Buf) / List(Buf), i: Int, tag: Int) -> Int {
+  append_and_measure(~nth_buf(~xs, i), tag)
+}
+
+// Reads the first word of the `i`-th buffer through `nth_buf` without copying
+// or consuming the list.
+requires 0 <= i && i < len(xs)
+proc read_slot_head(xs: List(Buf) / List(Buf), i: Int, fallback: Int) -> Int {
+  read_head_or_default(~nth_buf(~xs, i), fallback)
+}
+
+// Updates two slots in sequence, proving linear list ownership threads cleanly
+// across consecutive recursive zipper updates.
+requires 0 <= i && i < len(xs) && 0 <= j && j < len(xs)
+proc stamp_pair(xs: List(Buf) / List(Buf), i: Int, j: Int) -> 1 {
+  append_int(~nth_buf(~xs, i), 77);
+  if j < len_list(~xs) {
+    append_int(~nth_buf(~xs, j), 99);
+  } else {
+    ()
+  }
+}

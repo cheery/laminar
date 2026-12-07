@@ -1,0 +1,56 @@
+// Zero-Copy `!Bytes` Framing Library (`examples/bytes_router/pkg/framing.lam`)
+//
+// Part of the multi-file `bytes_router` package showcase (`--package-root`).
+// Exports pure `!Bytes` header inspection helpers and the stateless
+// `FrameSplitter` reactor that slices incoming packets in O(1) without copying
+// and publishes header/body sub-slices via `OutShare(!Bytes)`.
+
+extern proc len_bytes(s: !Bytes) -> Int;
+extern proc slice_bytes(s: !Bytes, off: Int, n: Int) -> !Bytes;
+extern proc eq_bytes(a: !Bytes, b: !Bytes) -> Bool;
+
+// Checks whether a `!Bytes` slice matches the 4-byte `LAM\x01` protocol magic.
+proc is_lam_v1(hdr: !Bytes) -> Bool {
+  eq_bytes(hdr, b"LAM\x01")
+}
+
+// Extracts the zero-copy payload suffix following a valid `LAM\x01` header,
+// returning `b""` for short or unrecognized frames.
+ensures 0 <= len(result) && len(result) <= len(pkt)
+proc extract_payload(pkt: !Bytes) -> !Bytes {
+  let total = len_bytes(pkt);
+  if total < 4 {
+    b""
+  } else {
+    let hdr = slice_bytes(pkt, 0, 4);
+    assert len_bytes(hdr) == 4;
+    if is_lam_v1(hdr) {
+      slice_bytes(pkt, 4, total - 4)
+    } else {
+      b""
+    }
+  }
+}
+
+// Stateless demultiplexer: splits every frame with at least 4 bytes into an
+// O(1) zero-copy header slice and payload slice on `OutShare(!Bytes)` ports.
+reactor FrameSplitter {
+  input  frame : !Bytes;
+  output hdr   : !Bytes;
+  output body  : !Bytes;
+
+  reaction demux stateless (
+    triggers: (pkt : frame),
+    effects:  (hdr : OutShare(!Bytes), body : OutShare(!Bytes))
+  ) -> 1 {
+    let total = len_bytes(pkt);
+    if total < 4 {
+      ()
+    } else {
+      let h = slice_bytes(pkt, 0, 4);
+      let b = slice_bytes(pkt, 4, total - 4);
+      set(~hdr, h);
+      set(~body, b);
+    }
+  }
+}

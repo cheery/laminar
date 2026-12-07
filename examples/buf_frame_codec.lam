@@ -1,0 +1,68 @@
+// Linear `Buf` Framing & In-Place Codec Showcase
+//
+// Demonstrates:
+// - Linear `Buf` ownership with in-place mutation (`alloc_buf`, `append_bytes`,
+//   `append_int`, `set_buf`) and zero GC / zero reference counting (`T02`).
+// - Capability-threaded linear inspection (`len_buf(~b)`) preserving single-use
+//   linearity (`T05`), automatically erased by Stage-4b DCE when proven dead.
+// - Freezing a mutable `Buf` into an immutable, zero-copy `!Bytes` slice
+//   (`freeze_buf`) and slicing/verifying header fields (`slice_bytes`,
+//   `eq_bytes`, `get_byte`).
+// - Full `--strict-i64` overflow verification so C99 codegen elides checked
+//   arithmetic wrappers on proven-safe operations.
+//
+// Frame layout (6-byte header + payload):
+//   [0..4]  magic   = b"LAM\x01"
+//   [4]     seq     = sequence byte (0..=255)
+//   [5]     pay_len = payload length (0..=255)
+//   [6..]   payload = raw payload bytes
+
+extern proc alloc_buf() -> Buf;
+extern proc len_buf(b: Buf / Buf) -> Int;
+extern proc set_buf(b: Buf / Buf, idx: Int, val: Int) -> 1;
+extern proc append_int(b: Buf / Buf, x: Int) -> 1;
+extern proc append_bytes(b: Buf / Buf, s: !Bytes) -> 1;
+extern proc freeze_buf(b: Buf) -> !Bytes;
+extern proc len_bytes(s: !Bytes) -> Int;
+extern proc slice_bytes(s: !Bytes, off: Int, n: Int) -> !Bytes;
+extern proc eq_bytes(a: !Bytes, b: !Bytes) -> Bool;
+extern proc get_byte(s: !Bytes, idx: Int) -> Int;
+
+// Builds a framed packet in-place inside a linear `Buf` and freezes it into
+// an immutable `!Bytes` slice. Stage-4 `Oct_!=` statically proves the exact
+// output length `len(result) == len(payload) + 6`.
+requires 0 <= seq && seq <= 255 && len(payload) <= 255
+ensures  len(result) == len(payload) + 6
+proc encode_frame(seq: Int, payload: !Bytes) -> !Bytes {
+  let pay_len = len_bytes(payload);
+  let b = alloc_buf();
+  append_bytes(~b, b"LAM\x01");
+  append_int(~b, 0);
+  append_int(~b, pay_len);
+  // Patch the sequence slot in-place; Stage 4 proves `4 < len(b)` statically.
+  set_buf(~b, 4, seq);
+  append_bytes(~b, payload);
+  let total = len_buf(~b);
+  assert total == pay_len + 6;
+  freeze_buf(b)
+}
+
+// Encodes a frame with `seq + 1`, freezes it to `!Bytes`, verifies the magic
+// prefix and encoded length header via zero-copy `slice_bytes` + `eq_bytes`,
+// and extracts the verified sequence number.
+requires 0 <= seq && seq <= 254 && len(payload) <= 255
+ensures  0 <= result && result <= 255
+proc roundtrip_frame(seq: Int, payload: !Bytes) -> Int {
+  let pkt = encode_frame(seq + 1, payload);
+  let hdr = slice_bytes(pkt, 0, 4);
+  if eq_bytes(hdr, b"LAM\x01") {
+    let encoded_len = get_byte(pkt, 5);
+    if encoded_len == len_bytes(payload) {
+      get_byte(pkt, 4)
+    } else {
+      0
+    }
+  } else {
+    0
+  }
+}

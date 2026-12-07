@@ -441,6 +441,11 @@ impl TypeRegistry {
         Self::default()
     }
 
+    /// Returns all registered non-unit types in topological post-order.
+    pub fn ordered_types(&self) -> &[PlainType] {
+        &self.ordered_all_types
+    }
+
     /// Registers `ty` and all nested component types in strict topological post-order.
     pub fn register(&mut self, ty: &PlainType) {
         if ty.is_unit_erased() {

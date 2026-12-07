@@ -1213,6 +1213,12 @@ static inline int64_t lam_mod_i64_checked(int64_t a, int64_t b, const char *proc
     return a % b;
 }
 
+static inline int64_t lam_rotr_i64(int64_t x, int64_t shift) {
+    uint64_t u = (uint64_t)x;
+    unsigned int s = (unsigned int)((uint64_t)shift & UINT64_C(63));
+    return (int64_t)((u >> s) | (u << ((64U - s) & 63U)));
+}
+
 "#,
     );
 }
@@ -1836,6 +1842,30 @@ static inline lam_bytes_t lam_slice_bytes(lam_bytes_t s, int64_t off, int64_t n,
 }
 
 fn emit_handle_and_fmt_ops(out: &mut String, parallel: bool) {
+    let mint_expr = if parallel {
+        "lam_rt_mint_id()"
+    } else {
+        "lam_rt_next_id++"
+    };
+
+    out.push_str("static inline lam_handle_t lam_alloc_handle(const char *label) {\n");
+    if parallel {
+        out.push_str(
+            r#"    lam_worker_ctx_t *ctx = lam_rt_current_worker();
+    if (ctx != NULL && ctx->active) {
+        ctx->live_handles_delta += 1;
+    } else {
+        lam_rt_live_handles += 1;
+    }
+"#,
+        );
+    } else {
+        out.push_str("    lam_rt_live_handles += 1;\n");
+    }
+    out.push_str(&format!(
+        "    return (lam_handle_t){{ .id = {mint_expr}, .label = (label != NULL) ? label : \"\" }};\n}}\n\n"
+    ));
+
     out.push_str("static inline void lam_close_handle_void(lam_handle_t h) {\n    (void)h;\n");
     if parallel {
         out.push_str(
@@ -1858,11 +1888,6 @@ fn emit_handle_and_fmt_ops(out: &mut String, parallel: bool) {
 "#,
     );
 
-    let mint_expr = if parallel {
-        "lam_rt_mint_id()"
-    } else {
-        "lam_rt_next_id++"
-    };
     out.push_str("static inline lam_receipt_t lam_close_handle_receipt(lam_handle_t h) {\n");
     if parallel {
         out.push_str(

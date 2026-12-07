@@ -39,6 +39,11 @@ pub fn extern_fn_name(name: &str) -> String {
     format!("lam_ext_{}", mangle_slug(name))
 }
 
+/// C99 monitored wrapper name for a foreign `CodegenExtern` (`specs/018` §2.4).
+pub fn monitored_extern_fn_name(name: &str) -> String {
+    format!("lam_monitored_ext_{}", mangle_slug(name))
+}
+
 /// C99 multi-output return struct `typedef` name for a defined `LpvmProc`.
 pub fn proc_ret_type(name: &str) -> String {
     format!("lam_ret_{}_t", mangle_slug(name))
@@ -90,8 +95,8 @@ pub fn format_c_str(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        extern_fn_name, extern_ret_type, format_c_str, format_i64_lit, mangle_slug, proc_fn_name,
-        proc_ret_type, reg_var_name,
+        extern_fn_name, extern_ret_type, format_c_str, format_i64_lit, mangle_slug,
+        monitored_extern_fn_name, proc_fn_name, proc_ret_type, reg_var_name,
     };
 
     #[test]
@@ -101,6 +106,10 @@ mod tests {
         assert_eq!(mangle_slug("_id_Int"), "_id_Int");
         assert_eq!(proc_fn_name("build_packet"), "lam_p_build_packet");
         assert_eq!(extern_fn_name("read_u16_be"), "lam_ext_read_u16_be");
+        assert_eq!(
+            monitored_extern_fn_name("read_u16_be"),
+            "lam_monitored_ext_read_u16_be"
+        );
         assert_eq!(proc_ret_type("nth_buf_get"), "lam_ret_nth_buf_get_t");
         assert_eq!(
             extern_ret_type("append_u16_be"),

@@ -12,14 +12,6 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Ready
 
-### C-054: Implement UB-free C99 bitwise/shift/rotate lowering, `lam_monitored_ext_*` wrappers, and OS driver headers
-- **depends_on**: `C-049`, `C-053`
-- **owns**: `crates/laminar-codegen/`
-- **effort**: `standard`
-- **because**: Sequencing the second focused `crates/laminar-codegen/` pass after `C-053` avoids write conflicts while realizing `C-049`'s UB-free `uint64_t` bitwise/shift/rotate lowering (`OQ-016-1`), optional Layer-2/Layer-3 `lam_monitored_ext_*` C99 contract wrappers (`OQ-012-3`), and C99 clock/timer/socket driver headers (`docs/roadmap.md` Bridge 4).
-- **postcondition**: `crates/laminar-codegen/` lowers pure bitwise/shift/rotate builtins to UB-free `uint64_t` C99 expressions with masked shift counts (`shift & 63`), generates optional `lam_monitored_ext_*` Layer-2/Layer-3 C99 contract wrappers checking linear ledger and `PreCallSnapshot` `ensures` blame attribution, and emits reusable C99 clock/timer/loopback-socket driver headers per `C-049`, verified with `cc -std=c99 -Wall -Wextra -Werror -pedantic -O2` differential and negative contract-violation oracle tests with zero clippy warnings.
-- **verify**: `cargo test --offline -p laminar-codegen`
-
 ### C-055: Wire Horizon-7 CLI flags, showcase examples, repair benchmarks, and full CLI/C99 differential e2e checks
 - **depends_on**: `C-051`, `C-052`, `C-054`
 - **owns**: `examples/`, `benchmarks/`, `crates/laminar-cli/src/`, `crates/laminar-cli/tests/cli_e2e.rs`, `crates/laminar-cli/tests/examples_gallery.rs`, `crates/laminar-cli/tests/repair_benchmarks.rs`
@@ -30,6 +22,7 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Done
 
+- `C-054`: Implement UB-free `uint64_t` C99 lowering for 6 bitwise/shift/rotate `i64` builtins (`lam_rotr_i64`, `shift & 63`), optional 7-step Layer-2/Layer-3 `lam_monitored_ext_*` FFI contract wrappers (`C99FfiMonitorMode`, portable ISO C99 `lam_i65_t` math, zero `__int128`), and `C99DriverMode` (`MockDeterministic`/`PosixOs`) OS driver headers in `crates/laminar-codegen/` (`19` unit + `24` `codegen_oracle` + `7` `parallel_and_slab_pool_oracle` + `9` `spec_018_oracle` = `59/59` codegen tests, `2026-12-07`).
 - `C-053`: Implement POSIX/C99 `pthread` parallel reactor worker pool over stratified 64-bit `γ_N` chain masks (`W > 64` modulo-64 scaling, zero-pthread `effective_workers <= 1` fallback, worker-local `lam_freeze_buf` + quiescent canonical splicing, `earliest_fault_rank` traps) and deterministic 11-class slab free-list recycling (`--slab-pool`, `LAMINAR_TRACE_EPOCHS` pool telemetry) in `crates/laminar-codegen/` plus 6-line `crates/laminar-cli/src/lib.rs` Wave-Staging compat bridge (`13` unit + `24` `codegen_oracle` + `7` `parallel_and_slab_pool_oracle` = `44/44` codegen tests, `2026-12-07`).
 - `C-051`: Implement Stage-1 monomorphized generic/parametric `struct`/`enum` ADTs (`O(n)` `matching_rparen` parser, `ModuleResolver` shadowing & `extern proc` α-equivalence, acyclic `G_adt` DFS + `MonoKey` memoized monomorphization with `MAX_MONO_{DEPTH,INSTANCES,LAYOUT_NODES}` caps, compositional `!`-peeling, and 4 new `E-ADT-*` diagnostics) in `crates/laminar-syntax/` (`18` unit + `13` `adt_surface` + `8` `generic_adts` = `39/39` syntax tests, `2026-12-07`).
 - `C-052`: Fix `BUG-012` (`OQ-015-5` linear-sum `DCE-LinSumUnpack` preservation in `crates/laminar-verify/src/dce.rs`), implement 6 pure bitwise/shift/rotate `i64` builtins (`bitand_i64`, `bitor_i64`, `bitxor_i64`, `shl_i64`, `lshr_i64`, `rotr_i64`, `Oct_≠` folding, `--strict-i64` safe, `E-FFI-BUILTIN-SHADOW`), and add `#![forbid(unsafe_code)]` pure-`std` `ClockDriver`/`TimerDriver`/`LoopbackSocketDriver` OS host drivers (`23/23` lpvm + `46/46` verify + `32/32` pipeline tests, `2026-12-07`).

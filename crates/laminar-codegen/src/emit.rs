@@ -12,8 +12,8 @@ use laminar_core::{
 };
 
 use crate::mangle::{
-    extern_fn_name, extern_ret_type, format_c_str, format_i64_lit, proc_fn_name, proc_ret_type,
-    reg_var_name,
+    extern_fn_name, extern_ret_type, format_c_str, format_i64_lit, monitored_extern_fn_name,
+    proc_fn_name, proc_ret_type, reg_var_name,
 };
 use crate::tco::{
     analyze_tail_call_sccs, tco_frame_field, tco_frame_type, tco_ret_type, tco_run_fn,
@@ -23,7 +23,7 @@ use crate::types::{
     c_type_name, classify_type, list_elem_type, pack_cons_fn, pack_zhere_fn, pack_znext_fn,
     validate_type, zipper_elem_type, CTypeKind, SumLayout, TypeRegistry, UNSUPPORTED_BLIND_SPOT,
 };
-use crate::{CodegenExtern, OverflowSafeSet, E_CODEGEN_UNSUPPORTED};
+use crate::{C99FfiMonitorMode, CodegenExtern, OverflowSafeSet, E_CODEGEN_UNSUPPORTED};
 
 /// Returns `true` iff `name` is a built-in `LPVM_L` primitive lowered inline by
 /// `laminar-codegen` (`specs/012-c99-codegen.md` §5.1).
@@ -44,6 +44,12 @@ pub fn is_codegen_builtin(name: &str) -> bool {
             | "wrapping_add_i64"
             | "wrapping_sub_i64"
             | "wrapping_mul_i64"
+            | "bitand_i64"
+            | "bitor_i64"
+            | "bitxor_i64"
+            | "shl_i64"
+            | "lshr_i64"
+            | "rotr_i64"
             | "alloc_buf"
             | "len_buf"
             | "get_buf"
@@ -406,8 +412,9 @@ fn validate_builtin_arity(
         | "len_bytes" | "compact_bytes" | "freeze_buf" | "checksum_and_free" | "pack_zhere"
         | "unpack_zhere" => in_len == 1 && outputs.len() == 1,
         "add_int" | "sub_int" | "mul_int" | "div_int" | "mod_int" | "wrapping_add_i64"
-        | "wrapping_sub_i64" | "wrapping_mul_i64" | "append_int" | "append_bytes"
-        | "get_byte" | "eq_bytes" | "pack_cons" | "pack_znext" => {
+        | "wrapping_sub_i64" | "wrapping_mul_i64" | "bitand_i64" | "bitor_i64" | "bitxor_i64"
+        | "shl_i64" | "lshr_i64" | "rotr_i64" | "append_int" | "append_bytes" | "get_byte"
+        | "eq_bytes" | "pack_cons" | "pack_znext" => {
             in_len == 2 && outputs.len() == 1
         }
         "slice_bytes" | "set_buf" => in_len == 3 && outputs.len() == 1,
@@ -621,6 +628,27 @@ pub fn emit_proc_defs(
     bytes_pool: &BytesLiteralPool,
     out: &mut String,
 ) {
+    emit_proc_defs_with_monitor(
+        module,
+        externs,
+        overflow_safe,
+        bytes_pool,
+        C99FfiMonitorMode::Disabled,
+        out,
+    );
+}
+
+/// Emits C99 function definitions for every `LpvmProc` in `module`, routing non-builtin
+/// foreign calls through `lam_monitored_ext_<slug>` when `monitored_ffi != Disabled`
+/// (`specs/018-bitwise-and-monitored-c99-ffi.md` §2.1).
+pub fn emit_proc_defs_with_monitor(
+    module: &LpvmModule,
+    externs: &[CodegenExtern],
+    overflow_safe: &OverflowSafeSet,
+    bytes_pool: &BytesLiteralPool,
+    monitored_ffi: C99FfiMonitorMode,
+    out: &mut String,
+) {
     let mut defined_procs: BTreeMap<&str, &LpvmProc> = BTreeMap::new();
     for p in &module.procs {
         defined_procs.insert(p.name.as_str(), p);
@@ -640,6 +668,7 @@ pub fn emit_proc_defs(
         extern_map: &extern_map,
         overflow_safe,
         bytes_pool,
+        monitored_ffi,
     };
 
     for scc in &tco_plan.mutual_sccs {
@@ -656,6 +685,7 @@ pub fn emit_proc_defs(
                 extern_map: env.extern_map,
                 overflow_safe: env.overflow_safe,
                 bytes_pool: env.bytes_pool,
+                monitored_ffi: env.monitored_ffi,
                 tco_mode: EmitTcoMode::Standalone,
                 call_tmp_counter: 0,
                 out,
@@ -672,6 +702,7 @@ struct ModuleEmitEnv<'a> {
     extern_map: &'a BTreeMap<&'a str, &'a CodegenExtern>,
     overflow_safe: &'a OverflowSafeSet,
     bytes_pool: &'a BytesLiteralPool,
+    monitored_ffi: C99FfiMonitorMode,
 }
 
 fn emit_mutual_tco_trampoline(env: &ModuleEmitEnv<'_>, scc: &MutualTcoScc, out: &mut String) {
@@ -784,6 +815,7 @@ fn emit_mutual_tco_trampoline(env: &ModuleEmitEnv<'_>, scc: &MutualTcoScc, out: 
             extern_map: env.extern_map,
             overflow_safe: env.overflow_safe,
             bytes_pool: env.bytes_pool,
+            monitored_ffi: env.monitored_ffi,
             tco_mode,
             call_tmp_counter: 0,
             out,
@@ -876,6 +908,7 @@ struct ProcEmitCtx<'a> {
     extern_map: &'a BTreeMap<&'a str, &'a CodegenExtern>,
     overflow_safe: &'a OverflowSafeSet,
     bytes_pool: &'a BytesLiteralPool,
+    monitored_ffi: C99FfiMonitorMode,
     tco_mode: EmitTcoMode<'a>,
     call_tmp_counter: usize,
     out: &'a mut String,
@@ -1109,13 +1142,7 @@ impl<'a> ProcEmitCtx<'a> {
                         ));
                     self.emit_builtin(op, inputs, outputs, safe_arith, pad);
                 } else {
-                    self.emit_call_expr(
-                        &extern_fn_name(op),
-                        &extern_ret_type(op),
-                        inputs,
-                        outputs,
-                        pad,
-                    );
+                    self.emit_foreign_call(op, inputs, outputs, pad);
                 }
             }
             LpvmGoal::Call {
@@ -1141,13 +1168,7 @@ impl<'a> ProcEmitCtx<'a> {
                     self.emit_builtin(callee, inputs, outputs, safe_arith, pad);
                 } else {
                     let _ = self.extern_map.get(callee.as_str());
-                    self.emit_call_expr(
-                        &extern_fn_name(callee),
-                        &extern_ret_type(callee),
-                        inputs,
-                        outputs,
-                        pad,
-                    );
+                    self.emit_foreign_call(callee, inputs, outputs, pad);
                 }
             }
             LpvmGoal::AssertCmp { op, lhs, rhs } => {
@@ -1316,6 +1337,34 @@ impl<'a> ProcEmitCtx<'a> {
         }
     }
 
+    fn emit_foreign_call(
+        &mut self,
+        ext_name: &str,
+        inputs: &[LpvmVal],
+        outputs: &[TypedReg],
+        pad: &str,
+    ) {
+        if self.monitored_ffi == C99FfiMonitorMode::Disabled {
+            self.emit_call_expr(
+                &extern_fn_name(ext_name),
+                &extern_ret_type(ext_name),
+                inputs,
+                outputs,
+                pad,
+            );
+        } else {
+            let mut args_str: Vec<String> = inputs.iter().map(|v| self.emit_val(v)).collect();
+            args_str.push(format_c_str(&self.proc_ir.name));
+            self.emit_call_raw_args(
+                &monitored_extern_fn_name(ext_name),
+                &extern_ret_type(ext_name),
+                &args_str,
+                outputs,
+                pad,
+            );
+        }
+    }
+
     fn emit_call_expr(
         &mut self,
         fn_name: &str,
@@ -1325,6 +1374,17 @@ impl<'a> ProcEmitCtx<'a> {
         pad: &str,
     ) {
         let args_str: Vec<String> = inputs.iter().map(|v| self.emit_val(v)).collect();
+        self.emit_call_raw_args(fn_name, ret_struct_ty, &args_str, outputs, pad);
+    }
+
+    fn emit_call_raw_args(
+        &mut self,
+        fn_name: &str,
+        ret_struct_ty: &str,
+        args_str: &[String],
+        outputs: &[TypedReg],
+        pad: &str,
+    ) {
         let call_expr = format!("{fn_name}({})", args_str.join(", "));
         match outputs.len() {
             0 => {
@@ -1517,6 +1577,60 @@ impl<'a> ProcEmitCtx<'a> {
                 let _ = writeln!(
                     self.out,
                     "{pad}int64_t {out_var} = (int64_t)((uint64_t)({a}) * (uint64_t)({b}));"
+                );
+            }
+            "bitand_i64" => {
+                let a = self.emit_val(&inputs[0]);
+                let b = self.emit_val(&inputs[1]);
+                let out_var = reg_var_name(&outputs[0].name);
+                let _ = writeln!(
+                    self.out,
+                    "{pad}int64_t {out_var} = (int64_t)((uint64_t)({a}) & (uint64_t)({b}));"
+                );
+            }
+            "bitor_i64" => {
+                let a = self.emit_val(&inputs[0]);
+                let b = self.emit_val(&inputs[1]);
+                let out_var = reg_var_name(&outputs[0].name);
+                let _ = writeln!(
+                    self.out,
+                    "{pad}int64_t {out_var} = (int64_t)((uint64_t)({a}) | (uint64_t)({b}));"
+                );
+            }
+            "bitxor_i64" => {
+                let a = self.emit_val(&inputs[0]);
+                let b = self.emit_val(&inputs[1]);
+                let out_var = reg_var_name(&outputs[0].name);
+                let _ = writeln!(
+                    self.out,
+                    "{pad}int64_t {out_var} = (int64_t)((uint64_t)({a}) ^ (uint64_t)({b}));"
+                );
+            }
+            "shl_i64" => {
+                let a = self.emit_val(&inputs[0]);
+                let b = self.emit_val(&inputs[1]);
+                let out_var = reg_var_name(&outputs[0].name);
+                let _ = writeln!(
+                    self.out,
+                    "{pad}int64_t {out_var} = (int64_t)((uint64_t)({a}) << (unsigned int)((uint64_t)({b}) & UINT64_C(63)));"
+                );
+            }
+            "lshr_i64" => {
+                let a = self.emit_val(&inputs[0]);
+                let b = self.emit_val(&inputs[1]);
+                let out_var = reg_var_name(&outputs[0].name);
+                let _ = writeln!(
+                    self.out,
+                    "{pad}int64_t {out_var} = (int64_t)((uint64_t)({a}) >> (unsigned int)((uint64_t)({b}) & UINT64_C(63)));"
+                );
+            }
+            "rotr_i64" => {
+                let a = self.emit_val(&inputs[0]);
+                let b = self.emit_val(&inputs[1]);
+                let out_var = reg_var_name(&outputs[0].name);
+                let _ = writeln!(
+                    self.out,
+                    "{pad}int64_t {out_var} = lam_rotr_i64({a}, {b});"
                 );
             }
             "alloc_buf" => {
@@ -1941,5 +2055,48 @@ fn collect_tail_reads<'a>(
             collect_body_reads(on_true, proc_ir, tco_mode, out);
             collect_body_reads(on_false, proc_ir, tco_mode, out);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use laminar_core::{LpvmBody, LpvmGoal, LpvmModule, LpvmProc, LpvmVal, PlainType, TypedReg};
+
+    use super::{is_arith_op, is_codegen_builtin, validate_module_and_externs};
+    use crate::E_CODEGEN_UNSUPPORTED;
+
+    #[test]
+    fn bitwise_shift_rotate_are_codegen_builtins_and_not_arith_ops() {
+        for op in [
+            "bitand_i64",
+            "bitor_i64",
+            "bitxor_i64",
+            "shl_i64",
+            "lshr_i64",
+            "rotr_i64",
+        ] {
+            assert!(is_codegen_builtin(op), "{op} must be a codegen builtin");
+            assert!(!is_arith_op(op), "{op} must NOT be a checked ArithOp");
+        }
+    }
+
+    #[test]
+    fn bitwise_builtin_wrong_arity_rejected_with_unsupported() {
+        let bad_proc = LpvmProc::new(
+            "bad_rotr",
+            vec![TypedReg::new("x_0", PlainType::int())],
+            vec![TypedReg::new("z_0", PlainType::int())],
+            LpvmBody::done(vec![LpvmGoal::PrimOp {
+                op: "rotr_i64".into(),
+                inputs: vec![LpvmVal::reg("x_0")],
+                outputs: vec![TypedReg::new("z_0", PlainType::int())],
+            }]),
+        );
+        let module = LpvmModule {
+            procs: vec![bad_proc],
+        };
+        let diags = validate_module_and_externs(&module, &[]).expect_err("wrong arity rejected");
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].code, E_CODEGEN_UNSUPPORTED);
     }
 }

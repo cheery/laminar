@@ -11,15 +11,19 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use laminar_core::{Diagnostic, LpvmModule, PlainType, Span};
+use laminar_core::{Diagnostic, LpvmModule, PlainType, ProcContracts, Span};
 
+pub mod drivers;
 pub mod emit;
 pub mod harness;
 pub mod mangle;
+pub mod monitor;
 pub mod parallel;
 pub mod prelude;
 pub mod tco;
 pub mod types;
+
+pub use drivers::{emit_c99_driver_header, emit_c99_driver_impl, C99DriverMode};
 
 /// Post-DCE goal coordinate `(proc_name, switch_branch_path, goal_index)`:
 /// - `proc_name`: `LpvmProc::name` in the post-DCE Stage-5 `LpvmModule`.
@@ -263,6 +267,26 @@ pub enum EntryMode {
     },
 }
 
+/// Runtime Layer-2 / Layer-3 FFI contract-monitoring mode for generated ISO C99
+/// foreign call wrappers (`specs/018-bitwise-and-monitored-c99-ffi.md` §2, `OQ-012-3`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum C99FfiMonitorMode {
+    /// Default (`--monitored-ffi` omitted): direct calls to `lam_ext_<slug>` with
+    /// zero wrapper functions, zero snapshot overhead, and zero extra prelude helpers.
+    #[default]
+    Disabled,
+    /// Verified `--monitored-ffi` mode (`laminar emit-c --monitored-ffi`): Stage-4
+    /// `Oct_≠` has statically discharged `.lam` caller `requires`; generated
+    /// `lam_monitored_ext_<slug>` shims enforce Layer-2 linear-capability checks
+    /// (`E-FFI-LINEAR-VIOLATION`) and Layer-3 `ensures` postconditions (`ContractBlame::Host`).
+    EnsuresOnly,
+    /// Full bidirectional boundary monitoring (`CodegenOptions` library / unverified
+    /// embedding): enforces Layer-3 `requires` (`ContractBlame::Caller`) before invoking
+    /// `lam_ext_<slug>`, then Layer-2 linear checks and Layer-3 `ensures`
+    /// (`ContractBlame::Host`) upon return.
+    RequiresAndEnsures,
+}
+
 /// Configuration controlling ISO C99 code generation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodegenOptions {
@@ -278,6 +302,12 @@ pub struct CodegenOptions {
     /// audited when `threads >= 2` (omitted externs default to `thread_safe = false`,
     /// `purity = CExternPurity::EffectRoot`).
     pub extern_parallel_attrs: BTreeMap<String, CExternParallelAttr>,
+    /// Runtime Layer-2 / Layer-3 C99 FFI contract-monitoring mode (`--monitored-ffi`).
+    /// Defaults to `C99FfiMonitorMode::Disabled` (zero overhead).
+    pub monitored_ffi: C99FfiMonitorMode,
+    /// Optional canonical `in_i` / `out_j` relational contracts for non-builtin
+    /// `extern proc`s monitored when `monitored_ffi != C99FfiMonitorMode::Disabled`.
+    pub extern_contracts: BTreeMap<String, ProcContracts>,
 }
 
 impl Default for CodegenOptions {
@@ -288,12 +318,15 @@ impl Default for CodegenOptions {
             threads: DEFAULT_CODEGEN_THREADS,
             slab_pool: false,
             extern_parallel_attrs: BTreeMap::new(),
+            monitored_ffi: C99FfiMonitorMode::Disabled,
+            extern_contracts: BTreeMap::new(),
         }
     }
 }
 
 impl CodegenOptions {
-    /// Creates default single-threaded ISO C99 options (`threads = 1`, `slab_pool = false`).
+    /// Creates default single-threaded ISO C99 options (`threads = 1`, `slab_pool = false`,
+    /// `monitored_ffi = Disabled`).
     pub fn new() -> Self {
         Self::default()
     }
@@ -331,6 +364,18 @@ impl CodegenOptions {
         self.extern_parallel_attrs.insert(name.into(), attr);
         self
     }
+
+    /// Sets the Layer-2 / Layer-3 C99 FFI contract-monitoring mode (`--monitored-ffi`).
+    pub const fn with_monitored_ffi(mut self, mode: C99FfiMonitorMode) -> Self {
+        self.monitored_ffi = mode;
+        self
+    }
+
+    /// Sets canonical `in_i` / `out_j` relational contracts for monitored C99 `extern proc`s.
+    pub fn with_extern_contracts(mut self, contracts: BTreeMap<String, ProcContracts>) -> Self {
+        self.extern_contracts = contracts;
+        self
+    }
 }
 
 /// Lowers a Stage-5 verified `LpvmModule` and its erased `extern` signatures into a
@@ -346,6 +391,9 @@ pub fn emit_c_module(
         all_diags.append(&mut d);
     }
     if let Err(mut d) = harness::validate_entry_mode_with_opts(module, externs, opts) {
+        all_diags.append(&mut d);
+    }
+    if let Err(mut d) = monitor::validate_extern_contracts(externs, opts) {
         all_diags.append(&mut d);
     }
     if !all_diags.is_empty() {
@@ -377,10 +425,16 @@ pub fn emit_c_module(
 
     let mut out = String::with_capacity(8192);
     prelude::emit_prelude_with_options(&mut out, use_pthread, opts.slab_pool);
+    if opts.monitored_ffi != C99FfiMonitorMode::Disabled {
+        monitor::emit_monitored_ffi_runtime(&mut out, use_pthread, opts.slab_pool);
+    }
     type_reg.emit_typedefs(&mut out);
     type_reg.emit_mark_helpers(&mut out);
     if use_pthread {
         type_reg.emit_remap_id_helpers(&mut out);
+    }
+    if opts.monitored_ffi != C99FfiMonitorMode::Disabled {
+        monitor::emit_monitored_type_helpers(&type_reg, &mut out);
     }
 
     match &opts.entry_mode {
@@ -395,6 +449,9 @@ pub fn emit_c_module(
 
     bytes_pool.emit_decls(&mut out);
     emit::emit_extern_prototypes(externs, &mut out);
+    if opts.monitored_ffi != C99FfiMonitorMode::Disabled {
+        monitor::emit_monitored_extern_wrappers(externs, opts, use_pthread, &mut out);
+    }
     emit::emit_proc_decls(module, &mut out);
 
     // `Parallel-OverflowSafe-Reset` soundness (`specs/017` §1.2):
@@ -405,11 +462,12 @@ pub fn emit_c_module(
     } else {
         &opts.overflow_safe
     };
-    emit::emit_proc_defs(
+    emit::emit_proc_defs_with_monitor(
         module,
         externs,
         effective_overflow_safe,
         &bytes_pool,
+        opts.monitored_ffi,
         &mut out,
     );
     harness::emit_entry_harness_with_options(module, opts, &bytes_pool, &mut out);
@@ -428,11 +486,13 @@ pub fn emit_c99_module(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use laminar_core::ProcContracts;
 
     use super::{
-        CExternParallelAttr, CExternPurity, CParallelReactionSpec, CParallelReactorPlan,
-        CodegenOptions, EntryMode, DEFAULT_CODEGEN_THREADS,
+        C99FfiMonitorMode, CExternParallelAttr, CExternPurity, CParallelReactionSpec,
+        CParallelReactorPlan, CodegenOptions, EntryMode, DEFAULT_CODEGEN_THREADS,
     };
 
     #[test]
@@ -442,11 +502,17 @@ mod tests {
         assert_eq!(def.threads, 1);
         assert!(!def.slab_pool);
         assert!(def.extern_parallel_attrs.is_empty());
+        assert_eq!(def.monitored_ffi, C99FfiMonitorMode::Disabled);
+        assert!(def.extern_contracts.is_empty());
         assert_eq!(def.entry_mode, EntryMode::Library);
 
+        let mut contracts = BTreeMap::new();
+        contracts.insert("read_u16_be".to_string(), ProcContracts::default());
         let custom = CodegenOptions::new()
             .with_threads(4)
             .with_slab_pool(true)
+            .with_monitored_ffi(C99FfiMonitorMode::RequiresAndEnsures)
+            .with_extern_contracts(contracts.clone())
             .with_extern_parallel_attr(
                 "crc32",
                 CExternParallelAttr {
@@ -456,6 +522,8 @@ mod tests {
             );
         assert_eq!(custom.threads, 4);
         assert!(custom.slab_pool);
+        assert_eq!(custom.monitored_ffi, C99FfiMonitorMode::RequiresAndEnsures);
+        assert_eq!(custom.extern_contracts, contracts);
         assert_eq!(
             custom.extern_parallel_attrs.get("crc32"),
             Some(&CExternParallelAttr {

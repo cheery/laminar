@@ -20,14 +20,6 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 - **postcondition**: `crates/laminar-syntax/` lexes, parses, links across modules, linearity-checks, and monomorphizes parametric `struct`/`enum` declarations and instantiations (including exhaustive `match`, `!`-peeling, and infinite-instantiation/arity `E-ADT-*` diagnostics) directly onto existing `Tensor`/`Sum` IR per `C-050`, passing all `C-050` `POS`/`NEG` unit and integration tests with zero kernel edits and zero clippy warnings.
 - **verify**: `cargo test --offline -p laminar-syntax`
 
-### C-052: Fix `OQ-015-5` (`BUG-012`), implement pure bitwise/shift/rotate builtins, and add OS `HostRegistry` drivers
-- **depends_on**: `C-049`, `C-050`
-- **owns**: `BUGS.md`, `crates/laminar-lpvm/`, `crates/laminar-verify/`, `crates/laminar-pipeline/`
-- **effort**: `standard`
-- **because**: Owned `match` arms discarding an unused unrestricted payload of a linear enum currently fail Stage-5 linearity due to `crates/laminar-verify/src/dce.rs:1435` (`OQ-015-5`), cryptographic/protocol workloads need pure bitwise/shift/rotate `i64` builtins (`OQ-016-1`), and systems reactors need reusable `#![forbid(unsafe_code)]` pure-`std` clock, timer, and loopback-socket `HostRegistry` drivers per `C-049` and `C-050`.
-- **postcondition**: `BUG-012` is registered in `BUGS.md` before fixing (`DEC-005`) and closed with a regression test proving linear-sum `UnpackInl`/`UnpackInr` preservation in `crates/laminar-verify/src/dce.rs`; pure bitwise/shift/rotate `i64` builtins (`OQ-016-1`, `E-FFI-BUILTIN-SHADOW`, `Oct_≠` singleton folding + `[MIN_I64, MAX_I64]` `--strict-i64` safety) and reusable pure-`std` monotonic clock, timer, and loopback-socket `HostRegistry` drivers pass all `C-049`/`C-050` unit and pipeline tests with zero clippy warnings.
-- **verify**: `cargo test --offline -p laminar-lpvm && cargo test --offline -p laminar-verify && cargo test --offline -p laminar-pipeline`
-
 ### C-053: Implement C99 `pthread` parallel reactor worker pool and deterministic slab free-list recycling
 - **depends_on**: `C-048`
 - **owns**: `crates/laminar-codegen/`
@@ -54,6 +46,7 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Done
 
+- `C-052`: Fix `BUG-012` (`OQ-015-5` linear-sum `DCE-LinSumUnpack` preservation in `crates/laminar-verify/src/dce.rs`), implement 6 pure bitwise/shift/rotate `i64` builtins (`bitand_i64`, `bitor_i64`, `bitxor_i64`, `shl_i64`, `lshr_i64`, `rotr_i64`, `Oct_≠` folding, `--strict-i64` safe, `E-FFI-BUILTIN-SHADOW`), and add `#![forbid(unsafe_code)]` pure-`std` `ClockDriver`/`TimerDriver`/`LoopbackSocketDriver` OS host drivers (`23/23` lpvm + `46/46` verify + `32/32` pipeline tests, `2026-12-07`).
 - `C-049`: Specify pure UB-free bitwise/shift/rotate `i64` builtins (`shift & 63`, `Oct_≠` folding, `--strict-i64` safe), optional Layer-2/Layer-3 `lam_monitored_ext_*` C99 contract wrappers (`--monitored-ffi`, portable `lam_i65_t` math), and pure-`std` Rust/C99 clock/timer/loopback-socket host drivers in `specs/018-bitwise-and-monitored-c99-ffi.md` (`2026-12-07`).
 - `C-050`: Specify Stage-1 monomorphized generic `struct`/`enum` ADTs (`O(n)` syntax, compositional `!`-peeling, `G_adt` acyclicity + `MonoKey` zero-kernel-growth lowering, 4 new `E-ADT-*` codes) and Stage-4 linear-sum `DCE-LinSumUnpack` preservation (`BUG-012`) in `specs/019-generic-adts.md` (`2026-12-07`).
 - `C-048`: Specify POSIX/C99 `pthread` parallel reactor worker pool over stratified 64-bit `γ_N` chain masks (`emit-c --threads <N>`, thread-local frozen slab splicing, lowest-`topo_rank` fault selection) and opt-in deterministic fixed-size slab free-list recycling (`--slab-pool`) in `specs/017-c99-parallel-and-slab-pools.md` (`2026-12-07`).

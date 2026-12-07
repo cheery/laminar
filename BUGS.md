@@ -15,6 +15,14 @@ Required template for each fault under `## Faults`:
 
 ## Faults
 
+### BUG-012: Stage-4 DCE drops `UnpackInl`/`UnpackInr` on linear sums when the unpacked payload is dead and unrestricted (`OQ-015-5`)
+
+- **status**: fixed
+- **symptom**: Owned `match` / `case` arms on a linear sum `A ⊕ B` (such as `Result(Buf, Int)` / `Buf ⊕ Int` matching `Result::Err(_) => 0`) that discard an unused unrestricted payload register fail Stage-5 translation validation (`verify_module`, `TV-4`) with spurious `E-LPVM-LINEAR-DROP` after Stage-4 `verify_and_optimize`.
+- **repro**: `cargo test --offline -p laminar-verify`
+- **root_cause**: `rewrite_body_backward` (`crates/laminar-verify/src/dce.rs`) retained `LpvmGoal::UnpackInl`/`UnpackInr` only when `out` was `None` or `live.contains(&o.name) || o.ty.is_linear()`, and Phase 2A `SpecializationPlan::propagate_in_body` fell through to `sim_body_needed`, ignoring whether `sum_in` itself had a linear `PlainType` (`(A ⊕ B).is_linear()` depends on both arms); deleting `unpack_inr(r_1 ; err_0 : Int)` left linear `r_1 : Buf ⊕ Int` with 0 consumers on that branch (`TV-4`). Fixed by collecting per-procedure `reg_types` (`collect_reg_types`) and enforcing `DCE-LinSumUnpack` (`keep_lin_sum_unpack`) uniformly across both Phase 2A (`propagate_in_body`) and Phase 2B (`rewrite_body_backward`), retaining `UnpackInl`/`UnpackInr` whenever `sum_in` is linear while continuing to eliminate dead unpacks on unrestricted sums.
+- **regression_test**: `crates/laminar-verify/src/lib.rs`
+
 ### BUG-011: `OctDomain::tight_close_dbm` panics with `i128` addition overflow on negative cycles in large octagons
 
 - **status**: fixed

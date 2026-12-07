@@ -433,7 +433,17 @@ impl PrimRegistry {
             ensures: vec![],
             effect_class: PrimEffectClass::Pure,
         });
-        for wrap_op in ["wrapping_add_i64", "wrapping_sub_i64", "wrapping_mul_i64"] {
+        for wrap_op in [
+            "wrapping_add_i64",
+            "wrapping_sub_i64",
+            "wrapping_mul_i64",
+            "bitand_i64",
+            "bitor_i64",
+            "bitxor_i64",
+            "shl_i64",
+            "lshr_i64",
+            "rotr_i64",
+        ] {
             self.register(PrimSpec {
                 name: wrap_op.into(),
                 inputs: vec!["x_0".into(), "y_0".into()],
@@ -2982,6 +2992,106 @@ impl ProcVerifyWalker<'_, '_> {
                 }
                 return;
             }
+            "bitand_i64" | "bitor_i64" | "bitxor_i64" | "shl_i64" | "lshr_i64" | "rotr_i64"
+                if inputs.len() == 2 && outputs.len() == 1 =>
+            {
+                let z = &outputs[0].name;
+                psi.add_var_ge(z, MIN_I64);
+                psi.add_var_le(z, MAX_I64);
+                let sx = self.singleton_val(&inputs[0], psi);
+                let sy = self.singleton_val(&inputs[1], psi);
+                if let (Some(a), Some(b)) = (sx, sy) {
+                    if (MIN_I64..=MAX_I64).contains(&a) && (MIN_I64..=MAX_I64).contains(&b) {
+                        let lhs = a as i64;
+                        let rhs = b as i64;
+                        let shift = ((rhs as u64) & 63) as u32;
+                        let res = match op {
+                            "bitand_i64" => lhs & rhs,
+                            "bitor_i64" => lhs | rhs,
+                            "bitxor_i64" => lhs ^ rhs,
+                            "shl_i64" => ((lhs as u64) << shift) as i64,
+                            "lshr_i64" => ((lhs as u64) >> shift) as i64,
+                            "rotr_i64" => (lhs as u64).rotate_right(shift) as i64,
+                            _ => unreachable!(),
+                        };
+                        psi.add_var_eq(z, i128::from(res));
+                        return;
+                    }
+                }
+                let same_reg = match (&inputs[0], &inputs[1]) {
+                    (LpvmVal::Reg(r1), LpvmVal::Reg(r2)) if r1 == r2 => Some(r1),
+                    _ => None,
+                };
+                match op {
+                    "bitand_i64" => {
+                        if sx == Some(0) || sy == Some(0) {
+                            psi.add_var_eq(z, 0);
+                        } else if let Some(r) = same_reg {
+                            psi.add_diff_eq(z, r, 0);
+                        }
+                        if let Some(m) = sx {
+                            if (0..=MAX_I64).contains(&m) {
+                                psi.add_var_ge(z, 0);
+                                psi.add_var_le(z, m);
+                            }
+                        }
+                        if let Some(m) = sy {
+                            if (0..=MAX_I64).contains(&m) {
+                                psi.add_var_ge(z, 0);
+                                psi.add_var_le(z, m);
+                            }
+                        }
+                    }
+                    "bitor_i64" => {
+                        if sx == Some(-1) || sy == Some(-1) {
+                            psi.add_var_eq(z, -1);
+                        } else if let Some(r) = same_reg {
+                            psi.add_diff_eq(z, r, 0);
+                        } else if sx == Some(0) {
+                            if let LpvmVal::Reg(r) = &inputs[1] {
+                                psi.add_diff_eq(z, r, 0);
+                            }
+                        } else if sy == Some(0) {
+                            if let LpvmVal::Reg(r) = &inputs[0] {
+                                psi.add_diff_eq(z, r, 0);
+                            }
+                        }
+                    }
+                    "bitxor_i64" => {
+                        if same_reg.is_some() {
+                            psi.add_var_eq(z, 0);
+                        } else if sx == Some(0) {
+                            if let LpvmVal::Reg(r) = &inputs[1] {
+                                psi.add_diff_eq(z, r, 0);
+                            }
+                        } else if sy == Some(0) {
+                            if let LpvmVal::Reg(r) = &inputs[0] {
+                                psi.add_diff_eq(z, r, 0);
+                            }
+                        }
+                    }
+                    "shl_i64" | "lshr_i64" | "rotr_i64" => {
+                        if sx == Some(0) {
+                            psi.add_var_eq(z, 0);
+                        } else if let Some(b) = sy {
+                            if (MIN_I64..=MAX_I64).contains(&b) {
+                                let k = ((b as i64) as u64) & 63;
+                                if k == 0 {
+                                    if let LpvmVal::Reg(r) = &inputs[0] {
+                                        psi.add_diff_eq(z, r, 0);
+                                    }
+                                } else if op == "lshr_i64" {
+                                    let hi = i128::from((u64::MAX >> k) as i64);
+                                    psi.add_var_ge(z, 0);
+                                    psi.add_var_le(z, hi);
+                                }
+                            }
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                return;
+            }
             "_id_Int" | "_id_Bool" if inputs.len() == 1 && outputs.len() == 1 => {
                 let dst = &outputs[0].name;
                 match &inputs[0] {
@@ -4690,7 +4800,8 @@ fn collect_body_measure_uses(body: &LpvmBody, set: &mut BTreeSet<String>) {
                     "const_int" | "const_bool" | "const_bytes" | "copy_int" | "copy_bool"
                     | "mov" | "add_int" | "sub_int" | "mul_int" | "neg_int" | "div_int"
                     | "mod_int" | "wrapping_add_i64" | "wrapping_sub_i64" | "wrapping_mul_i64"
-                    | "alloc_buf" | "close_handle" | "touch_handle" => {}
+                    | "bitand_i64" | "bitor_i64" | "bitxor_i64" | "shl_i64" | "lshr_i64"
+                    | "rotr_i64" | "alloc_buf" | "close_handle" | "touch_handle" => {}
                     _ if !inputs.is_empty() => {
                         // Calls to procedures may inspect `len` or `depth` on resource arguments.
                         for inp in inputs {

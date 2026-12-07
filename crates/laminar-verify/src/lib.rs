@@ -5364,4 +5364,937 @@ mod tests {
         assert_eq!(sat.var_bounds("nz"), (Some(1), Some(1)));
         assert!(sat.diseqs().is_empty());
     }
+
+    #[test]
+    fn bug_012_dce_lin_sum_unpack_preserves_linear_sums_and_eliminates_unrestricted_sums() {
+        let sp = |file: &str, line: u32| Span::point(file, line, 1);
+        let reg = |name: &str, ty: PlainType| TypedReg::new(name, ty);
+        let int_ty = PlainType::int();
+        let buf_ty = PlainType::resource("Buf");
+        let lin_sum_ty = PlainType::sum(buf_ty.clone(), int_ty.clone());
+        let rev_lin_sum_ty = PlainType::sum(int_ty.clone(), buf_ty.clone());
+        let nested_lin_sum_ty = PlainType::sum(PlainType::unit(), lin_sum_ty.clone());
+        let unres_sum_ty = PlainType::sum(PlainType::unit(), int_ty.clone());
+        let unres_int_sum_ty = PlainType::sum(int_ty.clone(), int_ty.clone());
+
+        let count_unpack_inr = |body: &LpvmBody| -> usize {
+            fn walk(b: &LpvmBody) -> usize {
+                let here = b
+                    .goals
+                    .iter()
+                    .filter(|g| matches!(g, LpvmGoal::UnpackInr { .. }))
+                    .count();
+                match &b.end {
+                    LpvmEnd::Done => here,
+                    LpvmEnd::SwitchCmp {
+                        on_true, on_false, ..
+                    } => here + walk(on_true) + walk(on_false),
+                }
+            }
+            walk(body)
+        };
+        let count_unpack_inl = |body: &LpvmBody| -> usize {
+            fn walk(b: &LpvmBody) -> usize {
+                let here = b
+                    .goals
+                    .iter()
+                    .filter(|g| matches!(g, LpvmGoal::UnpackInl { .. }))
+                    .count();
+                match &b.end {
+                    LpvmEnd::Done => here,
+                    LpvmEnd::SwitchCmp {
+                        on_true, on_false, ..
+                    } => here + walk(on_true) + walk(on_false),
+                }
+            }
+            walk(body)
+        };
+
+        // 1. Linear sum `Buf ⊕ Int` discarding dead unrestricted `err_0 : Int` on `on_false`,
+        //    plus a non-root helper exercising Phase-2A `propagate_in_body` alignment,
+        //    plus symmetric `Int ⊕ Buf` discarding dead unrestricted `code_0 : Int` on `on_true`,
+        //    plus 3-variant nested linear sum `1 ⊕ (Buf ⊕ Int)`.
+        let module = LpvmModule {
+            procs: vec![
+            LpvmProc {
+                name: "unwrap_or_zero_helper".into(),
+                span: sp("bug012.lam", 1),
+                contracts: ProcContracts::default(),
+                inputs: vec![reg("r_0", lin_sum_ty.clone())],
+                outputs: vec![reg("out_0", int_ty.clone())],
+                body: LpvmBody {
+                    goals: vec![LpvmGoal::InspectTag {
+                        sum_in: "r_0".into(),
+                        tag_out: reg("tag_0", int_ty.clone()),
+                        sum_out: reg("r_1", lin_sum_ty.clone()),
+                    }],
+                    end: LpvmEnd::SwitchCmp {
+                        op: CmpOp::Eq,
+                        lhs: LpvmVal::Reg("tag_0".into()),
+                        rhs: LpvmVal::IntLit(0),
+                        on_true: Box::new(LpvmBody {
+                            goals: vec![
+                                LpvmGoal::UnpackInl {
+                                    sum_in: "r_1".into(),
+                                    out: Some(reg("b_0", buf_ty.clone())),
+                                },
+                                LpvmGoal::PrimOp {
+                                    op: "checksum_and_free".into(),
+                                    inputs: vec![LpvmVal::Reg("b_0".into())],
+                                    outputs: vec![reg("out_0", int_ty.clone())],
+                                },
+                            ],
+                            end: LpvmEnd::Done,
+                        }),
+                        on_false: Box::new(LpvmBody {
+                            goals: vec![
+                                LpvmGoal::UnpackInr {
+                                    sum_in: "r_1".into(),
+                                    out: Some(reg("err_0", int_ty.clone())),
+                                },
+                                LpvmGoal::PrimOp {
+                                    op: "const_int".into(),
+                                    inputs: vec![LpvmVal::IntLit(0)],
+                                    outputs: vec![reg("out_0", int_ty.clone())],
+                                },
+                            ],
+                            end: LpvmEnd::Done,
+                        }),
+                    },
+                },
+            },
+            LpvmProc {
+                name: "unwrap_or_zero_root".into(),
+                span: sp("bug012.lam", 15),
+                contracts: ProcContracts::default(),
+                inputs: vec![reg("r_0", lin_sum_ty.clone())],
+                outputs: vec![reg("out_0", int_ty.clone())],
+                body: LpvmBody {
+                    goals: vec![LpvmGoal::Call {
+                        callee: "unwrap_or_zero_helper".into(),
+                        inputs: vec![LpvmVal::Reg("r_0".into())],
+                        outputs: vec![reg("out_0", int_ty.clone())],
+                    }],
+                    end: LpvmEnd::Done,
+                },
+            },
+            LpvmProc {
+                name: "discard_left_int_linear_sum".into(),
+                span: sp("bug012.lam", 25),
+                contracts: ProcContracts::default(),
+                inputs: vec![reg("s_0", rev_lin_sum_ty.clone())],
+                outputs: vec![reg("out_0", int_ty.clone())],
+                body: LpvmBody {
+                    goals: vec![LpvmGoal::InspectTag {
+                        sum_in: "s_0".into(),
+                        tag_out: reg("tag_0", int_ty.clone()),
+                        sum_out: reg("s_1", rev_lin_sum_ty.clone()),
+                    }],
+                    end: LpvmEnd::SwitchCmp {
+                        op: CmpOp::Eq,
+                        lhs: LpvmVal::Reg("tag_0".into()),
+                        rhs: LpvmVal::IntLit(0),
+                        on_true: Box::new(LpvmBody {
+                            goals: vec![
+                                LpvmGoal::UnpackInl {
+                                    sum_in: "s_1".into(),
+                                    out: Some(reg("code_0", int_ty.clone())),
+                                },
+                                LpvmGoal::PrimOp {
+                                    op: "const_int".into(),
+                                    inputs: vec![LpvmVal::IntLit(7)],
+                                    outputs: vec![reg("out_0", int_ty.clone())],
+                                },
+                            ],
+                            end: LpvmEnd::Done,
+                        }),
+                        on_false: Box::new(LpvmBody {
+                            goals: vec![
+                                LpvmGoal::UnpackInr {
+                                    sum_in: "s_1".into(),
+                                    out: Some(reg("b_0", buf_ty.clone())),
+                                },
+                                LpvmGoal::PrimOp {
+                                    op: "checksum_and_free".into(),
+                                    inputs: vec![LpvmVal::Reg("b_0".into())],
+                                    outputs: vec![reg("out_0", int_ty.clone())],
+                                },
+                            ],
+                            end: LpvmEnd::Done,
+                        }),
+                    },
+                },
+            },
+            LpvmProc {
+                name: "nested_three_variant_linear_enum".into(),
+                span: sp("bug012.lam", 40),
+                contracts: ProcContracts::default(),
+                inputs: vec![reg("m_0", nested_lin_sum_ty.clone())],
+                outputs: vec![reg("out_0", int_ty.clone())],
+                body: LpvmBody {
+                    goals: vec![LpvmGoal::InspectTag {
+                        sum_in: "m_0".into(),
+                        tag_out: reg("t_outer", int_ty.clone()),
+                        sum_out: reg("m_1", nested_lin_sum_ty.clone()),
+                    }],
+                    end: LpvmEnd::SwitchCmp {
+                        op: CmpOp::Eq,
+                        lhs: LpvmVal::Reg("t_outer".into()),
+                        rhs: LpvmVal::IntLit(0),
+                        on_true: Box::new(LpvmBody {
+                            goals: vec![
+                                LpvmGoal::UnpackInl {
+                                    sum_in: "m_1".into(),
+                                    out: None,
+                                },
+                                LpvmGoal::PrimOp {
+                                    op: "const_int".into(),
+                                    inputs: vec![LpvmVal::IntLit(1)],
+                                    outputs: vec![reg("out_0", int_ty.clone())],
+                                },
+                            ],
+                            end: LpvmEnd::Done,
+                        }),
+                        on_false: Box::new(LpvmBody {
+                            goals: vec![
+                                LpvmGoal::UnpackInr {
+                                    sum_in: "m_1".into(),
+                                    out: Some(reg("inner_0", lin_sum_ty.clone())),
+                                },
+                                LpvmGoal::InspectTag {
+                                    sum_in: "inner_0".into(),
+                                    tag_out: reg("t_inner", int_ty.clone()),
+                                    sum_out: reg("inner_1", lin_sum_ty.clone()),
+                                },
+                            ],
+                            end: LpvmEnd::SwitchCmp {
+                                op: CmpOp::Eq,
+                                lhs: LpvmVal::Reg("t_inner".into()),
+                                rhs: LpvmVal::IntLit(0),
+                                on_true: Box::new(LpvmBody {
+                                    goals: vec![
+                                        LpvmGoal::UnpackInl {
+                                            sum_in: "inner_1".into(),
+                                            out: Some(reg("b_0", buf_ty.clone())),
+                                        },
+                                        LpvmGoal::PrimOp {
+                                            op: "checksum_and_free".into(),
+                                            inputs: vec![LpvmVal::Reg("b_0".into())],
+                                            outputs: vec![reg("out_0", int_ty.clone())],
+                                        },
+                                    ],
+                                    end: LpvmEnd::Done,
+                                }),
+                                on_false: Box::new(LpvmBody {
+                                    goals: vec![
+                                        LpvmGoal::UnpackInr {
+                                            sum_in: "inner_1".into(),
+                                            out: Some(reg("dead_err", int_ty.clone())),
+                                        },
+                                        LpvmGoal::PrimOp {
+                                            op: "const_int".into(),
+                                            inputs: vec![LpvmVal::IntLit(2)],
+                                            outputs: vec![reg("out_0", int_ty.clone())],
+                                        },
+                                    ],
+                                    end: LpvmEnd::Done,
+                                }),
+                            },
+                        }),
+                    },
+                },
+            },
+            // Unrestricted sums whose dead unpacks MUST still be eliminated cleanly by DCE!
+            LpvmProc {
+                name: "dead_unrestricted_unit_sum".into(),
+                span: sp("bug012.lam", 70),
+                contracts: ProcContracts::default(),
+                inputs: vec![reg("u_0", unres_sum_ty.clone())],
+                outputs: vec![reg("out_0", int_ty.clone())],
+                body: LpvmBody {
+                    goals: vec![LpvmGoal::InspectTag {
+                        sum_in: "u_0".into(),
+                        tag_out: reg("tag_0", int_ty.clone()),
+                        sum_out: reg("u_1", unres_sum_ty.clone()),
+                    }],
+                    end: LpvmEnd::SwitchCmp {
+                        op: CmpOp::Eq,
+                        lhs: LpvmVal::Reg("tag_0".into()),
+                        rhs: LpvmVal::IntLit(0),
+                        on_true: Box::new(LpvmBody {
+                            goals: vec![
+                                LpvmGoal::UnpackInl {
+                                    sum_in: "u_1".into(),
+                                    out: None,
+                                },
+                                LpvmGoal::PrimOp {
+                                    op: "const_int".into(),
+                                    inputs: vec![LpvmVal::IntLit(99)],
+                                    outputs: vec![reg("out_0", int_ty.clone())],
+                                },
+                            ],
+                            end: LpvmEnd::Done,
+                        }),
+                        on_false: Box::new(LpvmBody {
+                            goals: vec![
+                                LpvmGoal::UnpackInr {
+                                    sum_in: "u_1".into(),
+                                    out: Some(reg("dead_v", int_ty.clone())),
+                                },
+                                LpvmGoal::PrimOp {
+                                    op: "const_int".into(),
+                                    inputs: vec![LpvmVal::IntLit(99)],
+                                    outputs: vec![reg("out_0", int_ty.clone())],
+                                },
+                            ],
+                            end: LpvmEnd::Done,
+                        }),
+                    },
+                },
+            },
+            LpvmProc {
+                name: "dead_unrestricted_int_sum".into(),
+                span: sp("bug012.lam", 85),
+                contracts: ProcContracts::default(),
+                inputs: vec![reg("u_0", unres_int_sum_ty.clone())],
+                outputs: vec![reg("out_0", int_ty.clone())],
+                body: LpvmBody {
+                    goals: vec![LpvmGoal::InspectTag {
+                        sum_in: "u_0".into(),
+                        tag_out: reg("tag_0", int_ty.clone()),
+                        sum_out: reg("u_1", unres_int_sum_ty.clone()),
+                    }],
+                    end: LpvmEnd::SwitchCmp {
+                        op: CmpOp::Eq,
+                        lhs: LpvmVal::Reg("tag_0".into()),
+                        rhs: LpvmVal::IntLit(0),
+                        on_true: Box::new(LpvmBody {
+                            goals: vec![
+                                LpvmGoal::UnpackInl {
+                                    sum_in: "u_1".into(),
+                                    out: Some(reg("dead_l", int_ty.clone())),
+                                },
+                                LpvmGoal::PrimOp {
+                                    op: "const_int".into(),
+                                    inputs: vec![LpvmVal::IntLit(5)],
+                                    outputs: vec![reg("out_0", int_ty.clone())],
+                                },
+                            ],
+                            end: LpvmEnd::Done,
+                        }),
+                        on_false: Box::new(LpvmBody {
+                            goals: vec![
+                                LpvmGoal::UnpackInr {
+                                    sum_in: "u_1".into(),
+                                    out: Some(reg("dead_r", int_ty.clone())),
+                                },
+                                LpvmGoal::PrimOp {
+                                    op: "const_int".into(),
+                                    inputs: vec![LpvmVal::IntLit(6)],
+                                    outputs: vec![reg("out_0", int_ty.clone())],
+                                },
+                            ],
+                            end: LpvmEnd::Done,
+                        }),
+                    },
+                },
+            },
+        ]};
+
+        let opt_mod = verify_and_optimize(
+            &module,
+            &[
+                "unwrap_or_zero_root",
+                "discard_left_int_linear_sum",
+                "nested_three_variant_linear_enum",
+                "dead_unrestricted_unit_sum",
+                "dead_unrestricted_int_sum",
+            ],
+        )
+        .expect("BUG-012 linear-sum DCE module must verify and optimize");
+
+        let helper = opt_mod
+            .procs
+            .iter()
+            .find(|p| p.name == "unwrap_or_zero_helper")
+            .expect("unwrap_or_zero_helper must survive Phase-2A/2B");
+        assert_eq!(
+            count_unpack_inr(&helper.body),
+            1,
+            "DCE-LinSumUnpack must retain dead unrestricted UnpackInr on linear Buf ⊕ Int"
+        );
+        assert_eq!(count_unpack_inl(&helper.body), 1);
+
+        let rev = opt_mod
+            .procs
+            .iter()
+            .find(|p| p.name == "discard_left_int_linear_sum")
+            .expect("discard_left_int_linear_sum");
+        assert_eq!(
+            count_unpack_inl(&rev.body),
+            1,
+            "DCE-LinSumUnpack must retain dead unrestricted UnpackInl on linear Int ⊕ Buf"
+        );
+
+        let nested = opt_mod
+            .procs
+            .iter()
+            .find(|p| p.name == "nested_three_variant_linear_enum")
+            .expect("nested_three_variant_linear_enum");
+        assert_eq!(count_unpack_inl(&nested.body), 2);
+        assert_eq!(count_unpack_inr(&nested.body), 2);
+
+        // Unrestricted sums must still eliminate dead unpacks cleanly.
+        let unres_unit = opt_mod
+            .procs
+            .iter()
+            .find(|p| p.name == "dead_unrestricted_unit_sum")
+            .expect("dead_unrestricted_unit_sum");
+        assert_eq!(
+            count_unpack_inl(&unres_unit.body),
+            0,
+            "dead UnpackInl on unrestricted 1 ⊕ Int must be eliminated"
+        );
+        assert_eq!(
+            count_unpack_inr(&unres_unit.body),
+            0,
+            "dead UnpackInr on unrestricted 1 ⊕ Int must be eliminated"
+        );
+        let unres_int = opt_mod
+            .procs
+            .iter()
+            .find(|p| p.name == "dead_unrestricted_int_sum")
+            .expect("dead_unrestricted_int_sum");
+        assert_eq!(count_unpack_inl(&unres_int.body), 0);
+        assert_eq!(count_unpack_inr(&unres_int.body), 0);
+    }
+
+    #[test]
+    fn spec018_bitwise_i64_strict_mode_folding_bounds_dce_and_soundness() {
+        let sp = |file: &str, line: u32| Span::point(file, line, 1);
+        let reg = |name: &str, ty: PlainType| TypedReg::new(name, ty);
+        let int_ty = PlainType::int();
+        let bytes_ty = PlainType::shared(PlainType::resource("Bytes"));
+        let ops = [
+            "bitand_i64",
+            "bitor_i64",
+            "bitxor_i64",
+            "shl_i64",
+            "lshr_i64",
+            "rotr_i64",
+        ];
+
+        // 1. PrimRegistry registers all 6 ops as Pure with empty requires and [MIN_I64, MAX_I64] ensures.
+        let prims = PrimRegistry::with_builtins();
+        for op in ops {
+            let spec = prims
+                .get(op)
+                .unwrap_or_else(|| panic!("{op} must be registered in PrimRegistry"));
+            assert_eq!(spec.effect_class, PrimEffectClass::Pure);
+            assert!(spec.requires.is_empty());
+            assert_eq!(spec.ensures.len(), 2);
+        }
+
+        // 2. POS-01: ARX mixer, non-negative bitand mask bounds, positive lshr bounds,
+        //    singleton folding, algebraic identities, and dead pure bitwise DCE under StrictI64.
+        let pos_mod = LpvmModule {
+            procs: vec![
+            LpvmProc {
+                name: "arx_round".into(),
+                span: sp("spec018_pos.lam", 1),
+                contracts: ProcContracts {
+                    requires: vec![],
+                    ensures: vec![
+                        atom(CmpOp::Le, cst(i64::MIN), var("out_0")),
+                        atom(CmpOp::Le, var("out_0"), cst(i64::MAX)),
+                    ],
+                    decreases: None,
+                },
+                inputs: vec![
+                    reg("v0_0", int_ty.clone()),
+                    reg("v1_0", int_ty.clone()),
+                    reg("key_0", int_ty.clone()),
+                ],
+                outputs: vec![reg("out_0", int_ty.clone())],
+                body: LpvmBody {
+                    goals: vec![
+                        LpvmGoal::Call {
+                            callee: "wrapping_add_i64".into(),
+                            inputs: vec![LpvmVal::Reg("v0_0".into()), LpvmVal::Reg("v1_0".into())],
+                            outputs: vec![reg("s0_0", int_ty.clone())],
+                        },
+                        LpvmGoal::Call {
+                            callee: "rotr_i64".into(),
+                            inputs: vec![LpvmVal::Reg("v1_0".into()), LpvmVal::IntLit(51)],
+                            outputs: vec![reg("r1_0", int_ty.clone())],
+                        },
+                        LpvmGoal::PrimOp {
+                            op: "bitxor_i64".into(),
+                            inputs: vec![LpvmVal::Reg("r1_0".into()), LpvmVal::Reg("s0_0".into())],
+                            outputs: vec![reg("x1_0", int_ty.clone())],
+                        },
+                        LpvmGoal::Call {
+                            callee: "shl_i64".into(),
+                            inputs: vec![LpvmVal::Reg("x1_0".into()), LpvmVal::IntLit(3)],
+                            outputs: vec![reg("hi_0", int_ty.clone())],
+                        },
+                        LpvmGoal::PrimOp {
+                            op: "lshr_i64".into(),
+                            inputs: vec![LpvmVal::Reg("key_0".into()), LpvmVal::IntLit(5)],
+                            outputs: vec![reg("lo_0", int_ty.clone())],
+                        },
+                        // Dead pure bitwise op — must be erased by DCE.
+                        LpvmGoal::PrimOp {
+                            op: "bitand_i64".into(),
+                            inputs: vec![LpvmVal::Reg("v0_0".into()), LpvmVal::IntLit(15)],
+                            outputs: vec![reg("dead_mask", int_ty.clone())],
+                        },
+                        LpvmGoal::PrimOp {
+                            op: "bitxor_i64".into(),
+                            inputs: vec![LpvmVal::Reg("s0_0".into()), LpvmVal::Reg("hi_0".into())],
+                            outputs: vec![reg("t0_0", int_ty.clone())],
+                        },
+                        LpvmGoal::Call {
+                            callee: "bitor_i64".into(),
+                            inputs: vec![LpvmVal::Reg("t0_0".into()), LpvmVal::Reg("lo_0".into())],
+                            outputs: vec![reg("out_0", int_ty.clone())],
+                        },
+                    ],
+                    end: LpvmEnd::Done,
+                },
+            },
+            LpvmProc {
+                name: "mask_and_shift_bounds".into(),
+                span: sp("spec018_pos.lam", 25),
+                contracts: ProcContracts {
+                    requires: vec![],
+                    ensures: vec![
+                        atom(CmpOp::Le, cst(0), var("out_0")),
+                        atom(CmpOp::Le, var("out_0"), cst(255)),
+                    ],
+                    decreases: None,
+                },
+                inputs: vec![reg("word_0", int_ty.clone())],
+                outputs: vec![reg("out_0", int_ty.clone())],
+                body: LpvmBody {
+                    goals: vec![
+                        LpvmGoal::Call {
+                            callee: "bitand_i64".into(),
+                            inputs: vec![LpvmVal::Reg("word_0".into()), LpvmVal::IntLit(255)],
+                            outputs: vec![reg("lo_r", int_ty.clone())],
+                        },
+                        LpvmGoal::AssertCmp {
+                            op: CmpOp::Le,
+                            lhs: LpvmVal::IntLit(0),
+                            rhs: LpvmVal::Reg("lo_r".into()),
+                        },
+                        LpvmGoal::AssertCmp {
+                            op: CmpOp::Le,
+                            lhs: LpvmVal::Reg("lo_r".into()),
+                            rhs: LpvmVal::IntLit(255),
+                        },
+                        LpvmGoal::PrimOp {
+                            op: "bitand_i64".into(),
+                            inputs: vec![LpvmVal::IntLit(255), LpvmVal::Reg("word_0".into())],
+                            outputs: vec![reg("lo_l", int_ty.clone())],
+                        },
+                        LpvmGoal::AssertCmp {
+                            op: CmpOp::Le,
+                            lhs: LpvmVal::IntLit(0),
+                            rhs: LpvmVal::Reg("lo_l".into()),
+                        },
+                        LpvmGoal::AssertCmp {
+                            op: CmpOp::Le,
+                            lhs: LpvmVal::Reg("lo_l".into()),
+                            rhs: LpvmVal::IntLit(255),
+                        },
+                        LpvmGoal::Call {
+                            callee: "lshr_i64".into(),
+                            inputs: vec![LpvmVal::Reg("word_0".into()), LpvmVal::IntLit(56)],
+                            outputs: vec![reg("out_0", int_ty.clone())],
+                        },
+                        LpvmGoal::AssertCmp {
+                            op: CmpOp::Le,
+                            lhs: LpvmVal::IntLit(0),
+                            rhs: LpvmVal::Reg("out_0".into()),
+                        },
+                        LpvmGoal::AssertCmp {
+                            op: CmpOp::Le,
+                            lhs: LpvmVal::Reg("out_0".into()),
+                            rhs: LpvmVal::IntLit(255),
+                        },
+                    ],
+                    end: LpvmEnd::Done,
+                },
+            },
+            LpvmProc {
+                name: "bitwise_edge_and_algebraic_identities".into(),
+                span: sp("spec018_pos.lam", 50),
+                contracts: ProcContracts {
+                    requires: vec![],
+                    ensures: vec![atom(CmpOp::Eq, var("out_0"), cst(i64::MIN))],
+                    decreases: None,
+                },
+                inputs: vec![reg("x_0", int_ty.clone()), reg("k_0", int_ty.clone())],
+                outputs: vec![reg("out_0", int_ty.clone())],
+                body: LpvmBody {
+                    goals: vec![
+                        LpvmGoal::Call {
+                            callee: "rotr_i64".into(),
+                            inputs: vec![LpvmVal::IntLit(1), LpvmVal::IntLit(0)],
+                            outputs: vec![reg("r0", int_ty.clone())],
+                        },
+                        LpvmGoal::AssertCmp {
+                            op: CmpOp::Eq,
+                            lhs: LpvmVal::Reg("r0".into()),
+                            rhs: LpvmVal::IntLit(1),
+                        },
+                        LpvmGoal::Call {
+                            callee: "rotr_i64".into(),
+                            inputs: vec![LpvmVal::IntLit(1), LpvmVal::IntLit(64)],
+                            outputs: vec![reg("r64", int_ty.clone())],
+                        },
+                        LpvmGoal::AssertCmp {
+                            op: CmpOp::Eq,
+                            lhs: LpvmVal::Reg("r64".into()),
+                            rhs: LpvmVal::IntLit(1),
+                        },
+                        LpvmGoal::Call {
+                            callee: "rotr_i64".into(),
+                            inputs: vec![LpvmVal::IntLit(1), LpvmVal::IntLit(1)],
+                            outputs: vec![reg("out_0", int_ty.clone())],
+                        },
+                        LpvmGoal::AssertCmp {
+                            op: CmpOp::Eq,
+                            lhs: LpvmVal::Reg("out_0".into()),
+                            rhs: LpvmVal::IntLit(i64::MIN),
+                        },
+                        LpvmGoal::PrimOp {
+                            op: "lshr_i64".into(),
+                            inputs: vec![LpvmVal::IntLit(-1), LpvmVal::IntLit(1)],
+                            outputs: vec![reg("sr", int_ty.clone())],
+                        },
+                        LpvmGoal::AssertCmp {
+                            op: CmpOp::Eq,
+                            lhs: LpvmVal::Reg("sr".into()),
+                            rhs: LpvmVal::IntLit(i64::MAX),
+                        },
+                        LpvmGoal::PrimOp {
+                            op: "shl_i64".into(),
+                            inputs: vec![LpvmVal::IntLit(1), LpvmVal::IntLit(63)],
+                            outputs: vec![reg("sl", int_ty.clone())],
+                        },
+                        LpvmGoal::AssertCmp {
+                            op: CmpOp::Eq,
+                            lhs: LpvmVal::Reg("sl".into()),
+                            rhs: LpvmVal::IntLit(i64::MIN),
+                        },
+                        // Algebraic identities on symbolic `x_0` and `k_0`
+                        LpvmGoal::PrimOp {
+                            op: "bitand_i64".into(),
+                            inputs: vec![LpvmVal::Reg("x_0".into()), LpvmVal::IntLit(0)],
+                            outputs: vec![reg("and_zero", int_ty.clone())],
+                        },
+                        LpvmGoal::AssertCmp {
+                            op: CmpOp::Eq,
+                            lhs: LpvmVal::Reg("and_zero".into()),
+                            rhs: LpvmVal::IntLit(0),
+                        },
+                        LpvmGoal::PrimOp {
+                            op: "bitand_i64".into(),
+                            inputs: vec![LpvmVal::Reg("x_0".into()), LpvmVal::Reg("x_0".into())],
+                            outputs: vec![reg("and_self", int_ty.clone())],
+                        },
+                        LpvmGoal::AssertCmp {
+                            op: CmpOp::Eq,
+                            lhs: LpvmVal::Reg("and_self".into()),
+                            rhs: LpvmVal::Reg("x_0".into()),
+                        },
+                        LpvmGoal::PrimOp {
+                            op: "bitor_i64".into(),
+                            inputs: vec![LpvmVal::Reg("x_0".into()), LpvmVal::IntLit(-1)],
+                            outputs: vec![reg("or_all", int_ty.clone())],
+                        },
+                        LpvmGoal::AssertCmp {
+                            op: CmpOp::Eq,
+                            lhs: LpvmVal::Reg("or_all".into()),
+                            rhs: LpvmVal::IntLit(-1),
+                        },
+                        LpvmGoal::PrimOp {
+                            op: "bitor_i64".into(),
+                            inputs: vec![LpvmVal::Reg("x_0".into()), LpvmVal::IntLit(0)],
+                            outputs: vec![reg("or_zero", int_ty.clone())],
+                        },
+                        LpvmGoal::AssertCmp {
+                            op: CmpOp::Eq,
+                            lhs: LpvmVal::Reg("or_zero".into()),
+                            rhs: LpvmVal::Reg("x_0".into()),
+                        },
+                        LpvmGoal::PrimOp {
+                            op: "bitxor_i64".into(),
+                            inputs: vec![LpvmVal::Reg("x_0".into()), LpvmVal::Reg("x_0".into())],
+                            outputs: vec![reg("xor_self", int_ty.clone())],
+                        },
+                        LpvmGoal::AssertCmp {
+                            op: CmpOp::Eq,
+                            lhs: LpvmVal::Reg("xor_self".into()),
+                            rhs: LpvmVal::IntLit(0),
+                        },
+                        LpvmGoal::PrimOp {
+                            op: "bitxor_i64".into(),
+                            inputs: vec![LpvmVal::IntLit(0), LpvmVal::Reg("x_0".into())],
+                            outputs: vec![reg("xor_zero", int_ty.clone())],
+                        },
+                        LpvmGoal::AssertCmp {
+                            op: CmpOp::Eq,
+                            lhs: LpvmVal::Reg("xor_zero".into()),
+                            rhs: LpvmVal::Reg("x_0".into()),
+                        },
+                        LpvmGoal::PrimOp {
+                            op: "shl_i64".into(),
+                            inputs: vec![LpvmVal::IntLit(0), LpvmVal::Reg("k_0".into())],
+                            outputs: vec![reg("shl_zero", int_ty.clone())],
+                        },
+                        LpvmGoal::AssertCmp {
+                            op: CmpOp::Eq,
+                            lhs: LpvmVal::Reg("shl_zero".into()),
+                            rhs: LpvmVal::IntLit(0),
+                        },
+                        LpvmGoal::PrimOp {
+                            op: "rotr_i64".into(),
+                            inputs: vec![LpvmVal::Reg("x_0".into()), LpvmVal::IntLit(64)],
+                            outputs: vec![reg("rot64", int_ty.clone())],
+                        },
+                        LpvmGoal::AssertCmp {
+                            op: CmpOp::Eq,
+                            lhs: LpvmVal::Reg("rot64".into()),
+                            rhs: LpvmVal::Reg("x_0".into()),
+                        },
+                    ],
+                    end: LpvmEnd::Done,
+                },
+            },
+        ]};
+
+        let strict_cfg = VerifyConfig::strict_i64();
+        let (opt_mod, report) = verify_and_optimize_with_config(
+            &pos_mod,
+            &[
+                "arx_round",
+                "mask_and_shift_bounds",
+                "bitwise_edge_and_algebraic_identities",
+            ],
+            &prims,
+            &strict_cfg,
+        )
+        .expect("POS-01 bitwise/shift/rotate module must verify under StrictI64");
+
+        // Bitwise/wrapping ops must NEVER enter OverflowSafeSet (`ArithOp::from_name == None`).
+        assert!(report.overflow_safe.is_empty());
+        // Dead `bitand_i64` in `arx_round` must be erased by DCE.
+        let arx = opt_mod
+            .procs
+            .iter()
+            .find(|p| p.name == "arx_round")
+            .expect("arx_round");
+        assert!(
+            !arx.body.goals.iter().any(|g| matches!(
+                g,
+                LpvmGoal::PrimOp { op, .. } if op == "bitand_i64"
+            )),
+            "dead pure bitand_i64 must be erased by DCE"
+        );
+        // All proven assertions must be erased.
+        for name in ["mask_and_shift_bounds", "bitwise_edge_and_algebraic_identities"] {
+            let p = opt_mod
+                .procs
+                .iter()
+                .find(|p| p.name == name)
+                .expect("proc");
+            assert!(
+                !p.body
+                    .goals
+                    .iter()
+                    .any(|g| matches!(g, LpvmGoal::AssertCmp { .. })),
+                "all proven asserts in {name} must be erased"
+            );
+        }
+
+        // 3. NEG-01 A: Unsound monotonicity `bitxor_i64(x, 1); assert y > x` fails.
+        let neg_order = LpvmModule {
+            procs: vec![LpvmProc {
+            name: "bad_xor_gt".into(),
+            span: sp("spec018_neg.lam", 1),
+            contracts: ProcContracts::default(),
+            inputs: vec![reg("x_0", int_ty.clone())],
+            outputs: vec![reg("y_0", int_ty.clone())],
+            body: LpvmBody {
+                goals: vec![
+                    LpvmGoal::Call {
+                        callee: "bitxor_i64".into(),
+                        inputs: vec![LpvmVal::Reg("x_0".into()), LpvmVal::IntLit(1)],
+                        outputs: vec![reg("y_0", int_ty.clone())],
+                    },
+                    LpvmGoal::AssertCmp {
+                        op: CmpOp::Gt,
+                        lhs: LpvmVal::Reg("y_0".into()),
+                        rhs: LpvmVal::Reg("x_0".into()),
+                    },
+                ],
+                end: LpvmEnd::Done,
+            },
+        }]};
+        let neg_order_diags =
+            verify_and_optimize_with_config(&neg_order, &["bad_xor_gt"], &prims, &strict_cfg)
+                .expect_err("symbolic bitxor_i64(x, 1) > x must fail");
+        assert!(neg_order_diags.iter().any(|d| d.code == ERR_UNPROVEN_ASSERT));
+
+        // 4. NEG-01 B: `bad_shift_loop` with `decreases n` updated by `lshr_i64(n, 1)` fails.
+        let neg_rec = LpvmModule {
+            procs: vec![LpvmProc {
+            name: "bad_shift_loop".into(),
+            span: sp("spec018_neg.lam", 15),
+            contracts: ProcContracts {
+                requires: vec![atom(CmpOp::Le, cst(0), var("n_0"))],
+                ensures: vec![],
+                decreases: Some(VarExpr::Term(var("n_0"))),
+            },
+            inputs: vec![reg("n_0", int_ty.clone())],
+            outputs: vec![reg("out_0", int_ty.clone())],
+            body: LpvmBody {
+                goals: vec![],
+                end: LpvmEnd::SwitchCmp {
+                    op: CmpOp::Eq,
+                    lhs: LpvmVal::Reg("n_0".into()),
+                    rhs: LpvmVal::IntLit(0),
+                    on_true: Box::new(LpvmBody {
+                        goals: vec![LpvmGoal::PrimOp {
+                            op: "const_int".into(),
+                            inputs: vec![LpvmVal::IntLit(0)],
+                            outputs: vec![reg("out_0", int_ty.clone())],
+                        }],
+                        end: LpvmEnd::Done,
+                    }),
+                    on_false: Box::new(LpvmBody {
+                        goals: vec![
+                            LpvmGoal::Call {
+                                callee: "lshr_i64".into(),
+                                inputs: vec![LpvmVal::Reg("n_0".into()), LpvmVal::IntLit(1)],
+                                outputs: vec![reg("next_0", int_ty.clone())],
+                            },
+                            LpvmGoal::Call {
+                                callee: "bad_shift_loop".into(),
+                                inputs: vec![LpvmVal::Reg("next_0".into())],
+                                outputs: vec![reg("out_0", int_ty.clone())],
+                            },
+                        ],
+                        end: LpvmEnd::Done,
+                    }),
+                },
+            },
+        }]};
+        let neg_rec_diags =
+            verify_and_optimize_with_config(&neg_rec, &["bad_shift_loop"], &prims, &strict_cfg)
+                .expect_err("lshr_i64(n, 1) must not discharge non-linear termination variant");
+        assert!(neg_rec_diags
+            .iter()
+            .any(|d| d.code == ERR_NONTERMINATING_RECURSION));
+
+        // 5. Soundness: negative mask `bitand_i64(x, -1)` must NOT assert `0 <= z`, and
+        //    bitwise outputs must NOT insert `LinDef` to discharge `slice_bytes` bounds.
+        let neg_mask = LpvmModule {
+            procs: vec![LpvmProc {
+            name: "bad_neg_mask".into(),
+            span: sp("spec018_neg.lam", 30),
+            contracts: ProcContracts::default(),
+            inputs: vec![reg("x_0", int_ty.clone())],
+            outputs: vec![reg("z_0", int_ty.clone())],
+            body: LpvmBody {
+                goals: vec![
+                    LpvmGoal::PrimOp {
+                        op: "bitand_i64".into(),
+                        inputs: vec![LpvmVal::Reg("x_0".into()), LpvmVal::IntLit(-1)],
+                        outputs: vec![reg("z_0", int_ty.clone())],
+                    },
+                    LpvmGoal::AssertCmp {
+                        op: CmpOp::Le,
+                        lhs: LpvmVal::IntLit(0),
+                        rhs: LpvmVal::Reg("z_0".into()),
+                    },
+                ],
+                end: LpvmEnd::Done,
+            },
+        }]};
+        let neg_mask_diags =
+            verify_and_optimize_with_config(&neg_mask, &["bad_neg_mask"], &prims, &strict_cfg)
+                .expect_err("bitand_i64(x, -1) must not assume non-negative output");
+        assert!(neg_mask_diags.iter().any(|d| d.code == ERR_UNPROVEN_ASSERT));
+
+        let bad_slice = LpvmModule {
+            procs: vec![LpvmProc {
+            name: "bad_slice_bitwise".into(),
+            span: sp("spec018_neg.lam", 40),
+            contracts: ProcContracts {
+                requires: vec![
+                    atom(CmpOp::Le, cst(0), var("off_0")),
+                    atom(CmpOp::Le, cst(0), var("n_0")),
+                ],
+                ensures: vec![],
+                decreases: None,
+            },
+            inputs: vec![
+                reg("pkt_0", bytes_ty.clone()),
+                reg("off_0", int_ty.clone()),
+                reg("n_0", int_ty.clone()),
+            ],
+            outputs: vec![reg("out_0", bytes_ty.clone())],
+            body: LpvmBody {
+                goals: vec![
+                    LpvmGoal::Call {
+                        callee: "bitor_i64".into(),
+                        inputs: vec![LpvmVal::Reg("off_0".into()), LpvmVal::Reg("n_0".into())],
+                        outputs: vec![reg("end_0", int_ty.clone())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "len_bytes".into(),
+                        inputs: vec![LpvmVal::Reg("pkt_0".into())],
+                        outputs: vec![reg("len_0", int_ty.clone())],
+                    },
+                ],
+                end: LpvmEnd::SwitchCmp {
+                    op: CmpOp::Le,
+                    lhs: LpvmVal::Reg("end_0".into()),
+                    rhs: LpvmVal::Reg("len_0".into()),
+                    on_true: Box::new(LpvmBody {
+                        goals: vec![LpvmGoal::PrimOp {
+                            op: "slice_bytes".into(),
+                            inputs: vec![
+                                LpvmVal::Reg("pkt_0".into()),
+                                LpvmVal::Reg("off_0".into()),
+                                LpvmVal::Reg("n_0".into()),
+                            ],
+                            outputs: vec![reg("out_0", bytes_ty.clone())],
+                        }],
+                        end: LpvmEnd::Done,
+                    }),
+                    on_false: Box::new(LpvmBody {
+                        goals: vec![LpvmGoal::PrimOp {
+                            op: "const_bytes".into(),
+                            inputs: vec![LpvmVal::Bytes(vec![])],
+                            outputs: vec![reg("out_0", bytes_ty)],
+                        }],
+                        end: LpvmEnd::Done,
+                    }),
+                },
+            },
+        }]};
+        let bad_slice_diags = verify_and_optimize_with_config(
+            &bad_slice,
+            &["bad_slice_bitwise"],
+            &prims,
+            &strict_cfg,
+        )
+        .expect_err("bitor_i64 must not populate lin_defs to discharge slice_bytes bounds");
+        assert!(bad_slice_diags.iter().any(|d| d.code == ERR_PRECOND_UNMET));
+    }
 }

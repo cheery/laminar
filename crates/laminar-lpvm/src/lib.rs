@@ -5,11 +5,17 @@
 #![forbid(unsafe_code)]
 #![deny(missing_debug_implementations)]
 
+pub mod drivers;
 pub mod eval;
 pub mod host;
 pub mod prim;
 pub mod verify;
 
+pub use drivers::{
+    ClockDriver, LoopbackSocketDriver, OsHostDrivers, TimerDriver, HOST_CLOCK_NOW_NS,
+    HOST_SOCK_BIND_LOOPBACK, HOST_SOCK_CLOSE, HOST_SOCK_LOCAL_PORT, HOST_SOCK_RECV,
+    HOST_SOCK_SEND_TO, HOST_TIMER_ARM, HOST_TIMER_CANCEL, HOST_TIMER_IS_READY,
+};
 pub use eval::{
     eval_proc, eval_proc_in_state, eval_proc_in_state_with_contracts,
     eval_proc_in_state_with_parallel_host, eval_proc_with_host, eval_proc_with_host_contracts,

@@ -825,6 +825,57 @@ struct SpecializationPlan {
     stripped_id: Vec<Vec<(usize, usize)>>,
 }
 
+struct PropagateCtx<'a> {
+    module: &'a LpvmModule,
+    registry: &'a PrimRegistry,
+    name_to_idx: &'a BTreeMap<&'a str, usize>,
+    summaries: &'a [ProcNeedSummary],
+    reg_types: &'a BTreeMap<String, PlainType>,
+}
+
+fn collect_reg_types(proc_ir: &LpvmProc) -> BTreeMap<String, PlainType> {
+    let mut map = BTreeMap::new();
+    for inp in &proc_ir.inputs {
+        map.insert(inp.name.clone(), inp.ty.clone());
+    }
+    collect_reg_types_in_body(&proc_ir.body, &mut map);
+    map
+}
+
+fn collect_reg_types_in_body(body: &LpvmBody, map: &mut BTreeMap<String, PlainType>) {
+    for goal in &body.goals {
+        for def in goal.defined_regs() {
+            map.insert(def.name.clone(), def.ty.clone());
+        }
+    }
+    if let LpvmEnd::SwitchCmp {
+        on_true, on_false, ..
+    } = &body.end
+    {
+        collect_reg_types_in_body(on_true, map);
+        collect_reg_types_in_body(on_false, map);
+    }
+}
+
+/// `DCE-LinSumUnpack` retention predicate (`specs/019-generic-adts.md` §5.2, `BUG-012`):
+/// retains `UnpackInl`/`UnpackInr` whenever `sum_in` has a linear `PlainType` (even if
+/// the unpacked payload is dead and unrestricted) OR `out` is live/linear.
+fn keep_lin_sum_unpack(
+    sum_in: &str,
+    out: &Option<TypedReg>,
+    live: &BTreeSet<String>,
+    reg_types: &BTreeMap<String, PlainType>,
+) -> bool {
+    let sum_is_linear = match reg_types.get(sum_in) {
+        Some(ty) => ty.is_linear(),
+        None => true,
+    };
+    sum_is_linear
+        || out
+            .as_ref()
+            .is_some_and(|o| live.contains(&o.name) || o.ty.is_linear())
+}
+
 impl SpecializationPlan {
     fn new(
         module: &LpvmModule,
@@ -907,6 +958,8 @@ impl SpecializationPlan {
         summaries: &[ProcNeedSummary],
     ) {
         let n = module.procs.len();
+        let proc_reg_types: Vec<BTreeMap<String, PlainType>> =
+            module.procs.iter().map(collect_reg_types).collect();
         loop {
             let mut changed = false;
             for p_idx in 0..n {
@@ -923,16 +976,14 @@ impl SpecializationPlan {
                         seed.insert(out_reg.name.clone());
                     }
                 }
-                if self.propagate_in_body(
-                    &proc_ir.body,
-                    &seed,
+                let pctx = PropagateCtx {
                     module,
                     registry,
                     name_to_idx,
                     summaries,
-                )
-                    .2
-                {
+                    reg_types: &proc_reg_types[p_idx],
+                };
+                if self.propagate_in_body(&proc_ir.body, &seed, &pctx).2 {
                     changed = true;
                 }
             }
@@ -946,10 +997,7 @@ impl SpecializationPlan {
         &mut self,
         body: &LpvmBody,
         seed_out: &BTreeSet<String>,
-        module: &LpvmModule,
-        registry: &PrimRegistry,
-        name_to_idx: &BTreeMap<&str, usize>,
-        summaries: &[ProcNeedSummary],
+        pctx: &PropagateCtx<'_>,
     ) -> (BTreeSet<String>, bool, bool) {
         let mut plan_changed = false;
         let (mut live, mut retained_any) = match &body.end {
@@ -961,22 +1009,8 @@ impl SpecializationPlan {
                 on_false,
                 ..
             } => {
-                let (lt, rt, ct) = self.propagate_in_body(
-                    on_true,
-                    seed_out,
-                    module,
-                    registry,
-                    name_to_idx,
-                    summaries,
-                );
-                let (lf, rf, cf) = self.propagate_in_body(
-                    on_false,
-                    seed_out,
-                    module,
-                    registry,
-                    name_to_idx,
-                    summaries,
-                );
+                let (lt, rt, ct) = self.propagate_in_body(on_true, seed_out, pctx);
+                let (lf, rf, cf) = self.propagate_in_body(on_false, seed_out, pctx);
                 plan_changed |= ct || cf;
                 if rt || rf || lt != lf {
                     let mut m = lt;
@@ -996,9 +1030,9 @@ impl SpecializationPlan {
                     callee,
                     inputs,
                     outputs,
-                } if name_to_idx.contains_key(callee.as_str()) => {
-                    let q_idx = name_to_idx[callee.as_str()];
-                    let sum_q = &summaries[q_idx];
+                } if pctx.name_to_idx.contains_key(callee.as_str()) => {
+                    let q_idx = pctx.name_to_idx[callee.as_str()];
+                    let sum_q = &pctx.summaries[q_idx];
 
                     for &(oj, ii) in &self.stripped_id[q_idx] {
                         if let (Some(LpvmVal::Reg(in_c)), Some(out_c)) =
@@ -1020,7 +1054,7 @@ impl SpecializationPlan {
                         .map(|(j, _)| j)
                         .collect();
 
-                    let has_linear_in = module.procs[q_idx]
+                    let has_linear_in = pctx.module.procs[q_idx]
                         .inputs
                         .iter()
                         .enumerate()
@@ -1048,7 +1082,7 @@ impl SpecializationPlan {
                                     plan_changed = true;
                                 }
                             }
-                            if self.refresh_inputs(q_idx, &module.procs[q_idx], sum_q) {
+                            if self.refresh_inputs(q_idx, &pctx.module.procs[q_idx], sum_q) {
                                 plan_changed = true;
                             }
                         }
@@ -1061,6 +1095,15 @@ impl SpecializationPlan {
                         }
                     }
                 }
+                LpvmGoal::UnpackInl { sum_in, out } | LpvmGoal::UnpackInr { sum_in, out } => {
+                    if keep_lin_sum_unpack(sum_in, out, &live, pctx.reg_types) {
+                        retained_any = true;
+                        if let Some(o) = out {
+                            live.remove(&o.name);
+                        }
+                        live.insert(sum_in.clone());
+                    }
+                }
                 other => {
                     let single = LpvmBody {
                         goals: vec![other.clone()],
@@ -1070,9 +1113,9 @@ impl SpecializationPlan {
                         &single,
                         &live,
                         true,
-                        registry,
-                        name_to_idx,
-                        summaries,
+                        pctx.registry,
+                        pctx.name_to_idx,
+                        pctx.summaries,
                     );
                     if step_ret {
                         retained_any = true;
@@ -1116,15 +1159,20 @@ fn rewrite_proc(
         init_head_map.insert(out_reg.name.clone(), out_reg.name.clone());
     }
 
+    let reg_types = collect_reg_types(proc_ir);
+    let rctx = RewriteCtx {
+        registry,
+        name_to_idx,
+        summaries,
+        plan,
+        reg_types: &reg_types,
+    };
     let pinned_heads = BTreeSet::new();
     let (new_body, _, final_head_map) = rewrite_body_backward(
         &proc_ir.body,
         &init_head_map,
         &pinned_heads,
-        registry,
-        name_to_idx,
-        summaries,
-        plan,
+        &rctx,
         id_helpers,
     );
 
@@ -1146,17 +1194,21 @@ fn rewrite_proc(
     }
 }
 
+struct RewriteCtx<'a> {
+    registry: &'a PrimRegistry,
+    name_to_idx: &'a BTreeMap<&'a str, usize>,
+    summaries: &'a [ProcNeedSummary],
+    plan: &'a SpecializationPlan,
+    reg_types: &'a BTreeMap<String, PlainType>,
+}
+
 /// Right-to-left body rewriter implementing `DCE-EffectRoot`, `DCE-PureObserver`,
-/// `DCE-PureGoal`, `DCE-CarrierId`, and `DCE-LinGuard`.
-#[allow(clippy::too_many_arguments)]
+/// `DCE-PureGoal`, `DCE-CarrierId`, `DCE-LinGuard`, and `DCE-LinSumUnpack`.
 fn rewrite_body_backward(
     body: &LpvmBody,
     head_map_in: &BTreeMap<String, String>,
     pinned_heads: &BTreeSet<String>,
-    registry: &PrimRegistry,
-    name_to_idx: &BTreeMap<&str, usize>,
-    summaries: &[ProcNeedSummary],
-    plan: &SpecializationPlan,
+    rctx: &RewriteCtx<'_>,
     id_helpers: &mut BTreeMap<String, PlainType>,
 ) -> (LpvmBody, BTreeSet<String>, BTreeMap<String, String>) {
     let (mut cur_end, mut live, mut head_map) = match &body.end {
@@ -1176,20 +1228,14 @@ fn rewrite_body_backward(
                 on_true,
                 head_map_in,
                 pinned_heads,
-                registry,
-                name_to_idx,
-                summaries,
-                plan,
+                rctx,
                 &mut sub_helpers,
             );
             let (mut body_f, mut live_f, map_f) = rewrite_body_backward(
                 on_false,
                 head_map_in,
                 pinned_heads,
-                registry,
-                name_to_idx,
-                summaries,
-                plan,
+                rctx,
                 &mut sub_helpers,
             );
 
@@ -1208,10 +1254,7 @@ fn rewrite_body_backward(
                     on_true,
                     head_map_in,
                     &next_pinned,
-                    registry,
-                    name_to_idx,
-                    summaries,
-                    plan,
+                    rctx,
                     &mut sub_helpers,
                 );
                 let map_f_re;
@@ -1219,10 +1262,7 @@ fn rewrite_body_backward(
                     on_false,
                     head_map_in,
                     &next_pinned,
-                    registry,
-                    name_to_idx,
-                    summaries,
-                    plan,
+                    rctx,
                     &mut sub_helpers,
                 );
                 debug_assert_eq!(map_t, map_f_re);
@@ -1280,7 +1320,7 @@ fn rewrite_body_backward(
                     inputs,
                     outputs,
                     pinned_heads,
-                    registry,
+                    rctx.registry,
                     &mut kept_rev,
                     &mut cur_end,
                     &mut live,
@@ -1293,11 +1333,11 @@ fn rewrite_body_backward(
                 inputs,
                 outputs,
             } => {
-                if let Some(&q_idx) = name_to_idx.get(callee.as_str()) {
-                    let sum_q = &summaries[q_idx];
+                if let Some(&q_idx) = rctx.name_to_idx.get(callee.as_str()) {
+                    let sum_q = &rctx.summaries[q_idx];
 
                     // 1. Apply `DCE-CarrierId` `[r_j ↦ a_i]` for every stripped linear carrier pair!
-                    for &(oj, ii) in &plan.stripped_id[q_idx] {
+                    for &(oj, ii) in &rctx.plan.stripped_id[q_idx] {
                         if let (Some(LpvmVal::Reg(in_c)), Some(out_c)) =
                             (inputs.get(ii), outputs.get(oj))
                         {
@@ -1349,23 +1389,23 @@ fn rewrite_body_backward(
                     let needed_kept_out = outputs
                         .iter()
                         .enumerate()
-                        .any(|(j, o)| plan.kept_out[q_idx][j] && (live.contains(&o.name) || o.ty.is_linear()));
-                    let any_kept_linear_in = plan.kept_in[q_idx]
+                        .any(|(j, o)| rctx.plan.kept_out[q_idx][j] && (live.contains(&o.name) || o.ty.is_linear()));
+                    let any_kept_linear_in = rctx.plan.kept_in[q_idx]
                         .iter()
                         .enumerate()
-                        .any(|(i, &k)| k && inputs.get(i).is_some() && summaries[q_idx].imp_eff.contains(&i));
+                        .any(|(i, &k)| k && inputs.get(i).is_some() && rctx.summaries[q_idx].imp_eff.contains(&i));
 
                     if sum_q.has_eff || needed_kept_out || any_kept_linear_in {
                         let new_call_inputs: Vec<LpvmVal> = inputs
                             .iter()
                             .enumerate()
-                            .filter(|&(i, _)| plan.kept_in[q_idx][i])
+                            .filter(|&(i, _)| rctx.plan.kept_in[q_idx][i])
                             .map(|(_, v)| v.clone())
                             .collect();
                         let new_call_outputs: Vec<TypedReg> = outputs
                             .iter()
                             .enumerate()
-                            .filter(|&(j, _)| plan.kept_out[q_idx][j])
+                            .filter(|&(j, _)| rctx.plan.kept_out[q_idx][j])
                             .map(|(_, r)| r.clone())
                             .collect();
 
@@ -1383,7 +1423,7 @@ fn rewrite_body_backward(
                         });
                     } else {
                         for (j, o) in outputs.iter().enumerate() {
-                            if plan.kept_out[q_idx][j] {
+                            if rctx.plan.kept_out[q_idx][j] {
                                 live.remove(&o.name);
                             }
                         }
@@ -1395,7 +1435,7 @@ fn rewrite_body_backward(
                         inputs,
                         outputs,
                         pinned_heads,
-                        registry,
+                        rctx.registry,
                         &mut kept_rev,
                         &mut cur_end,
                         &mut live,
@@ -1429,13 +1469,10 @@ fn rewrite_body_backward(
 
             LpvmGoal::UnpackInl { sum_in, out }
             | LpvmGoal::UnpackInr { sum_in, out } => {
-                // Unpacking a linear sum (`1 ⊕ A` with `out: None` or `A ⊕ B`) is retained
-                // if `out` is live or if `out` is `None` (unit-arm destructor consuming `sum_in`).
-                let keep = match out {
-                    Some(o) => live.contains(&o.name) || o.ty.is_linear(),
-                    None => true,
-                };
-                if keep {
+                // `DCE-LinSumUnpack` (`specs/019-generic-adts.md` §5.2, `BUG-012`):
+                // Retain unpacking whenever `sum_in` has a linear `PlainType` (even if
+                // `out` is dead and unrestricted) OR `out` is live/linear.
+                if keep_lin_sum_unpack(sum_in, out, &live, rctx.reg_types) {
                     if let Some(o) = out {
                         live.remove(&o.name);
                     }

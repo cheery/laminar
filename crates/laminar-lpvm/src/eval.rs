@@ -2024,6 +2024,22 @@ fn exec_prim(
             };
             frame.bind(&outputs[0], RtVal::Int(res))
         }
+        "bitand_i64" | "bitor_i64" | "bitxor_i64" | "shl_i64" | "lshr_i64" | "rotr_i64" => {
+            require_arity(2, 1)?;
+            let lhs = eval_int(frame, &inputs[0], op)?;
+            let rhs = eval_int(frame, &inputs[1], op)?;
+            let shift = ((rhs as u64) & 63) as u32;
+            let res = match op {
+                "bitand_i64" => lhs & rhs,
+                "bitor_i64" => lhs | rhs,
+                "bitxor_i64" => lhs ^ rhs,
+                "shl_i64" => ((lhs as u64) << shift) as i64,
+                "lshr_i64" => ((lhs as u64) >> shift) as i64,
+                "rotr_i64" => (lhs as u64).rotate_right(shift) as i64,
+                _ => unreachable!(),
+            };
+            frame.bind(&outputs[0], RtVal::Int(res))
+        }
         "alloc_buf" => {
             if inputs.len() > 1 || outputs.len() != 1 {
                 return Err(EvalError::ArityMismatch {

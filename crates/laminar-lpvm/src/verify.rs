@@ -1157,7 +1157,13 @@ fn check_builtin_prim(
         | "div_int"
         | "wrapping_add_i64"
         | "wrapping_sub_i64"
-        | "wrapping_mul_i64" => {
+        | "wrapping_mul_i64"
+        | "bitand_i64"
+        | "bitor_i64"
+        | "bitxor_i64"
+        | "shl_i64"
+        | "lshr_i64"
+        | "rotr_i64" => {
             let sig = ProcSig {
                 inputs: vec![int_ty.clone(), int_ty.clone()],
                 outputs: vec![int_ty],

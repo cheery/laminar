@@ -3328,3 +3328,514 @@ fn spec016_wrapping_i64_and_compact_bytes_lpvm() {
     assert!(c_trace.live_bufs.is_empty());
     assert!(c_trace.freed_bufs.is_empty());
 }
+
+#[test]
+fn spec018_bitwise_shift_rotate_i64_lpvm() {
+    use laminar_core::{LpvmEnd, ProcContracts, Span};
+    use crate::host::{HostPurity, HostRegistry, E_FFI_BUILTIN_SHADOW};
+    use crate::prim::{is_builtin_prim, is_reserved_ffi_name};
+
+    let sp = |file: &str, line: u32| Span::point(file, line, 1);
+    let reg = |name: &str, ty: PlainType| TypedReg::new(name, ty);
+
+    let int_ty = PlainType::int();
+    let bool_ty = PlainType::bool_ty();
+    let buf_ty = PlainType::resource("Buf");
+    let ops = [
+        "bitand_i64",
+        "bitor_i64",
+        "bitxor_i64",
+        "shl_i64",
+        "lshr_i64",
+        "rotr_i64",
+    ];
+
+    // 1. Builtin recognition + `E-FFI-BUILTIN-SHADOW` enforcement.
+    for op in ops {
+        assert!(is_builtin_prim(op), "{op} must be a built-in LPVM_L prim");
+        assert!(
+            is_reserved_ffi_name(op),
+            "{op} must be reserved against HostRegistry shadowing"
+        );
+        let mut host = HostRegistry::new();
+        let diag = host
+            .register_raw(
+                ExternSig::new(op, vec![int_ty.clone(), int_ty.clone()], vec![int_ty.clone()]),
+                HostPurity::Pure,
+                |_ctx, args| Ok(vec![args[0].clone()]),
+            )
+            .expect_err("HostRegistry must reject shadowing bitwise builtin");
+        assert_eq!(diag.code, E_FFI_BUILTIN_SHADOW);
+        let diag_sync = host
+            .register_sync_raw(
+                ExternSig::new(op, vec![int_ty.clone(), int_ty.clone()], vec![int_ty.clone()]),
+                HostPurity::Pure,
+                |_ctx, args| Ok(vec![args[0].clone()]),
+            )
+            .expect_err("HostRegistry::register_sync_raw must reject shadowing bitwise builtin");
+        assert_eq!(diag_sync.code, E_FFI_BUILTIN_SHADOW);
+    }
+
+    // 2. Both `PrimOp` and `Call` dispatch verify cleanly and evaluate exact `u64` bit semantics.
+    let module = LpvmModule {
+        procs: vec![LpvmProc {
+        name: "bit_all".into(),
+        span: sp("spec018.lam", 1),
+        contracts: ProcContracts::default(),
+        inputs: vec![reg("a_0", int_ty.clone()), reg("b_0", int_ty.clone())],
+        outputs: vec![
+            reg("r_and", int_ty.clone()),
+            reg("r_or", int_ty.clone()),
+            reg("r_xor", int_ty.clone()),
+            reg("r_shl", int_ty.clone()),
+            reg("r_lshr", int_ty.clone()),
+            reg("r_rotr", int_ty.clone()),
+        ],
+        body: LpvmBody {
+            goals: vec![
+                LpvmGoal::PrimOp {
+                    op: "bitand_i64".into(),
+                    inputs: vec![LpvmVal::Reg("a_0".into()), LpvmVal::Reg("b_0".into())],
+                    outputs: vec![reg("r_and", int_ty.clone())],
+                },
+                LpvmGoal::Call {
+                    callee: "bitor_i64".into(),
+                    inputs: vec![LpvmVal::Reg("a_0".into()), LpvmVal::Reg("b_0".into())],
+                    outputs: vec![reg("r_or", int_ty.clone())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "bitxor_i64".into(),
+                    inputs: vec![LpvmVal::Reg("a_0".into()), LpvmVal::Reg("b_0".into())],
+                    outputs: vec![reg("r_xor", int_ty.clone())],
+                },
+                LpvmGoal::Call {
+                    callee: "shl_i64".into(),
+                    inputs: vec![LpvmVal::Reg("a_0".into()), LpvmVal::Reg("b_0".into())],
+                    outputs: vec![reg("r_shl", int_ty.clone())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "lshr_i64".into(),
+                    inputs: vec![LpvmVal::Reg("a_0".into()), LpvmVal::Reg("b_0".into())],
+                    outputs: vec![reg("r_lshr", int_ty.clone())],
+                },
+                LpvmGoal::Call {
+                    callee: "rotr_i64".into(),
+                    inputs: vec![LpvmVal::Reg("a_0".into()), LpvmVal::Reg("b_0".into())],
+                    outputs: vec![reg("r_rotr", int_ty.clone())],
+                },
+            ],
+            end: LpvmEnd::Done,
+        },
+    }]};
+    verify_module(&module, &[]).expect("all six bitwise/shift/rotate builtins must verify");
+
+    // 3. Arity and type mismatches rejected cleanly.
+    let bad_mod = LpvmModule {
+        procs: vec![
+        LpvmProc {
+            name: "bad_arity".into(),
+            span: sp("spec018.lam", 10),
+            contracts: ProcContracts::default(),
+            inputs: vec![reg("a_0", int_ty.clone())],
+            outputs: vec![reg("z_0", int_ty.clone())],
+            body: LpvmBody {
+                goals: vec![LpvmGoal::PrimOp {
+                    op: "rotr_i64".into(),
+                    inputs: vec![LpvmVal::Reg("a_0".into())],
+                    outputs: vec![reg("z_0", int_ty.clone())],
+                }],
+                end: LpvmEnd::Done,
+            },
+        },
+        LpvmProc {
+            name: "bad_ty".into(),
+            span: sp("spec018.lam", 20),
+            contracts: ProcContracts::default(),
+            inputs: vec![reg("f_0", bool_ty), reg("b_0", buf_ty)],
+            outputs: vec![reg("z_0", int_ty.clone())],
+            body: LpvmBody {
+                goals: vec![LpvmGoal::PrimOp {
+                    op: "bitand_i64".into(),
+                    inputs: vec![LpvmVal::Reg("f_0".into()), LpvmVal::Reg("b_0".into())],
+                    outputs: vec![reg("z_0", int_ty.clone())],
+                }],
+                end: LpvmEnd::Done,
+            },
+        },
+    ]};
+    let bad_diags = verify_module(&bad_mod, &[]).expect_err("bad arity/types must fail");
+    assert!(bad_diags.iter().any(|d| d.code == E_LPVM_ARITY_MISMATCH));
+    assert!(bad_diags.iter().any(|d| d.code == E_LPVM_TYPE_MISMATCH));
+
+    // 4. Exhaustive boundary identities from Spec 018 §1.2.
+    let cases: Vec<(i64, i64, [i64; 6])> = vec![
+        // (a, b, [and, or, xor, shl, lshr, rotr])
+        (-1, 255, [255, -1, !255, i64::MIN, 1, -1]),
+        (i64::MIN, i64::MAX, [0, -1, -1, 0, 1, 1]),
+        (1, 63, [1, 63, 62, i64::MIN, 0, 2]),
+        (1, 64, [0, 65, 65, 1, 1, 1]),
+        (1, 0, [0, 1, 1, 1, 1, 1]),
+        (1, 1, [1, 1, 0, 2, 0, i64::MIN]),
+        (1, -1, [1, -1, -2, i64::MIN, 0, 2]),
+        (-1, 1, [1, -1, -2, -2, i64::MAX, -1]),
+        (-1, 64, [64, -1, !64, -1, -1, -1]),
+        (i64::MIN, 1, [0, i64::MIN | 1, i64::MIN | 1, 0, 1i64 << 62, 1i64 << 62]),
+        (i64::MIN, 63, [0, i64::MIN | 63, i64::MIN | 63, 0, 1, 1]),
+        (1, -64, [0, -63, -63, 1, 1, 1]),
+        (1, i64::MIN, [0, i64::MIN | 1, i64::MIN | 1, 1, 1, 1]),
+    ];
+
+    for (a, b, expected) in cases {
+        let (outs, trace) =
+            eval_proc(&module, "bit_all", vec![RtVal::Int(a), RtVal::Int(b)], 64)
+                .expect("bitwise ops are total and never overflow");
+        let got: Vec<i64> = outs
+            .into_iter()
+            .map(|v| match v {
+                RtVal::Int(n) => n,
+                other => panic!("expected Int, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(got, expected.to_vec(), "mismatch for ({a}, {b})");
+        assert!(trace.live_bufs.is_empty());
+        assert!(trace.frozen_bufs.is_empty());
+        assert!(trace.freed_bufs.is_empty());
+    }
+}
+
+#[test]
+fn spec018_os_host_drivers_virtual_and_os_lpvm() {
+    use std::collections::BTreeSet;
+    use laminar_core::{LpvmEnd, ProcContracts, Span};
+    use crate::drivers::{
+        ClockDriver, LoopbackSocketDriver, OsHostDrivers, TimerDriver, HOST_CLOCK_NOW_NS,
+        HOST_SOCK_BIND_LOOPBACK, HOST_SOCK_CLOSE, HOST_SOCK_LOCAL_PORT, HOST_SOCK_RECV,
+        HOST_SOCK_SEND_TO, HOST_TIMER_ARM, HOST_TIMER_CANCEL, HOST_TIMER_IS_READY,
+    };
+    use crate::eval::eval_proc_with_host;
+    use crate::host::{HostPurity, HostRegistry};
+    use crate::prim::frozen_bytes_type;
+
+    let sp = |file: &str, line: u32| Span::point(file, line, 1);
+    let reg = |name: &str, ty: PlainType| TypedReg::new(name, ty);
+
+    // 1. Virtual clock post-increment, peek_ns, manual advance_ns, and saturation.
+    let vclock = ClockDriver::virtual_at(1_000, 2_500);
+    assert_eq!(vclock.peek_ns(), 1_000);
+    assert_eq!(vclock.now_ns(), 1_000);
+    assert_eq!(vclock.peek_ns(), 3_500);
+    assert_eq!(vclock.now_ns(), 3_500);
+    vclock.advance_ns(500);
+    assert_eq!(vclock.peek_ns(), 6_500);
+
+    let manual = ClockDriver::virtual_at(100, 0);
+    assert_eq!(manual.now_ns(), 100);
+    assert_eq!(manual.now_ns(), 100);
+    manual.advance_ns(400);
+    assert_eq!(manual.now_ns(), 500);
+
+    let sat = ClockDriver::virtual_at(i64::MAX - 10, 100);
+    assert_eq!(sat.now_ns(), i64::MAX - 10);
+    assert_eq!(sat.now_ns(), i64::MAX);
+    assert_eq!(sat.now_ns(), i64::MAX);
+
+    let os_clock = ClockDriver::os_monotonic();
+    let t0 = os_clock.peek_ns();
+    let t1 = os_clock.now_ns();
+    assert!(t0 >= 0 && t1 >= t0);
+
+    // Negative virtual_at / advance_ns arguments are rejected.
+    assert!(std::panic::catch_unwind(|| ClockDriver::virtual_at(-1, 0)).is_err());
+    assert!(std::panic::catch_unwind(|| ClockDriver::virtual_at(0, -1)).is_err());
+    assert!(std::panic::catch_unwind(|| manual.advance_ns(-5)).is_err());
+
+    // 2. OsHostDrivers::register_all registers all 9 externs as Send + Sync EffectRoot.
+    let drivers = OsHostDrivers::virtual_deterministic(1_000, 2_500);
+    let mut host = HostRegistry::new();
+    drivers
+        .register_all(&mut host)
+        .expect("OsHostDrivers::register_all must succeed");
+    let all_names = [
+        HOST_CLOCK_NOW_NS,
+        HOST_TIMER_ARM,
+        HOST_TIMER_IS_READY,
+        HOST_TIMER_CANCEL,
+        HOST_SOCK_BIND_LOOPBACK,
+        HOST_SOCK_LOCAL_PORT,
+        HOST_SOCK_SEND_TO,
+        HOST_SOCK_RECV,
+        HOST_SOCK_CLOSE,
+    ];
+    for name in all_names {
+        assert!(host.contains(name), "{name} must be registered");
+        assert!(host.is_sync(name), "{name} must be Send + Sync");
+        assert_eq!(
+            host.purity(name),
+            Some(HostPurity::EffectRoot),
+            "{name} must be EffectRoot"
+        );
+    }
+    let req_set: BTreeSet<String> = all_names.iter().map(|s| (*s).to_string()).collect();
+    let pview = host
+        .build_parallel_view(&req_set, |n| sp(n, 1))
+        .expect("all OS drivers must project cleanly into ParallelHostView");
+    assert_eq!(pview.len(), 9);
+
+    // 3. TimerDriver end-to-end LPVM evaluation (arm -> poll false -> poll true -> cancel).
+    let int_ty = PlainType::int();
+    let bool_ty = PlainType::bool_ty();
+    let handle_ty = PlainType::resource("Handle");
+    let bytes_ty = frozen_bytes_type();
+
+    let driver_mod = LpvmModule {
+        procs: vec![
+        LpvmProc {
+            name: "timer_cycle".into(),
+            span: sp("drv.lam", 1),
+            contracts: ProcContracts::default(),
+            inputs: vec![],
+            outputs: vec![
+                reg("r1", bool_ty.clone()),
+                reg("r2", bool_ty.clone()),
+                reg("now", int_ty.clone()),
+            ],
+            body: LpvmBody {
+                goals: vec![
+                    LpvmGoal::Call {
+                        callee: HOST_TIMER_ARM.into(),
+                        inputs: vec![LpvmVal::IntLit(5_000)],
+                        outputs: vec![reg("t0", handle_ty.clone())],
+                    },
+                    LpvmGoal::Call {
+                        callee: HOST_TIMER_IS_READY.into(),
+                        inputs: vec![LpvmVal::Reg("t0".into())],
+                        outputs: vec![reg("r1", bool_ty.clone()), reg("t1", handle_ty.clone())],
+                    },
+                    LpvmGoal::Call {
+                        callee: HOST_TIMER_IS_READY.into(),
+                        inputs: vec![LpvmVal::Reg("t1".into())],
+                        outputs: vec![reg("r2", bool_ty.clone()), reg("t2", handle_ty.clone())],
+                    },
+                    LpvmGoal::Call {
+                        callee: HOST_CLOCK_NOW_NS.into(),
+                        inputs: vec![],
+                        outputs: vec![reg("now", int_ty.clone())],
+                    },
+                    LpvmGoal::Call {
+                        callee: HOST_TIMER_CANCEL.into(),
+                        inputs: vec![LpvmVal::Reg("t2".into())],
+                        outputs: vec![],
+                    },
+                ],
+                end: LpvmEnd::Done,
+            },
+        },
+        LpvmProc {
+            name: "sock_cycle".into(),
+            span: sp("drv.lam", 20),
+            contracts: ProcContracts::default(),
+            inputs: vec![reg("bind_port", int_ty.clone()), reg("max_len", int_ty.clone())],
+            outputs: vec![
+                reg("srv_port", int_ty.clone()),
+                reg("empty_len", int_ty.clone()),
+                reg("sent", int_ty.clone()),
+                reg("rx", bytes_ty.clone()),
+            ],
+            body: LpvmBody {
+                goals: vec![
+                    LpvmGoal::Call {
+                        callee: HOST_SOCK_BIND_LOOPBACK.into(),
+                        inputs: vec![LpvmVal::Reg("bind_port".into())],
+                        outputs: vec![reg("s0", handle_ty.clone())],
+                    },
+                    LpvmGoal::Call {
+                        callee: HOST_SOCK_BIND_LOOPBACK.into(),
+                        inputs: vec![LpvmVal::IntLit(0)],
+                        outputs: vec![reg("c0", handle_ty.clone())],
+                    },
+                    LpvmGoal::Call {
+                        callee: HOST_SOCK_LOCAL_PORT.into(),
+                        inputs: vec![LpvmVal::Reg("s0".into())],
+                        outputs: vec![reg("srv_port", int_ty.clone()), reg("s1", handle_ty.clone())],
+                    },
+                    // Non-blocking recv on empty queue returns empty !Bytes.
+                    LpvmGoal::Call {
+                        callee: HOST_SOCK_RECV.into(),
+                        inputs: vec![LpvmVal::Reg("s1".into()), LpvmVal::IntLit(16)],
+                        outputs: vec![reg("empty_rx", bytes_ty.clone()), reg("s2", handle_ty.clone())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "len_bytes".into(),
+                        inputs: vec![LpvmVal::Reg("empty_rx".into())],
+                        outputs: vec![reg("empty_len", int_ty.clone())],
+                    },
+                    // Send payload from client to server and receive with max_len truncation.
+                    LpvmGoal::Call {
+                        callee: HOST_SOCK_SEND_TO.into(),
+                        inputs: vec![
+                            LpvmVal::Reg("c0".into()),
+                            LpvmVal::Reg("srv_port".into()),
+                            LpvmVal::Bytes(b"PING".to_vec()),
+                        ],
+                        outputs: vec![reg("sent", int_ty.clone()), reg("c1", handle_ty.clone())],
+                    },
+                    LpvmGoal::Call {
+                        callee: HOST_SOCK_RECV.into(),
+                        inputs: vec![LpvmVal::Reg("s2".into()), LpvmVal::Reg("max_len".into())],
+                        outputs: vec![reg("rx", bytes_ty.clone()), reg("s3", handle_ty.clone())],
+                    },
+                    LpvmGoal::Call {
+                        callee: HOST_SOCK_CLOSE.into(),
+                        inputs: vec![LpvmVal::Reg("c1".into())],
+                        outputs: vec![],
+                    },
+                    LpvmGoal::Call {
+                        callee: HOST_SOCK_CLOSE.into(),
+                        inputs: vec![LpvmVal::Reg("s3".into())],
+                        outputs: vec![],
+                    },
+                ],
+                end: LpvmEnd::Done,
+            },
+        },
+        LpvmProc {
+            name: "bad_unknown_timer".into(),
+            span: sp("drv.lam", 50),
+            contracts: ProcContracts::default(),
+            inputs: vec![reg("h0", handle_ty.clone())],
+            outputs: vec![],
+            body: LpvmBody {
+                goals: vec![LpvmGoal::Call {
+                    callee: HOST_TIMER_CANCEL.into(),
+                    inputs: vec![LpvmVal::Reg("h0".into())],
+                    outputs: vec![],
+                }],
+                end: LpvmEnd::Done,
+            },
+        },
+        LpvmProc {
+            name: "dup_bind_port".into(),
+            span: sp("drv.lam", 60),
+            contracts: ProcContracts::default(),
+            inputs: vec![],
+            outputs: vec![],
+            body: LpvmBody {
+                goals: vec![
+                    LpvmGoal::Call {
+                        callee: HOST_SOCK_BIND_LOOPBACK.into(),
+                        inputs: vec![LpvmVal::IntLit(45_123)],
+                        outputs: vec![reg("s0", handle_ty.clone())],
+                    },
+                    LpvmGoal::Call {
+                        callee: HOST_SOCK_BIND_LOOPBACK.into(),
+                        inputs: vec![LpvmVal::IntLit(45_123)],
+                        outputs: vec![reg("s1", handle_ty.clone())],
+                    },
+                    LpvmGoal::Call {
+                        callee: HOST_SOCK_CLOSE.into(),
+                        inputs: vec![LpvmVal::Reg("s0".into())],
+                        outputs: vec![],
+                    },
+                    LpvmGoal::Call {
+                        callee: HOST_SOCK_CLOSE.into(),
+                        inputs: vec![LpvmVal::Reg("s1".into())],
+                        outputs: vec![],
+                    },
+                ],
+                end: LpvmEnd::Done,
+            },
+        },
+    ]};
+
+    let extern_sigs: Vec<ExternSig> = host
+        .iter_specs()
+        .map(|(_, sig, _)| sig.clone())
+        .collect();
+    verify_module(&driver_mod, &extern_sigs).expect("driver test module must pass verify_module");
+
+    let (t_outs, t_trace) = eval_proc_with_host(&driver_mod, "timer_cycle", vec![], 64, &mut host)
+        .expect("timer_cycle must succeed");
+    assert_eq!(
+        t_outs,
+        vec![RtVal::Bool(false), RtVal::Bool(true), RtVal::Int(8_500)]
+    );
+    assert!(t_trace.live_handles.is_empty());
+    assert_eq!(t_trace.closed_handles, vec![1]);
+    assert_eq!(drivers.timer.active_count(), 0);
+
+    // Virtual loopback: full recv + truncation.
+    let (s_outs, s_trace) = eval_proc_with_host(
+        &driver_mod,
+        "sock_cycle",
+        vec![RtVal::Int(0), RtVal::Int(2)],
+        64,
+        &mut host,
+    )
+    .expect("sock_cycle virtual loopback must succeed");
+    assert_eq!(s_outs[0], RtVal::Int(40_000));
+    assert_eq!(s_outs[1], RtVal::Int(0));
+    assert_eq!(s_outs[2], RtVal::Int(4));
+    assert_eq!(
+        s_outs[3].as_frozen_bytes(),
+        Some(&[b'P' as i64, b'I' as i64][..])
+    );
+    assert!(s_trace.live_handles.is_empty());
+    assert_eq!(s_trace.closed_handles, vec![1, 2]);
+    assert_eq!(drivers.socket.active_count(), 0);
+
+    // Unknown handle traps cleanly with HostTrap without panicking.
+    let err_unknown = eval_proc_with_host(
+        &driver_mod,
+        "bad_unknown_timer",
+        vec![RtVal::handle(999, "foreign")],
+        64,
+        &mut host,
+    )
+    .expect_err("unknown timer handle must trap");
+    assert!(matches!(err_unknown, EvalError::HostTrap { .. }));
+
+    // Duplicate port bind traps cleanly with HostTrap.
+    let err_dup = eval_proc_with_host(&driver_mod, "dup_bind_port", vec![], 64, &mut host)
+        .expect_err("duplicate loopback port bind must trap");
+    assert!(matches!(err_dup, EvalError::HostTrap { .. }));
+
+    // 4. Real OS `os_udp_loopback` mode (strictly 127.0.0.1).
+    let os_sock = LoopbackSocketDriver::os_udp_loopback();
+    let mut os_host = HostRegistry::new();
+    let os_timer = TimerDriver::with_clock(ClockDriver::os_monotonic());
+    os_timer.clock().register(&mut os_host).expect("os clock");
+    os_timer.register(&mut os_host).expect("os timer");
+    os_sock.register(&mut os_host).expect("os udp loopback");
+    match eval_proc_with_host(
+        &driver_mod,
+        "sock_cycle",
+        vec![RtVal::Int(0), RtVal::Int(64)],
+        64,
+        &mut os_host,
+    ) {
+        Ok((os_outs, os_trace)) => {
+            if let RtVal::Int(port) = os_outs[0] {
+                assert!((1..=65535).contains(&port));
+            } else {
+                panic!("expected Int port");
+            }
+            assert_eq!(os_outs[1], RtVal::Int(0));
+            assert_eq!(os_outs[2], RtVal::Int(4));
+            assert_eq!(
+                os_outs[3].as_frozen_bytes(),
+                Some(&[b'P' as i64, b'I' as i64, b'N' as i64, b'G' as i64][..])
+            );
+            assert!(os_trace.live_handles.is_empty());
+            assert_eq!(os_trace.closed_handles, vec![1, 2]);
+            assert_eq!(os_sock.active_count(), 0);
+        }
+        Err(EvalError::HostTrap { message, .. })
+            if message.contains("Operation not permitted")
+                || message.contains("Permission denied") =>
+        {
+            // Restricted OS sandbox without loopback bind permission: trap cleanly without panicking.
+            assert_eq!(os_sock.active_count(), 0);
+        }
+        Err(other) => panic!("unexpected os_udp_loopback error: {other}"),
+    }
+}

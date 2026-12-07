@@ -26,6 +26,11 @@ pub mod runtime;
 pub use bridge::{
     DispatchEffectTarget, DispatchTriggerSource, ParallelTagPlan, ReactionDispatchAbi,
 };
+pub use laminar_lpvm::{
+    ClockDriver, LoopbackSocketDriver, OsHostDrivers, TimerDriver, HOST_CLOCK_NOW_NS,
+    HOST_SOCK_BIND_LOOPBACK, HOST_SOCK_CLOSE, HOST_SOCK_LOCAL_PORT, HOST_SOCK_RECV,
+    HOST_SOCK_SEND_TO, HOST_TIMER_ARM, HOST_TIMER_CANCEL, HOST_TIMER_IS_READY,
+};
 pub use laminar_verify::{
     GoalCoord, OverflowPolicy, OverflowSafeSet, VerifyConfig, VerifyReport, ERR_INT_OVERFLOW,
 };
@@ -7693,5 +7698,1571 @@ mod tests {
             "expected witness `len(pkt_0) = 0`, got: {}",
             neg_oob_diags[0].violation
         );
+    }
+
+    #[test]
+    fn bug_012_linear_sum_case_discarding_unrestricted_arm_passes_pipeline_and_stage5() {
+        let f = "bug_012_linear_sum.lam";
+        let int_ty = PlainType::int();
+        let bool_ty = PlainType::bool_ty();
+        let buf_ty = PlainType::resource("Buf");
+        let res_ty = PlainType::sum(buf_ty.clone(), int_ty.clone());
+        let nested_ty = PlainType::sum(PlainType::unit(), res_ty.clone());
+
+        let externs = vec![
+            ExternProcDecl::plain(
+                "alloc_buf",
+                vec![ProcParam::value("seed", int_ty.clone(), pt(f, 1, 23))],
+                buf_ty.clone(),
+                pt(f, 1, 1),
+            ),
+            ExternProcDecl::plain(
+                "checksum_and_free",
+                vec![ProcParam::value("b", buf_ty.clone(), pt(f, 2, 31))],
+                int_ty.clone(),
+                pt(f, 2, 1),
+            ),
+        ];
+
+        // `unwrap_or_zero(r: Buf + Int) -> Int` matching `inl(b) => checksum_and_free(b)`,
+        // `inr(_err) => 0` (dead unrestricted `Int` payload on linear sum!).
+        let unwrap_or_zero = FlowProcDecl::plain(
+            "unwrap_or_zero",
+            vec![ProcParam::value("r", res_ty.clone(), pt(f, 5, 21))],
+            int_ty.clone(),
+            Expr::case_sum(
+                Expr::var("r", pt(f, 6, 8)),
+                "b",
+                Expr::call(
+                    "checksum_and_free",
+                    vec![CallArg::Val(Expr::var("b", pt(f, 7, 29)))],
+                    pt(f, 7, 11),
+                ),
+                "err",
+                Expr::int(0, pt(f, 8, 15)),
+                pt(f, 6, 3),
+            ),
+            pt(f, 5, 1),
+        );
+
+        let run_both = FlowProcDecl::plain(
+            "run_both",
+            vec![ProcParam::value("flag", bool_ty.clone(), pt(f, 11, 15))],
+            int_ty.clone(),
+            Expr::let_in(
+                "r",
+                Expr::if_expr(
+                    Expr::var("flag", pt(f, 12, 14)),
+                    Expr::inl(
+                        Expr::call(
+                            "alloc_buf",
+                            vec![CallArg::Val(Expr::int(42, pt(f, 13, 19)))],
+                            pt(f, 13, 9),
+                        ),
+                        int_ty.clone(),
+                        pt(f, 13, 5),
+                    ),
+                    Expr::inr(buf_ty.clone(), Expr::int(500, pt(f, 15, 9)), pt(f, 15, 5)),
+                    pt(f, 12, 11),
+                ),
+                Expr::call(
+                    "unwrap_or_zero",
+                    vec![CallArg::Val(Expr::var("r", pt(f, 17, 18)))],
+                    pt(f, 17, 3),
+                ),
+                pt(f, 12, 3),
+            ),
+            pt(f, 11, 1),
+        );
+
+        // Nested 3-variant linear sum `1 + (Buf + Int)` discarding both `1` and `Int`.
+        let nested_unwrap = FlowProcDecl::plain(
+            "nested_unwrap",
+            vec![ProcParam::value("m", nested_ty, pt(f, 20, 20))],
+            int_ty.clone(),
+            Expr::case_sum(
+                Expr::var("m", pt(f, 21, 8)),
+                "u",
+                Expr::int(1, pt(f, 22, 12)),
+                "inner",
+                Expr::case_sum(
+                    Expr::var("inner", pt(f, 23, 19)),
+                    "b",
+                    Expr::call(
+                        "checksum_and_free",
+                        vec![CallArg::Val(Expr::var("b", pt(f, 24, 31)))],
+                        pt(f, 24, 13),
+                    ),
+                    "dead_code",
+                    Expr::int(2, pt(f, 25, 22)),
+                    pt(f, 23, 14),
+                ),
+                pt(f, 21, 3),
+            ),
+            pt(f, 20, 1),
+        );
+
+        let unit = ProgramUnit::from_flow(FlowModule {
+            externs,
+            procs: vec![unwrap_or_zero, run_both, nested_unwrap],
+        });
+
+        // Must pass Stage-4 `verify_and_optimize` AND Stage-5 `verify_module` (`TV-4` clean)!
+        let artifact = compile_and_verify(&unit, &CompileOptions::with_strict_i64())
+            .expect("BUG-012 linear-sum owned case discarding dead unrestricted arm must verify");
+
+        let (outs_true, tr_true) =
+            run_proc(&artifact, "run_both", vec![RtVal::Bool(true)], DEFAULT_STEP_BUDGET)
+                .expect("run_both(true) must succeed");
+        assert_eq!(outs_true, vec![RtVal::Int(42)]);
+        assert!(tr_true.live_bufs.is_empty());
+        assert_eq!(tr_true.freed_bufs, vec![1]);
+
+        let (outs_false, tr_false) =
+            run_proc(&artifact, "run_both", vec![RtVal::Bool(false)], DEFAULT_STEP_BUDGET)
+                .expect("run_both(false) must succeed");
+        assert_eq!(outs_false, vec![RtVal::Int(0)]);
+        assert!(tr_false.live_bufs.is_empty());
+
+        let (outs_nested_err, tr_nested_err) = run_proc(
+            &artifact,
+            "nested_unwrap",
+            vec![RtVal::Inr(Some(Box::new(RtVal::Inr(Some(Box::new(
+                RtVal::Int(999),
+            ))))))],
+            DEFAULT_STEP_BUDGET,
+        )
+        .expect("nested_unwrap(Inr(Inr(999))) must succeed");
+        assert_eq!(outs_nested_err, vec![RtVal::Int(2)]);
+        assert!(tr_nested_err.live_bufs.is_empty());
+    }
+
+    #[test]
+    fn spec_018_bitwise_i64_and_os_host_drivers_pipeline() {
+        use laminar_flow::{E_FLOW_TYPE_MISMATCH, E_FLOW_UNCONSUMED_LINEAR};
+        use laminar_lpvm::{
+            EvalError, ExternSig, HostPurity, HostRegistry, E_FFI_BUILTIN_SHADOW,
+        };
+        use laminar_verify::ERR_NONTERMINATING_RECURSION;
+
+        use crate::{
+            run_proc_with_host, validate_host_bindings, ClockDriver, LoopbackSocketDriver,
+            ShutdownMode, TimerDriver, E_FFI_PARALLEL_EFFECT_RACE, HOST_CLOCK_NOW_NS,
+            HOST_SOCK_BIND_LOOPBACK, HOST_SOCK_CLOSE, HOST_SOCK_LOCAL_PORT, HOST_SOCK_RECV,
+            HOST_SOCK_SEND_TO, HOST_TIMER_ARM, HOST_TIMER_CANCEL, HOST_TIMER_IS_READY,
+        };
+
+        let f = "spec018.lam";
+        let int_ty = PlainType::int();
+        let bool_ty = PlainType::bool_ty();
+        let buf_ty = PlainType::resource("Buf");
+        let handle_ty = PlainType::resource("Handle");
+        let bytes_ty = PlainType::shared(PlainType::resource("Bytes"));
+
+        let bitwise_externs = vec![
+            ExternProcDecl::plain(
+                "bitand_i64",
+                vec![
+                    ProcParam::value("a", int_ty.clone(), pt(f, 1, 24)),
+                    ProcParam::value("b", int_ty.clone(), pt(f, 1, 32)),
+                ],
+                int_ty.clone(),
+                pt(f, 1, 1),
+            ),
+            ExternProcDecl::plain(
+                "bitor_i64",
+                vec![
+                    ProcParam::value("a", int_ty.clone(), pt(f, 2, 23)),
+                    ProcParam::value("b", int_ty.clone(), pt(f, 2, 31)),
+                ],
+                int_ty.clone(),
+                pt(f, 2, 1),
+            ),
+            ExternProcDecl::plain(
+                "bitxor_i64",
+                vec![
+                    ProcParam::value("a", int_ty.clone(), pt(f, 3, 24)),
+                    ProcParam::value("b", int_ty.clone(), pt(f, 3, 32)),
+                ],
+                int_ty.clone(),
+                pt(f, 3, 1),
+            ),
+            ExternProcDecl::plain(
+                "shl_i64",
+                vec![
+                    ProcParam::value("a", int_ty.clone(), pt(f, 4, 21)),
+                    ProcParam::value("shift", int_ty.clone(), pt(f, 4, 29)),
+                ],
+                int_ty.clone(),
+                pt(f, 4, 1),
+            ),
+            ExternProcDecl::plain(
+                "lshr_i64",
+                vec![
+                    ProcParam::value("a", int_ty.clone(), pt(f, 5, 22)),
+                    ProcParam::value("shift", int_ty.clone(), pt(f, 5, 30)),
+                ],
+                int_ty.clone(),
+                pt(f, 5, 1),
+            ),
+            ExternProcDecl::plain(
+                "rotr_i64",
+                vec![
+                    ProcParam::value("a", int_ty.clone(), pt(f, 6, 22)),
+                    ProcParam::value("shift", int_ty.clone(), pt(f, 6, 30)),
+                ],
+                int_ty.clone(),
+                pt(f, 6, 1),
+            ),
+            ExternProcDecl::plain(
+                "wrapping_add_i64",
+                vec![
+                    ProcParam::value("a", int_ty.clone(), pt(f, 7, 30)),
+                    ProcParam::value("b", int_ty.clone(), pt(f, 7, 38)),
+                ],
+                int_ty.clone(),
+                pt(f, 7, 1),
+            ),
+            ExternProcDecl::plain(
+                "assert_le",
+                vec![
+                    ProcParam::value("a", int_ty.clone(), pt(f, 8, 23)),
+                    ProcParam::value("b", int_ty.clone(), pt(f, 8, 31)),
+                ],
+                PlainType::unit(),
+                pt(f, 8, 1),
+            ),
+            ExternProcDecl::plain(
+                "assert_eq",
+                vec![
+                    ProcParam::value("a", int_ty.clone(), pt(f, 9, 23)),
+                    ProcParam::value("b", int_ty.clone(), pt(f, 9, 31)),
+                ],
+                PlainType::unit(),
+                pt(f, 9, 1),
+            ),
+            ExternProcDecl::plain(
+                "assert_gt",
+                vec![
+                    ProcParam::value("a", int_ty.clone(), pt(f, 10, 23)),
+                    ProcParam::value("b", int_ty.clone(), pt(f, 10, 31)),
+                ],
+                PlainType::unit(),
+                pt(f, 10, 1),
+            ),
+        ];
+
+        // ------------------------------------------------------------------
+        // 1. POS-01: SipHash/ARX mixer, low_octet, high_octet, edge identities,
+        //    and lock-free parallel bitwise reactor under `--strict-i64`.
+        // ------------------------------------------------------------------
+        let arx_round = FlowProcDecl::plain(
+            "arx_round",
+            vec![
+                ProcParam::value("v0", int_ty.clone(), pt(f, 12, 16)),
+                ProcParam::value("v1", int_ty.clone(), pt(f, 12, 25)),
+                ProcParam::value("key", int_ty.clone(), pt(f, 12, 34)),
+            ],
+            int_ty.clone(),
+            Expr::let_in(
+                "s0",
+                Expr::call(
+                    "wrapping_add_i64",
+                    vec![
+                        CallArg::Val(Expr::var("v0", pt(f, 13, 30))),
+                        CallArg::Val(Expr::var("v1", pt(f, 13, 34))),
+                    ],
+                    pt(f, 13, 12),
+                ),
+                Expr::let_in(
+                    "r1",
+                    Expr::call(
+                        "rotr_i64",
+                        vec![
+                            CallArg::Val(Expr::var("v1", pt(f, 14, 21))),
+                            CallArg::Val(Expr::int(51, pt(f, 14, 25))),
+                        ],
+                        pt(f, 14, 12),
+                    ),
+                    Expr::let_in(
+                        "x1",
+                        Expr::call(
+                            "bitxor_i64",
+                            vec![
+                                CallArg::Val(Expr::var("r1", pt(f, 15, 23))),
+                                CallArg::Val(Expr::var("s0", pt(f, 15, 27))),
+                            ],
+                            pt(f, 15, 12),
+                        ),
+                        Expr::let_in(
+                            "hi",
+                            Expr::call(
+                                "shl_i64",
+                                vec![
+                                    CallArg::Val(Expr::var("x1", pt(f, 16, 20))),
+                                    CallArg::Val(Expr::int(3, pt(f, 16, 24))),
+                                ],
+                                pt(f, 16, 12),
+                            ),
+                            Expr::let_in(
+                                "lo",
+                                Expr::call(
+                                    "lshr_i64",
+                                    vec![
+                                        CallArg::Val(Expr::var("key", pt(f, 17, 21))),
+                                        CallArg::Val(Expr::int(5, pt(f, 17, 26))),
+                                    ],
+                                    pt(f, 17, 12),
+                                ),
+                                Expr::call(
+                                    "bitor_i64",
+                                    vec![
+                                        CallArg::Val(Expr::call(
+                                            "bitxor_i64",
+                                            vec![
+                                                CallArg::Val(Expr::var("s0", pt(f, 18, 24))),
+                                                CallArg::Val(Expr::var("hi", pt(f, 18, 28))),
+                                            ],
+                                            pt(f, 18, 13),
+                                        )),
+                                        CallArg::Val(Expr::var("lo", pt(f, 18, 33))),
+                                    ],
+                                    pt(f, 18, 3),
+                                ),
+                                pt(f, 17, 3),
+                            ),
+                            pt(f, 16, 3),
+                        ),
+                        pt(f, 15, 3),
+                    ),
+                    pt(f, 14, 3),
+                ),
+                pt(f, 13, 3),
+            ),
+            pt(f, 12, 1),
+        );
+
+        let low_octet = FlowProcDecl::plain(
+            "low_octet",
+            vec![ProcParam::value("word", int_ty.clone(), pt(f, 22, 16))],
+            int_ty.clone(),
+            Expr::let_in(
+                "b",
+                Expr::call(
+                    "bitand_i64",
+                    vec![
+                        CallArg::Val(Expr::var("word", pt(f, 23, 22))),
+                        CallArg::Val(Expr::int(255, pt(f, 23, 28))),
+                    ],
+                    pt(f, 23, 11),
+                ),
+                Expr::let_in(
+                    "_a1",
+                    Expr::call(
+                        "assert_le",
+                        vec![
+                            CallArg::Val(Expr::int(0, pt(f, 24, 13))),
+                            CallArg::Val(Expr::var("b", pt(f, 24, 16))),
+                        ],
+                        pt(f, 24, 3),
+                    ),
+                    Expr::let_in(
+                        "_a2",
+                        Expr::call(
+                            "assert_le",
+                            vec![
+                                CallArg::Val(Expr::var("b", pt(f, 25, 13))),
+                                CallArg::Val(Expr::int(255, pt(f, 25, 16))),
+                            ],
+                            pt(f, 25, 3),
+                        ),
+                        Expr::var("b", pt(f, 26, 3)),
+                        pt(f, 25, 3),
+                    ),
+                    pt(f, 24, 3),
+                ),
+                pt(f, 23, 3),
+            ),
+            pt(f, 22, 1),
+        );
+
+        let high_octet = FlowProcDecl::plain(
+            "high_octet",
+            vec![ProcParam::value("word", int_ty.clone(), pt(f, 30, 17))],
+            int_ty.clone(),
+            Expr::let_in(
+                "b",
+                Expr::call(
+                    "lshr_i64",
+                    vec![
+                        CallArg::Val(Expr::var("word", pt(f, 31, 20))),
+                        CallArg::Val(Expr::int(56, pt(f, 31, 26))),
+                    ],
+                    pt(f, 31, 11),
+                ),
+                Expr::let_in(
+                    "_a1",
+                    Expr::call(
+                        "assert_le",
+                        vec![
+                            CallArg::Val(Expr::int(0, pt(f, 32, 13))),
+                            CallArg::Val(Expr::var("b", pt(f, 32, 16))),
+                        ],
+                        pt(f, 32, 3),
+                    ),
+                    Expr::let_in(
+                        "_a2",
+                        Expr::call(
+                            "assert_le",
+                            vec![
+                                CallArg::Val(Expr::var("b", pt(f, 33, 13))),
+                                CallArg::Val(Expr::int(255, pt(f, 33, 16))),
+                            ],
+                            pt(f, 33, 3),
+                        ),
+                        Expr::var("b", pt(f, 34, 3)),
+                        pt(f, 33, 3),
+                    ),
+                    pt(f, 32, 3),
+                ),
+                pt(f, 31, 3),
+            ),
+            pt(f, 30, 1),
+        );
+
+        let bitwise_edges = FlowProcDecl::plain(
+            "bitwise_edge_identities",
+            vec![],
+            int_ty.clone(),
+            Expr::let_in(
+                "r0",
+                Expr::call(
+                    "rotr_i64",
+                    vec![
+                        CallArg::Val(Expr::int(1, pt(f, 38, 21))),
+                        CallArg::Val(Expr::int(0, pt(f, 38, 24))),
+                    ],
+                    pt(f, 38, 12),
+                ),
+                Expr::let_in(
+                    "r64",
+                    Expr::call(
+                        "rotr_i64",
+                        vec![
+                            CallArg::Val(Expr::int(1, pt(f, 39, 22))),
+                            CallArg::Val(Expr::int(64, pt(f, 39, 25))),
+                        ],
+                        pt(f, 39, 13),
+                    ),
+                    Expr::let_in(
+                        "r1",
+                        Expr::call(
+                            "rotr_i64",
+                            vec![
+                                CallArg::Val(Expr::int(1, pt(f, 40, 21))),
+                                CallArg::Val(Expr::int(1, pt(f, 40, 24))),
+                            ],
+                            pt(f, 40, 12),
+                        ),
+                        Expr::let_in(
+                            "sr",
+                            Expr::call(
+                                "lshr_i64",
+                                vec![
+                                    CallArg::Val(Expr::int(-1, pt(f, 41, 21))),
+                                    CallArg::Val(Expr::int(1, pt(f, 41, 25))),
+                                ],
+                                pt(f, 41, 12),
+                            ),
+                            Expr::let_in(
+                                "sl",
+                                Expr::call(
+                                    "shl_i64",
+                                    vec![
+                                        CallArg::Val(Expr::int(1, pt(f, 42, 20))),
+                                        CallArg::Val(Expr::int(63, pt(f, 42, 23))),
+                                    ],
+                                    pt(f, 42, 12),
+                                ),
+                                Expr::let_in(
+                                    "_e1",
+                                    Expr::call(
+                                        "assert_eq",
+                                        vec![
+                                            CallArg::Val(Expr::var("r0", pt(f, 43, 13))),
+                                            CallArg::Val(Expr::int(1, pt(f, 43, 17))),
+                                        ],
+                                        pt(f, 43, 3),
+                                    ),
+                                    Expr::let_in(
+                                        "_e2",
+                                        Expr::call(
+                                            "assert_eq",
+                                            vec![
+                                                CallArg::Val(Expr::var("r64", pt(f, 44, 13))),
+                                                CallArg::Val(Expr::int(1, pt(f, 44, 18))),
+                                            ],
+                                            pt(f, 44, 3),
+                                        ),
+                                        Expr::let_in(
+                                            "_e3",
+                                            Expr::call(
+                                                "assert_eq",
+                                                vec![
+                                                    CallArg::Val(Expr::var("r1", pt(f, 45, 13))),
+                                                    CallArg::Val(Expr::int(i64::MIN, pt(f, 45, 17))),
+                                                ],
+                                                pt(f, 45, 3),
+                                            ),
+                                            Expr::let_in(
+                                                "_e4",
+                                                Expr::call(
+                                                    "assert_eq",
+                                                    vec![
+                                                        CallArg::Val(Expr::var("sr", pt(f, 46, 13))),
+                                                        CallArg::Val(Expr::int(i64::MAX, pt(f, 46, 17))),
+                                                    ],
+                                                    pt(f, 46, 3),
+                                                ),
+                                                Expr::let_in(
+                                                    "_e5",
+                                                    Expr::call(
+                                                        "assert_eq",
+                                                        vec![
+                                                            CallArg::Val(Expr::var("sl", pt(f, 47, 13))),
+                                                            CallArg::Val(Expr::int(i64::MIN, pt(f, 47, 17))),
+                                                        ],
+                                                        pt(f, 47, 3),
+                                                    ),
+                                                    Expr::var("r1", pt(f, 48, 3)),
+                                                    pt(f, 47, 3),
+                                                ),
+                                                pt(f, 46, 3),
+                                            ),
+                                            pt(f, 45, 3),
+                                        ),
+                                        pt(f, 44, 3),
+                                    ),
+                                    pt(f, 43, 3),
+                                ),
+                                pt(f, 42, 3),
+                            ),
+                            pt(f, 41, 3),
+                        ),
+                        pt(f, 40, 3),
+                    ),
+                    pt(f, 39, 3),
+                ),
+                pt(f, 38, 3),
+            ),
+            pt(f, 37, 1),
+        );
+
+        let pos01_unit = ProgramUnit::from_flow(FlowModule {
+            externs: bitwise_externs.clone(),
+            procs: vec![arx_round, low_octet, high_octet, bitwise_edges],
+        })
+        .with_contract(
+            "arx_round",
+            ProcContracts {
+                requires: vec![],
+                ensures: vec![
+                    atom(CmpOp::Le, cst(i64::MIN), var("result")),
+                    atom(CmpOp::Le, var("result"), cst(i64::MAX)),
+                ],
+                decreases: None,
+            },
+        )
+        .with_contract(
+            "low_octet",
+            ProcContracts {
+                requires: vec![],
+                ensures: vec![
+                    atom(CmpOp::Le, cst(0), var("result")),
+                    atom(CmpOp::Le, var("result"), cst(255)),
+                ],
+                decreases: None,
+            },
+        )
+        .with_contract(
+            "high_octet",
+            ProcContracts {
+                requires: vec![],
+                ensures: vec![
+                    atom(CmpOp::Le, cst(0), var("result")),
+                    atom(CmpOp::Le, var("result"), cst(255)),
+                ],
+                decreases: None,
+            },
+        )
+        .with_contract(
+            "bitwise_edge_identities",
+            ProcContracts {
+                requires: vec![],
+                ensures: vec![atom(CmpOp::Eq, var("result"), cst(i64::MIN))],
+                decreases: None,
+            },
+        );
+
+        let pos01_art = compile_and_verify(&pos01_unit, &CompileOptions::with_strict_i64())
+            .expect("POS-01 bitwise/shift/rotate module must verify under --strict-i64");
+        assert!(
+            pos01_art.overflow_safe.is_empty(),
+            "bitwise/wrapping ops must never enter OverflowSafeSet"
+        );
+        for p in &pos01_art.lpvm.procs {
+            assert!(
+                !body_contains_assert(&p.body),
+                "all proven asserts in {} must be erased",
+                p.name
+            );
+        }
+        // Zero HostRegistry entries required for all 6 bitwise builtins!
+        validate_host_bindings(&pos01_art, &HostRegistry::new())
+            .expect("bitwise builtins require zero HostRegistry entries");
+
+        let (arx_out, _) = run_proc(
+            &pos01_art,
+            "arx_round",
+            vec![
+                RtVal::Int(i64::MAX),
+                RtVal::Int(i64::MIN),
+                RtVal::Int(-1),
+            ],
+            DEFAULT_STEP_BUDGET,
+        )
+        .expect("arx_round must evaluate without overflow");
+        let expected_arx = {
+            let v0 = i64::MAX;
+            let v1 = i64::MIN;
+            let key = -1i64;
+            let s0 = v0.wrapping_add(v1);
+            let r1 = (v1 as u64).rotate_right(51) as i64;
+            let x1 = r1 ^ s0;
+            let hi = ((x1 as u64) << 3) as i64;
+            let lo = ((key as u64) >> 5) as i64;
+            (s0 ^ hi) | lo
+        };
+        assert_eq!(arx_out, vec![RtVal::Int(expected_arx)]);
+
+        let (lo_out, _) = run_proc(
+            &pos01_art,
+            "low_octet",
+            vec![RtVal::Int(-1)],
+            DEFAULT_STEP_BUDGET,
+        )
+        .unwrap();
+        assert_eq!(lo_out, vec![RtVal::Int(255)]);
+        let (hi_out, _) = run_proc(
+            &pos01_art,
+            "high_octet",
+            vec![RtVal::Int(-1)],
+            DEFAULT_STEP_BUDGET,
+        )
+        .unwrap();
+        assert_eq!(hi_out, vec![RtVal::Int(255)]);
+        let (edge_out, _) = run_proc(
+            &pos01_art,
+            "bitwise_edge_identities",
+            vec![],
+            DEFAULT_STEP_BUDGET,
+        )
+        .unwrap();
+        assert_eq!(edge_out, vec![RtVal::Int(i64::MIN)]);
+
+        // ------------------------------------------------------------------
+        // 2. NEG-01: Unsound ordering, non-terminating lshr variant,
+        //    E-FFI-BUILTIN-SHADOW, and E-FLOW-TYPE-MISMATCH.
+        // ------------------------------------------------------------------
+        let neg_xor_unit = ProgramUnit::from_flow(FlowModule {
+            externs: bitwise_externs.clone(),
+            procs: vec![FlowProcDecl::plain(
+                "bad_xor_gt",
+                vec![ProcParam::value("x", int_ty.clone(), pt(f, 52, 17))],
+                int_ty.clone(),
+                Expr::let_in(
+                    "y",
+                    Expr::call(
+                        "bitxor_i64",
+                        vec![
+                            CallArg::Val(Expr::var("x", pt(f, 53, 22))),
+                            CallArg::Val(Expr::int(1, pt(f, 53, 25))),
+                        ],
+                        pt(f, 53, 11),
+                    ),
+                    Expr::let_in(
+                        "_a",
+                        Expr::call(
+                            "assert_gt",
+                            vec![
+                                CallArg::Val(Expr::var("y", pt(f, 54, 13))),
+                                CallArg::Val(Expr::var("x", pt(f, 54, 16))),
+                            ],
+                            pt(f, 54, 3),
+                        ),
+                        Expr::var("y", pt(f, 55, 3)),
+                        pt(f, 54, 3),
+                    ),
+                    pt(f, 53, 3),
+                ),
+                pt(f, 52, 1),
+            )],
+        });
+        let neg_xor_diags = compile_and_verify(&neg_xor_unit, &CompileOptions::with_strict_i64())
+            .expect_err("NEG-01 A bad_xor_gt must fail");
+        assert!(neg_xor_diags.iter().any(|d| d.code == ERR_UNPROVEN_ASSERT));
+
+        let neg_shift_unit = ProgramUnit::from_flow(FlowModule {
+            externs: bitwise_externs.clone(),
+            procs: vec![FlowProcDecl::plain(
+                "bad_shift_loop",
+                vec![ProcParam::value("n", int_ty.clone(), pt(f, 60, 21))],
+                int_ty.clone(),
+                Expr::if_expr(
+                    Expr::bin_op(
+                        BinOp::Eq,
+                        Expr::var("n", pt(f, 61, 6)),
+                        Expr::int(0, pt(f, 61, 11)),
+                        pt(f, 61, 6),
+                    ),
+                    Expr::int(0, pt(f, 62, 5)),
+                    Expr::let_in(
+                        "next",
+                        Expr::call(
+                            "lshr_i64",
+                            vec![
+                                CallArg::Val(Expr::var("n", pt(f, 64, 25))),
+                                CallArg::Val(Expr::int(1, pt(f, 64, 28))),
+                            ],
+                            pt(f, 64, 16),
+                        ),
+                        Expr::call(
+                            "bad_shift_loop",
+                            vec![CallArg::Val(Expr::var("next", pt(f, 65, 20)))],
+                            pt(f, 65, 5),
+                        ),
+                        pt(f, 64, 5),
+                    ),
+                    pt(f, 61, 3),
+                ),
+                pt(f, 60, 1),
+            )],
+        })
+        .with_contract(
+            "bad_shift_loop",
+            ProcContracts {
+                requires: vec![atom(CmpOp::Le, cst(0), var("n"))],
+                ensures: vec![],
+                decreases: Some(VarExpr::Term(var("n"))),
+            },
+        );
+        let neg_shift_diags =
+            compile_and_verify(&neg_shift_unit, &CompileOptions::with_strict_i64())
+                .expect_err("NEG-01 B bad_shift_loop must fail");
+        assert!(neg_shift_diags
+            .iter()
+            .any(|d| d.code == ERR_NONTERMINATING_RECURSION));
+
+        for op in [
+            "bitand_i64",
+            "bitor_i64",
+            "bitxor_i64",
+            "shl_i64",
+            "lshr_i64",
+            "rotr_i64",
+        ] {
+            let mut host = HostRegistry::new();
+            let diag = host
+                .register_raw(
+                    ExternSig::new(op, vec![int_ty.clone(), int_ty.clone()], vec![int_ty.clone()]),
+                    HostPurity::Pure,
+                    |_ctx, args| Ok(vec![args[0].clone()]),
+                )
+                .expect_err("HostRegistry shadowing bitwise builtin must fail");
+            assert_eq!(diag.code, E_FFI_BUILTIN_SHADOW);
+        }
+
+        let neg_ty_unit = ProgramUnit::from_flow(FlowModule {
+            externs: bitwise_externs,
+            procs: vec![FlowProcDecl::plain(
+                "bad_bit_ty",
+                vec![
+                    ProcParam::value("b", buf_ty, pt(f, 70, 17)),
+                    ProcParam::value("x", int_ty.clone(), pt(f, 70, 25)),
+                ],
+                int_ty.clone(),
+                Expr::call(
+                    "bitxor_i64",
+                    vec![
+                        CallArg::Val(Expr::var("b", pt(f, 71, 14))),
+                        CallArg::Val(Expr::var("x", pt(f, 71, 17))),
+                    ],
+                    pt(f, 71, 3),
+                ),
+                pt(f, 70, 1),
+            )],
+        });
+        let neg_ty_diags = compile_and_verify(&neg_ty_unit, &CompileOptions::new())
+            .expect_err("passing Buf to bitxor_i64 must fail Flow check");
+        assert!(neg_ty_diags
+            .iter()
+            .any(|d| d.code == E_FLOW_TYPE_MISMATCH));
+
+        // ------------------------------------------------------------------
+        // 3. POS-03: `DeadlineWatchdog` reactor with `ClockDriver` + `TimerDriver`
+        //    under `--strict-i64`, verified `1`-vs-`2` thread trace equivalence!
+        // ------------------------------------------------------------------
+        let timer_externs = vec![
+            ExternProcDecl::plain(HOST_CLOCK_NOW_NS, vec![], int_ty.clone(), pt(f, 80, 1)),
+            ExternProcDecl::plain(
+                HOST_TIMER_ARM,
+                vec![ProcParam::value("delay_ns", int_ty.clone(), pt(f, 81, 27))],
+                handle_ty.clone(),
+                pt(f, 81, 1),
+            ),
+            ExternProcDecl::plain(
+                HOST_TIMER_IS_READY,
+                vec![ProcParam::borrow("t", handle_ty.clone(), pt(f, 82, 32))],
+                bool_ty.clone(),
+                pt(f, 82, 1),
+            ),
+            ExternProcDecl::plain(
+                HOST_TIMER_CANCEL,
+                vec![ProcParam::value("t", handle_ty.clone(), pt(f, 83, 30))],
+                PlainType::unit(),
+                pt(f, 83, 1),
+            ),
+            ExternProcDecl::plain(
+                "assert_le",
+                vec![
+                    ProcParam::value("a", int_ty.clone(), pt(f, 84, 23)),
+                    ProcParam::value("b", int_ty.clone(), pt(f, 84, 31)),
+                ],
+                PlainType::unit(),
+                pt(f, 84, 1),
+            ),
+        ];
+
+        let sample_monotonic_ns = FlowProcDecl::plain(
+            "sample_monotonic_ns",
+            vec![],
+            int_ty.clone(),
+            Expr::let_in(
+                "now",
+                Expr::call(HOST_CLOCK_NOW_NS, vec![], pt(f, 86, 13)),
+                Expr::let_in(
+                    "_a",
+                    Expr::call(
+                        "assert_le",
+                        vec![
+                            CallArg::Val(Expr::int(0, pt(f, 87, 13))),
+                            CallArg::Val(Expr::var("now", pt(f, 87, 16))),
+                        ],
+                        pt(f, 87, 3),
+                    ),
+                    Expr::var("now", pt(f, 88, 3)),
+                    pt(f, 87, 3),
+                ),
+                pt(f, 86, 3),
+            ),
+            pt(f, 85, 1),
+        );
+
+        let mut watchdog = ReactorDecl::new("DeadlineWatchdog", pt(f, 90, 1));
+        watchdog.state = Some(StateDecl::uninit("timer", handle_ty.clone(), pt(f, 91, 3)));
+        watchdog
+            .outputs
+            .push(PortDecl::new("fired_at_ns", int_ty.clone(), pt(f, 92, 3)));
+        watchdog.actions.push(
+            ActionDecl::logical("tick", PlainType::unit(), pt(f, 93, 3))
+                .with_min_delay(1_000)
+                .with_min_spacing(0)
+                .with_policy(SpacingPolicy::Defer),
+        );
+
+        watchdog.reactions.push(ReactionDecl {
+            name: "boot".into(),
+            priority: Priority::Ordered(1),
+            state_flow: Some(FlowType::new(PlainType::unit(), handle_ty.clone())),
+            triggers: vec![TriggerBinding::startup(pt(f, 95, 17))],
+            sources: vec![],
+            effects: vec![],
+            actions: vec![ActionCapBinding::new("tick", pt(f, 96, 17))],
+            body: ReactionBody::new(ReactionBlock::done(vec![
+                ReactionOp::CallStepProc {
+                    callee: HOST_TIMER_ARM.into(),
+                    inputs: vec![LpvmVal::IntLit(5_000)],
+                    outputs: vec![TypedReg::new("t_init", handle_ty.clone())],
+                    span: pt(f, 97, 5),
+                },
+                ReactionOp::WriteState {
+                    val: LpvmVal::reg("t_init"),
+                    span: pt(f, 97, 5),
+                },
+                ReactionOp::ScheduleAction {
+                    action: "tick".into(),
+                    delay: LpvmVal::IntLit(0),
+                    payload: None,
+                    span: pt(f, 98, 5),
+                },
+            ])),
+            span: pt(f, 94, 3),
+        });
+
+        watchdog.reactions.push(ReactionDecl {
+            name: "poll".into(),
+            priority: Priority::Ordered(2),
+            state_flow: Some(FlowType::invariant(handle_ty.clone())),
+            triggers: vec![TriggerBinding::action("_tick", "tick", pt(f, 101, 17))],
+            sources: vec![],
+            effects: vec![EffectBinding::new(
+                PortRef::local("fired_at_ns"),
+                pt(f, 102, 17),
+            )],
+            actions: vec![ActionCapBinding::new("tick", pt(f, 103, 17))],
+            body: ReactionBody::with_state_in(
+                "timer_0",
+                ReactionBlock::switch_cmp(
+                    vec![ReactionOp::CallStepProc {
+                        callee: HOST_TIMER_IS_READY.into(),
+                        inputs: vec![LpvmVal::reg("timer_0")],
+                        outputs: vec![
+                            TypedReg::new("ready_0", bool_ty.clone()),
+                            TypedReg::new("timer_1", handle_ty.clone()),
+                        ],
+                        span: pt(f, 104, 5),
+                    }],
+                    CmpOp::Eq,
+                    LpvmVal::reg("ready_0"),
+                    LpvmVal::BoolLit(true),
+                    ReactionBlock::done(vec![
+                        ReactionOp::CallStepProc {
+                            callee: "sample_monotonic_ns".into(),
+                            inputs: vec![],
+                            outputs: vec![TypedReg::new("now_0", int_ty.clone())],
+                            span: pt(f, 106, 7),
+                        },
+                        ReactionOp::SetSharedPort {
+                            port: PortRef::local("fired_at_ns"),
+                            val: Some(LpvmVal::reg("now_0")),
+                            span: pt(f, 107, 7),
+                        },
+                        ReactionOp::WriteState {
+                            val: LpvmVal::reg("timer_1"),
+                            span: pt(f, 107, 7),
+                        },
+                    ]),
+                    ReactionBlock::done(vec![
+                        ReactionOp::ScheduleAction {
+                            action: "tick".into(),
+                            delay: LpvmVal::IntLit(0),
+                            payload: None,
+                            span: pt(f, 109, 7),
+                        },
+                        ReactionOp::WriteState {
+                            val: LpvmVal::reg("timer_1"),
+                            span: pt(f, 109, 7),
+                        },
+                    ]),
+                    pt(f, 105, 5),
+                ),
+            ),
+            span: pt(f, 100, 3),
+        });
+
+        watchdog.reactions.push(ReactionDecl {
+            name: "teardown".into(),
+            priority: Priority::Ordered(3),
+            state_flow: Some(FlowType::new(handle_ty.clone(), PlainType::unit())),
+            triggers: vec![TriggerBinding::shutdown(pt(f, 113, 17))],
+            sources: vec![],
+            effects: vec![],
+            actions: vec![],
+            body: ReactionBody::with_state_in(
+                "timer_0",
+                ReactionBlock::done(vec![ReactionOp::CallStepProc {
+                    callee: HOST_TIMER_CANCEL.into(),
+                    inputs: vec![LpvmVal::reg("timer_0")],
+                    outputs: vec![],
+                    span: pt(f, 114, 5),
+                }]),
+            ),
+            span: pt(f, 112, 3),
+        });
+
+        let watchdog_unit = ProgramUnit::from_flow(FlowModule {
+            externs: timer_externs.clone(),
+            procs: vec![sample_monotonic_ns],
+        })
+        .with_reactors(ReactorModule::new(vec![watchdog], "DeadlineWatchdog"))
+        .with_contract(
+            HOST_CLOCK_NOW_NS,
+            ProcContracts {
+                requires: vec![],
+                ensures: vec![atom(CmpOp::Le, cst(0), var("result"))],
+                decreases: None,
+            },
+        )
+        .with_contract(
+            HOST_TIMER_ARM,
+            ProcContracts {
+                requires: vec![atom(CmpOp::Le, cst(0), var("delay_ns"))],
+                ensures: vec![],
+                decreases: None,
+            },
+        )
+        .with_contract(
+            "sample_monotonic_ns",
+            ProcContracts {
+                requires: vec![],
+                ensures: vec![atom(CmpOp::Le, cst(0), var("result"))],
+                decreases: None,
+            },
+        );
+
+        let watchdog_art =
+            compile_and_verify(&watchdog_unit, &CompileOptions::with_strict_i64())
+                .expect("POS-03 DeadlineWatchdog must verify under --strict-i64");
+
+        let mut traces_by_threads = Vec::new();
+        for threads in [1usize, 2usize] {
+            let clock = ClockDriver::virtual_at(1_000, 2_500);
+            let timer = TimerDriver::with_clock(clock.clone());
+            let mut host = HostRegistry::new();
+            clock.register(&mut host).unwrap();
+            timer.register(&mut host).unwrap();
+
+            let mut sim = ReactorSim::with_default_states(&watchdog_art, DEFAULT_STEP_BUDGET)
+                .unwrap()
+                .with_threads(threads)
+                .unwrap();
+            let tr = sim
+                .run_timed_with_host(vec![(Tag::ORIGIN, vec![])], &mut host)
+                .expect("DeadlineWatchdog must execute cleanly");
+            assert_eq!(tr.steps.len(), 3, "expected tags (0,0), (1000,0), (2000,0)");
+            assert_eq!(tr.steps[0].tag, Tag::new(0, 0));
+            assert_eq!(tr.steps[0].root_outputs, vec![port_absent()]);
+            assert_eq!(tr.steps[1].tag, Tag::new(1_000, 0));
+            assert_eq!(tr.steps[1].root_outputs, vec![port_absent()]);
+            assert_eq!(tr.steps[2].tag, Tag::new(2_000, 0));
+            assert_eq!(
+                tr.steps[2].root_outputs,
+                vec![port_present(RtVal::Int(8_500))]
+            );
+            assert_eq!(clock.peek_ns(), 11_000);
+
+            let sd = sim
+                .shutdown_and_finalize(ShutdownMode::ImmediateDrain, &mut host)
+                .expect("DeadlineWatchdog shutdown must cancel timer handle");
+            assert!(sim.trace_snapshot().live_handles.is_empty());
+            assert_eq!(sd.closed_handles, vec![1]);
+            assert_eq!(timer.active_count(), 0);
+            let semantic_steps: Vec<_> = tr
+                .steps
+                .iter()
+                .map(|s| {
+                    (
+                        s.tag,
+                        s.state_after.clone(),
+                        s.root_outputs.clone(),
+                        s.exec_trace.live_bufs.clone(),
+                        s.exec_trace.live_handles.clone(),
+                        s.exec_trace.closed_handles.clone(),
+                    )
+                })
+                .collect();
+            traces_by_threads.push((
+                semantic_steps,
+                tr.final_state,
+                sd.shutdown_tag,
+                sd.drained_events,
+                sd.closed_handles,
+            ));
+        }
+        assert_eq!(
+            traces_by_threads[0], traces_by_threads[1],
+            "POS-03 DeadlineWatchdog 1-vs-2 thread traces must be identical"
+        );
+
+        // ------------------------------------------------------------------
+        // 4. POS-04: `loopback_ping_pong` under `--strict-i64` in virtual & OS UDP modes.
+        // ------------------------------------------------------------------
+        let sock_externs = vec![
+            ExternProcDecl::plain(
+                HOST_SOCK_BIND_LOOPBACK,
+                vec![ProcParam::value("port", int_ty.clone(), pt(f, 120, 36))],
+                handle_ty.clone(),
+                pt(f, 120, 1),
+            ),
+            ExternProcDecl::plain(
+                HOST_SOCK_LOCAL_PORT,
+                vec![ProcParam::borrow("s", handle_ty.clone(), pt(f, 121, 33))],
+                int_ty.clone(),
+                pt(f, 121, 1),
+            ),
+            ExternProcDecl::plain(
+                HOST_SOCK_SEND_TO,
+                vec![
+                    ProcParam::borrow("s", handle_ty.clone(), pt(f, 122, 30)),
+                    ProcParam::value("dst_port", int_ty.clone(), pt(f, 122, 48)),
+                    ProcParam::value("payload", bytes_ty.clone(), pt(f, 122, 62)),
+                ],
+                int_ty.clone(),
+                pt(f, 122, 1),
+            ),
+            ExternProcDecl::plain(
+                HOST_SOCK_RECV,
+                vec![
+                    ProcParam::borrow("s", handle_ty.clone(), pt(f, 123, 27)),
+                    ProcParam::value("max_len", int_ty.clone(), pt(f, 123, 45)),
+                ],
+                bytes_ty.clone(),
+                pt(f, 123, 1),
+            ),
+            ExternProcDecl::plain(
+                HOST_SOCK_CLOSE,
+                vec![ProcParam::value("s", handle_ty.clone(), pt(f, 124, 28))],
+                PlainType::unit(),
+                pt(f, 124, 1),
+            ),
+            ExternProcDecl::plain(
+                "len_bytes",
+                vec![ProcParam::value("s", bytes_ty.clone(), pt(f, 125, 22))],
+                int_ty.clone(),
+                pt(f, 125, 1),
+            ),
+            ExternProcDecl::plain(
+                "eq_bytes",
+                vec![
+                    ProcParam::value("a", bytes_ty.clone(), pt(f, 126, 21)),
+                    ProcParam::value("b", bytes_ty.clone(), pt(f, 126, 32)),
+                ],
+                bool_ty.clone(),
+                pt(f, 126, 1),
+            ),
+            ExternProcDecl::plain(
+                "assert_le",
+                vec![
+                    ProcParam::value("a", int_ty.clone(), pt(f, 127, 23)),
+                    ProcParam::value("b", int_ty.clone(), pt(f, 127, 31)),
+                ],
+                PlainType::unit(),
+                pt(f, 127, 1),
+            ),
+        ];
+
+        let ping_pong_proc = FlowProcDecl::plain(
+            "loopback_ping_pong",
+            vec![],
+            int_ty.clone(),
+            Expr::let_in(
+                "srv",
+                Expr::call(
+                    HOST_SOCK_BIND_LOOPBACK,
+                    vec![CallArg::Val(Expr::int(0, pt(f, 131, 37)))],
+                    pt(f, 131, 13),
+                ),
+                Expr::let_in(
+                    "cli",
+                    Expr::call(
+                        HOST_SOCK_BIND_LOOPBACK,
+                        vec![CallArg::Val(Expr::int(0, pt(f, 132, 37)))],
+                        pt(f, 132, 13),
+                    ),
+                    Expr::let_in(
+                        "srv_port",
+                        Expr::call(
+                            HOST_SOCK_LOCAL_PORT,
+                            vec![CallArg::Lens(LensExpr::var("srv", pt(f, 133, 39)))],
+                            pt(f, 133, 18),
+                        ),
+                        Expr::let_in(
+                            "sent",
+                            Expr::call(
+                                HOST_SOCK_SEND_TO,
+                                vec![
+                                    CallArg::Lens(LensExpr::var("cli", pt(f, 134, 33))),
+                                    CallArg::Val(Expr::var("srv_port", pt(f, 134, 38))),
+                                    CallArg::Val(Expr::bytes(b"PING".to_vec(), pt(f, 134, 48))),
+                                ],
+                                pt(f, 134, 14),
+                            ),
+                            Expr::let_in(
+                                "_a1",
+                                Expr::call(
+                                    "assert_le",
+                                    vec![
+                                        CallArg::Val(Expr::int(0, pt(f, 135, 13))),
+                                        CallArg::Val(Expr::var("sent", pt(f, 135, 16))),
+                                    ],
+                                    pt(f, 135, 3),
+                                ),
+                                Expr::let_in(
+                                    "_a2",
+                                    Expr::call(
+                                        "assert_le",
+                                        vec![
+                                            CallArg::Val(Expr::var("sent", pt(f, 136, 13))),
+                                            CallArg::Val(Expr::int(4, pt(f, 136, 19))),
+                                        ],
+                                        pt(f, 136, 3),
+                                    ),
+                                    Expr::let_in(
+                                        "rx",
+                                        Expr::call(
+                                            HOST_SOCK_RECV,
+                                            vec![
+                                                CallArg::Lens(LensExpr::var("srv", pt(f, 137, 28))),
+                                                CallArg::Val(Expr::int(64, pt(f, 137, 33))),
+                                            ],
+                                            pt(f, 137, 12),
+                                        ),
+                                        Expr::let_in(
+                                            "rx_len",
+                                            Expr::call(
+                                                "len_bytes",
+                                                vec![CallArg::Val(Expr::var("rx", pt(f, 138, 26)))],
+                                                pt(f, 138, 16),
+                                            ),
+                                            Expr::let_in(
+                                                "_a3",
+                                                Expr::call(
+                                                    "assert_le",
+                                                    vec![
+                                                        CallArg::Val(Expr::var(
+                                                            "rx_len",
+                                                            pt(f, 139, 13),
+                                                        )),
+                                                        CallArg::Val(Expr::int(64, pt(f, 139, 21))),
+                                                    ],
+                                                    pt(f, 139, 3),
+                                                ),
+                                                Expr::let_in(
+                                                    "ok",
+                                                    Expr::call(
+                                                        "eq_bytes",
+                                                        vec![
+                                                            CallArg::Val(Expr::var(
+                                                                "rx",
+                                                                pt(f, 140, 21),
+                                                            )),
+                                                            CallArg::Val(Expr::bytes(
+                                                                b"PING".to_vec(),
+                                                                pt(f, 140, 25),
+                                                            )),
+                                                        ],
+                                                        pt(f, 140, 12),
+                                                    ),
+                                                    Expr::let_in(
+                                                        "_c1",
+                                                        Expr::call(
+                                                            HOST_SOCK_CLOSE,
+                                                            vec![CallArg::Val(Expr::var(
+                                                                "cli",
+                                                                pt(f, 141, 19),
+                                                            ))],
+                                                            pt(f, 141, 3),
+                                                        ),
+                                                        Expr::let_in(
+                                                            "_c2",
+                                                            Expr::call(
+                                                                HOST_SOCK_CLOSE,
+                                                                vec![CallArg::Val(Expr::var(
+                                                                    "srv",
+                                                                    pt(f, 142, 19),
+                                                                ))],
+                                                                pt(f, 142, 3),
+                                                            ),
+                                                            Expr::if_expr(
+                                                                Expr::var("ok", pt(f, 143, 6)),
+                                                                Expr::var("sent", pt(f, 143, 11)),
+                                                                Expr::int(0, pt(f, 143, 24)),
+                                                                pt(f, 143, 3),
+                                                            ),
+                                                            pt(f, 142, 3),
+                                                        ),
+                                                        pt(f, 141, 3),
+                                                    ),
+                                                    pt(f, 140, 3),
+                                                ),
+                                                pt(f, 139, 3),
+                                            ),
+                                            pt(f, 138, 3),
+                                        ),
+                                        pt(f, 137, 3),
+                                    ),
+                                    pt(f, 136, 3),
+                                ),
+                                pt(f, 135, 3),
+                            ),
+                            pt(f, 134, 3),
+                        ),
+                        pt(f, 133, 3),
+                    ),
+                    pt(f, 132, 3),
+                ),
+                pt(f, 131, 3),
+            ),
+            pt(f, 130, 1),
+        );
+
+        let sock_unit = ProgramUnit::from_flow(FlowModule {
+            externs: sock_externs,
+            procs: vec![ping_pong_proc],
+        })
+        .with_contract(
+            HOST_SOCK_BIND_LOOPBACK,
+            ProcContracts {
+                requires: vec![
+                    atom(CmpOp::Le, cst(0), var("port")),
+                    atom(CmpOp::Le, var("port"), cst(65_535)),
+                ],
+                ensures: vec![],
+                decreases: None,
+            },
+        )
+        .with_contract(
+            HOST_SOCK_LOCAL_PORT,
+            ProcContracts {
+                requires: vec![],
+                ensures: vec![
+                    atom(CmpOp::Le, cst(0), var("result")),
+                    atom(CmpOp::Le, var("result"), cst(65_535)),
+                ],
+                decreases: None,
+            },
+        )
+        .with_contract(
+            HOST_SOCK_SEND_TO,
+            ProcContracts {
+                requires: vec![
+                    atom(CmpOp::Le, cst(0), var("dst_port")),
+                    atom(CmpOp::Le, var("dst_port"), cst(65_535)),
+                ],
+                ensures: vec![
+                    atom(CmpOp::Le, cst(0), var("result")),
+                    atom(CmpOp::Le, var("result"), meas("len", "payload")),
+                ],
+                decreases: None,
+            },
+        )
+        .with_contract(
+            HOST_SOCK_RECV,
+            ProcContracts {
+                requires: vec![atom(CmpOp::Le, cst(0), var("max_len"))],
+                ensures: vec![
+                    atom(CmpOp::Le, cst(0), meas("len", "result")),
+                    atom(CmpOp::Le, meas("len", "result"), var("max_len")),
+                ],
+                decreases: None,
+            },
+        )
+        .with_contract(
+            "loopback_ping_pong",
+            ProcContracts {
+                requires: vec![],
+                ensures: vec![
+                    atom(CmpOp::Le, cst(0), var("result")),
+                    atom(CmpOp::Le, var("result"), cst(4)),
+                ],
+                decreases: None,
+            },
+        );
+
+        let sock_art = compile_and_verify(&sock_unit, &CompileOptions::with_strict_i64())
+            .expect("POS-04 loopback_ping_pong must verify under --strict-i64");
+        assert!(
+            !body_contains_assert(&sock_art.lpvm.procs[0].body),
+            "all proven assertions in loopback_ping_pong must be erased"
+        );
+
+        // Virtual loopback execution
+        {
+            let vdrv = LoopbackSocketDriver::virtual_loopback();
+            let mut vhost = HostRegistry::new();
+            vdrv.register(&mut vhost).unwrap();
+            let (outs, tr) = run_proc_with_host(
+                &sock_art,
+                "loopback_ping_pong",
+                vec![],
+                DEFAULT_STEP_BUDGET,
+                &mut vhost,
+            )
+            .expect("POS-04 virtual loopback_ping_pong must succeed");
+            assert_eq!(outs, vec![RtVal::Int(4)]);
+            assert!(tr.live_handles.is_empty());
+            assert_eq!(tr.closed_handles, vec![1, 2]);
+            assert_eq!(vdrv.active_count(), 0);
+        }
+
+        // Real OS UDP loopback execution (strictly 127.0.0.1)
+        {
+            let os_drv = LoopbackSocketDriver::os_udp_loopback();
+            let mut os_host = HostRegistry::new();
+            os_drv.register(&mut os_host).unwrap();
+            match run_proc_with_host(
+                &sock_art,
+                "loopback_ping_pong",
+                vec![],
+                DEFAULT_STEP_BUDGET,
+                &mut os_host,
+            ) {
+                Ok((outs, tr)) => {
+                    assert_eq!(outs, vec![RtVal::Int(4)]);
+                    assert!(tr.live_handles.is_empty());
+                    assert_eq!(tr.closed_handles, vec![1, 2]);
+                    assert_eq!(os_drv.active_count(), 0);
+                }
+                Err(EvalError::HostTrap { message, .. })
+                    if message.contains("Operation not permitted")
+                        || message.contains("Permission denied") =>
+                {
+                    assert_eq!(os_drv.active_count(), 0);
+                }
+                Err(other) => panic!("unexpected OS loopback error: {other}"),
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // 5. NEG-04 A: Concurrent EffectRoot `host_clock_now_ns` under `--threads 2`
+        //    -> `E-FFI-PARALLEL-EFFECT-RACE` (succeeds under `--threads 1`).
+        // ------------------------------------------------------------------
+        let make_clock_child = |rname: &str, rxn_name: &str| {
+            let mut r = ReactorDecl::new(rname, pt(f, 150, 1));
+            r.state = Some(StateDecl::with_init("ts", int_ty.clone(), pt(f, 151, 3)));
+            r.inputs
+                .push(PortDecl::new("go", PlainType::unit(), pt(f, 152, 3)));
+            r.reactions.push(ReactionDecl {
+                name: rxn_name.into(),
+                priority: Priority::Ordered(1),
+                state_flow: Some(FlowType::invariant(int_ty.clone())),
+                triggers: vec![TriggerBinding::port("_g", PortRef::local("go"), pt(f, 154, 17))],
+                sources: vec![],
+                effects: vec![],
+                actions: vec![],
+                body: ReactionBody::with_state_in(
+                    "ts_0",
+                    ReactionBlock::done(vec![
+                        ReactionOp::CallStepProc {
+                            callee: HOST_CLOCK_NOW_NS.into(),
+                            inputs: vec![],
+                            outputs: vec![TypedReg::new("ts_1", int_ty.clone())],
+                            span: pt(f, 155, 5),
+                        },
+                        ReactionOp::WriteState {
+                            val: LpvmVal::reg("ts_1"),
+                            span: pt(f, 155, 5),
+                        },
+                    ]),
+                ),
+                span: pt(f, 153, 3),
+            });
+            r
+        };
+
+        let mut race_root = ReactorDecl::new("ClockRace", pt(f, 160, 1));
+        race_root
+            .inputs
+            .push(PortDecl::new("go", PlainType::unit(), pt(f, 161, 3)));
+        race_root
+            .children
+            .push(ChildDecl::new("left", "ClockLeft", pt(f, 162, 3)));
+        race_root
+            .children
+            .push(ChildDecl::new("right", "ClockRight", pt(f, 163, 3)));
+        race_root.connections.push(Connection::new(
+            PortRef::local("go"),
+            PortRef::child("left", "go"),
+            pt(f, 164, 3),
+        ));
+        race_root.connections.push(Connection::new(
+            PortRef::local("go"),
+            PortRef::child("right", "go"),
+            pt(f, 165, 3),
+        ));
+
+        let race_unit = ProgramUnit::from_flow(FlowModule {
+            externs: vec![ExternProcDecl::plain(
+                HOST_CLOCK_NOW_NS,
+                vec![],
+                int_ty.clone(),
+                pt(f, 149, 1),
+            )],
+            procs: vec![],
+        })
+        .with_reactors(ReactorModule::new(
+            vec![
+                make_clock_child("ClockLeft", "r_left"),
+                make_clock_child("ClockRight", "r_right"),
+                race_root,
+            ],
+            "ClockRace",
+        ));
+
+        let race_art = compile_and_verify(&race_unit, &CompileOptions::with_strict_i64())
+            .expect("ClockRace compiles cleanly");
+        let race_clock = ClockDriver::virtual_at(10, 5);
+        let mut race_host = HostRegistry::new();
+        race_clock.register(&mut race_host).unwrap();
+
+        let mut race_sim2 = ReactorSim::with_default_states(&race_art, DEFAULT_STEP_BUDGET)
+            .unwrap()
+            .with_threads(2)
+            .unwrap();
+        let race_err = race_sim2
+            .run_timed_with_host(vec![(Tag::ORIGIN, vec![port_present_unit()])], &mut race_host)
+            .expect_err("NEG-04 A concurrent EffectRoot ClockDriver must fail under --threads 2");
+        match race_err {
+            ReactorSimError::ParallelHostRejected { diagnostics } => {
+                assert_eq!(diagnostics.len(), 1);
+                assert_eq!(diagnostics[0].code, E_FFI_PARALLEL_EFFECT_RACE);
+                assert!(diagnostics[0].violation.contains("left.r_left"));
+                assert!(diagnostics[0].violation.contains("right.r_right"));
+                assert!(diagnostics[0].violation.contains(HOST_CLOCK_NOW_NS));
+            }
+            other => panic!("expected ParallelHostRejected, got {other:?}"),
+        }
+
+        // Single-threaded `--threads 1` succeeds deterministically.
+        let mut race_sim1 = ReactorSim::with_default_states(&race_art, DEFAULT_STEP_BUDGET)
+            .unwrap()
+            .with_threads(1)
+            .unwrap();
+        let race_tr1 = race_sim1
+            .run_timed_with_host(vec![(Tag::ORIGIN, vec![port_present_unit()])], &mut race_host)
+            .expect("ClockRace succeeds under --threads 1");
+        assert_eq!(race_tr1.final_state, vec![RtVal::Int(10), RtVal::Int(15)]);
+
+        // ------------------------------------------------------------------
+        // 6. NEG-04 B: Unclosed linear timer handle -> `E-FLOW-UNCONSUMED-LINEAR`.
+        // ------------------------------------------------------------------
+        let leak_timer_unit = ProgramUnit::from_flow(FlowModule {
+            externs: timer_externs,
+            procs: vec![FlowProcDecl::plain(
+                "leak_timer",
+                vec![],
+                bool_ty,
+                Expr::let_in(
+                    "t",
+                    Expr::call(
+                        HOST_TIMER_ARM,
+                        vec![CallArg::Val(Expr::int(1_000, pt(f, 171, 26)))],
+                        pt(f, 171, 11),
+                    ),
+                    Expr::call(
+                        HOST_TIMER_IS_READY,
+                        vec![CallArg::Lens(LensExpr::var("t", pt(f, 172, 24)))],
+                        pt(f, 172, 3),
+                    ),
+                    pt(f, 171, 3),
+                ),
+                pt(f, 170, 1),
+            )],
+        });
+        let leak_diags = compile_and_verify(&leak_timer_unit, &CompileOptions::new())
+            .expect_err("NEG-04 B unclosed timer handle must fail Stage-2 linearity");
+        assert!(leak_diags
+            .iter()
+            .any(|d| d.code == E_FLOW_UNCONSUMED_LINEAR));
     }
 }

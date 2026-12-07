@@ -20,14 +20,6 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 - **postcondition**: Specification 018 conforms to `G06` (all 5 canonical sections), formalizing (1) pure bitwise/shift/rotate `i64` builtins (`bitand_i64`, `bitor_i64`, `bitxor_i64`, `shl_i64`, `lshr_i64`, `rotr_i64`, and any companion unary/rotate ops) with masked shift counts (`shift & 63`) eliminating ISO C99 §6.5.7¶3 UB, `Oct_≠` singleton folding + `[MIN_I64, MAX_I64]` `--strict-i64` safety, and `E-FFI-BUILTIN-SHADOW`, (2) optional Layer-2/Layer-3 C99 contract wrappers (`lam_monitored_ext_*`, `--monitored-ffi`) enforcing linear ledger and `PreCallSnapshot` `ensures` blame attribution around `lam_ext_*`, (3) pure-`std` Rust `HostRegistry` and C99 clock/timer/loopback-socket driver contracts with `HostPurity` thread-safety rules, and (4) worked `POS-01`..`04` & `NEG-01`..`04` repair diagnostics.
 - **verify**: `./gate && ./gate --self-test`
 
-### C-050: Specify Stage-1 monomorphized generic `struct`/`enum` ADTs and linear-enum dead payload preservation
-- **depends_on**: `C-047`
-- **owns**: `specs/019-generic-adts.md`
-- **effort**: `deep`
-- **because**: Horizon-6 named ADTs (`specs/015-surface-adts.md`) are monomorphic, forcing boilerplate duplication for generic containers (`Pair(A, B)`, `Option(T)`, `Result(T, E)`) (`OQ-015-1`), while `crates/laminar-verify/src/dce.rs:1435` currently drops `UnpackInl`/`UnpackInr` on linear sums when an unrestricted payload is unused, triggering spurious Stage-5 `E-LPVM-LINEAR-DROP` (`OQ-015-5`); specifying both together preserves zero kernel growth for generic ADTs while formalizing the exact DCE preservation invariant (`DEC-004`, `docs/roadmap.md` Bridge 4).
-- **postcondition**: Specification 019 conforms to `G06` (all 5 canonical sections), formalizing (1) Stage-1 parametric `struct`/`enum` syntax, type-argument instantiation, linearity/`!`-peeling propagation over type parameters, recursive/infinite instantiation rejection (`E-ADT-*`), module-import linking, and deterministic monomorphization directly onto monomorphic unboxed `Tensor`/`Sum` in `crates/laminar-syntax/` with zero changes to `crates/laminar-lpvm/` or `crates/laminar-verify/`, (2) the exact Stage-4 DCE preservation rule retaining `UnpackInl`/`UnpackInr` whenever `sum_in` has linear `PlainType` (`OQ-015-5`, tracked as `BUG-012`), and (3) worked `POS-01`..`04` & `NEG-01`..`04` repair diagnostics.
-- **verify**: `./gate && ./gate --self-test`
-
 ### C-051: Implement Stage-1 monomorphized generic/parametric `struct`/`enum` ADTs in `crates/laminar-syntax/`
 - **depends_on**: `C-050`
 - **owns**: `crates/laminar-syntax/`
@@ -70,6 +62,7 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Done
 
+- `C-050`: Specify Stage-1 monomorphized generic `struct`/`enum` ADTs (`O(n)` syntax, compositional `!`-peeling, `G_adt` acyclicity + `MonoKey` zero-kernel-growth lowering, 4 new `E-ADT-*` codes) and Stage-4 linear-sum `DCE-LinSumUnpack` preservation (`BUG-012`) in `specs/019-generic-adts.md` (`2026-12-07`).
 - `C-048`: Specify POSIX/C99 `pthread` parallel reactor worker pool over stratified 64-bit `γ_N` chain masks (`emit-c --threads <N>`, thread-local frozen slab splicing, lowest-`topo_rank` fault selection) and opt-in deterministic fixed-size slab free-list recycling (`--slab-pool`) in `specs/017-c99-parallel-and-slab-pools.md` (`2026-12-07`).
 - `C-047`: Add Horizon-6 runnable `.lam` showcase examples (`examples/protocol_adts.lam`, `examples/wrapping_hash_kernel.lam`, `examples/compact_header_cache.lam`, `examples/mutual_tco_fsm.lam`, `examples/README.md`) and CLI/C99 `--strict-i64` differential e2e checks (`10/10` gallery + `6/6` `cli_e2e` + `6/6` `repair_benchmarks` + `7/7` CLI unit; `255/255` workspace tests, `2026-12-07`).
 - `C-044`: Implement Stage-1 named `struct`/`enum` lexer, `LL(1)` parser (`allow_struct_lit`, `~u.field`, `..`), multi-file `TopDeclKind::{Struct, Enum}` linking, nominal type/linearity elaboration (`!`-peeling, `G_adt` DFS, unit-safe `Tensor`/right-associated `Sum`, all 15 `E-ADT-*` codes), `eval_const_state_init`, and exhaustive `match` lowering in `crates/laminar-syntax/` (`18/18` unit + `13/13` `adt_surface` integration tests, `2026-12-07`).

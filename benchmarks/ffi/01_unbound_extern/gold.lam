@@ -1,0 +1,11 @@
+// Gold repair [E-FFI-UNBOUND-EXTERN]: replace the unbound host extern with a
+// self-contained verified Laminar procedure `compute_tag`.
+requires 0 <= x && x <= 1000
+proc compute_tag(x: Int) -> Int {
+  x * 31 + 7
+}
+
+requires 0 <= x && x <= 1000
+proc packet_tag(x: Int) -> Int {
+  compute_tag(x)
+}

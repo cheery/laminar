@@ -1,0 +1,7 @@
+// Gold repair [E-CODEGEN-ENTRY-NOT-FOUND]: rename procedure to `encode_sample`
+// so `laminar emit-c --entry encode_sample` resolves the entry point cleanly.
+requires 0 <= x && x <= 1000
+ensures  0 <= result && result <= 2001
+proc encode_sample(x: Int) -> Int {
+  x * 2 + 1
+}

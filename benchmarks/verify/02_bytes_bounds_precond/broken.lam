@@ -1,0 +1,9 @@
+// Fault [E-VERIFY-PRECOND-UNMET]: calls `get_byte(pkt, 3)` without guarding
+// `4 <= len_bytes(pkt)`, violating `get_byte`'s `0 <= idx < len(s)` precondition.
+extern proc len_bytes(s: !Bytes) -> Int;
+extern proc get_byte(s: !Bytes, idx: Int) -> Int;
+
+proc read_version_byte(pkt: !Bytes) -> Int {
+  let _n = len_bytes(pkt);
+  get_byte(pkt, 3)
+}

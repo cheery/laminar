@@ -1,0 +1,8 @@
+// Gold repair [E-CODEGEN-UNSUPPORTED]: replace uninhabited `0` with concrete
+// C99-representable `Maybe(Int)` (`1 + Int`) and unpack with `case`.
+proc fallback_value(opt: Maybe(Int)) -> Int {
+  case opt {
+    inl(_) => 0,
+    inr(v) => v
+  }
+}

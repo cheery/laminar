@@ -1,0 +1,14 @@
+// Gold repair [E-VERIFY-INT-OVERFLOW]: bound `off` and `pay_len` in `requires`
+// so `off + pay_len` is statically proven within signed 64-bit bounds.
+extern proc len_bytes(s: !Bytes) -> Int;
+extern proc slice_bytes(s: !Bytes, off: Int, n: Int) -> !Bytes;
+
+requires 0 <= off && off <= 65536 && 1 <= pay_len && pay_len <= 65536
+proc slice_payload(frame: !Bytes, off: Int, pay_len: Int) -> !Bytes {
+  let end = off + pay_len;
+  if end <= len_bytes(frame) {
+    slice_bytes(frame, off, pay_len)
+  } else {
+    b""
+  }
+}

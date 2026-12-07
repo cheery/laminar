@@ -1,0 +1,31 @@
+// Fault [E-FFI-PARALLEL-EFFECT-RACE]: causally incomparable sibling reactions
+// `a.run` and `b.run` both call `EffectRoot` extern `record_audit_seq` under
+// parallel `--threads 2` execution.
+extern proc record_audit_seq(seq: Int) -> Int;
+
+reactor WorkerA {
+  state last : Int = 0;
+
+  reaction run priority 1 (
+    state:    last : Int / Int,
+    triggers: (startup)
+  ) -> 1 {
+    ~last := record_audit_seq(10);
+  }
+}
+
+reactor WorkerB {
+  state last : Int = 0;
+
+  reaction run priority 1 (
+    state:    last : Int / Int,
+    triggers: (startup)
+  ) -> 1 {
+    ~last := record_audit_seq(20);
+  }
+}
+
+reactor AuditSystem {
+  child a = WorkerA;
+  child b = WorkerB;
+}

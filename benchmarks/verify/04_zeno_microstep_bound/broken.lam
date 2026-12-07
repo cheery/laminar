@@ -1,0 +1,37 @@
+// Fault [E-VERIFY-ZENO-MICROSTEP]: zero-delay `logical action retry` forms a
+// microstep loop without a `decreases` ranking measure bounding iterations.
+extern proc alloc_buf(seed: Int) -> Buf;
+extern proc append_int(b: Buf / Buf, x: Int) -> 1;
+extern proc checksum_and_free(b: Buf) -> Int;
+
+reactor RetryLoop {
+  state attempts : Int = 0;
+  output done    : Int;
+  logical action retry : Buf [min_delay: 0, min_spacing: 0, policy: Defer];
+
+  reaction boot priority 1 (
+    state:    attempts : Int / Int,
+    triggers: (startup),
+    actions:  (retry : ActCap(Buf))
+  ) -> 1 {
+    let b = alloc_buf(10);
+    ~attempts := 1;
+    schedule(~retry, 0, b);
+  }
+
+  reaction step priority 2 (
+    state:    attempts : Int / Int,
+    triggers: (b : retry),
+    effects:  (done : OutShare(Int)),
+    actions:  (retry : ActCap(Buf))
+  ) -> 1 {
+    append_int(~b, attempts);
+    if attempts >= 3 {
+      let total = checksum_and_free(b);
+      set(~done, total);
+    } else {
+      ~attempts := attempts + 1;
+      schedule(~retry, 0, b);
+    }
+  }
+}

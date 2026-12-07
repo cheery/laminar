@@ -1,0 +1,5 @@
+// Fault [E-CODEGEN-UNSUPPORTED]: procedure parameter has uninhabited empty
+// type `0`, which cannot be lowered to a concrete ISO C99 value type.
+proc fallback_value(impossible: 0) -> Int {
+  0
+}

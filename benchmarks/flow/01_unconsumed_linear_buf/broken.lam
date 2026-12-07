@@ -1,0 +1,12 @@
+// Fault [E-FLOW-UNCONSUMED-LINEAR]: linear `Buf` binding `b` is dropped
+// without being consumed before `build_checksum` returns.
+extern proc alloc_buf(seed: Int) -> Buf;
+extern proc append_int(b: Buf / Buf, x: Int) -> 1;
+extern proc checksum_and_free(b: Buf) -> Int;
+
+requires 0 <= x && x <= 1000
+proc build_checksum(x: Int) -> Int {
+  let b = alloc_buf(10);
+  append_int(~b, x);
+  x
+}

@@ -28,14 +28,6 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 - **postcondition**: Specification 016 conforms to `G06` (all 5 canonical sections), formalizing pure builtins `wrapping_{add,sub,mul}_i64` (`ensures MIN_I64 <= out <= MAX_I64`, branch-free `uint64_t` C99 lowering, `--strict-i64` compatibility), `compact_bytes(s: !Bytes) -> !Bytes` (`ensures len(result) == len(s)`, `E-FFI-BUILTIN-SHADOW`, `BytesView::from_vec`, C99 `lam_bytes_compact`), mutual-TCO SCC detection and tagged `switch` trampoline emission (`O(1)` C stack depth), and worked `POS-01`..`04` & `NEG-01`..`04` repair diagnostics.
 - **verify**: `./gate && ./gate --self-test`
 
-### C-043: Build closed-loop agent repair benchmark corpus and automated diagnostic/gold-repair harness
-- **depends_on**: `C-040`
-- **owns**: `benchmarks/`, `crates/laminar-cli/tests/repair_benchmarks.rs`
-- **effort**: `light`
-- **because**: `CHARTER.md` hypothesizes that structured `FAIL [E-*]` repair blocks accelerate autonomous agent convergence, yet the repository has no reproducible broken-vs-gold `.lam` repair corpus or automated harness verifying diagnostic codes, structured JSONL repair blocks, and clean compilation of every gold repair (`docs/roadmap.md` Bridge 3).
-- **postcondition**: A curated corpus under `benchmarks` covers representative faulty `.lam` programs paired with deterministic gold repairs spanning `E-FLOW-*`, `E-REACTOR-*`, `E-VERIFY-*`, `E-FFI-*`, and `E-CODEGEN-*`, and an automated harness in `crates/laminar-cli/` verifies that every faulty case emits the expected structured repair block (`text` and `--diagnostics=json`) and every gold repair passes `check`/`verify` (and `emit-c` where applicable).
-- **verify**: `cargo test --offline -p laminar-cli --test repair_benchmarks && ./gate`
-
 ### C-044: Implement named `struct`/`enum` parser, type/linearity elaboration, and exhaustive `match` lowering in `crates/laminar-syntax/`
 - **depends_on**: `C-041`
 - **owns**: `crates/laminar-syntax/`
@@ -70,6 +62,7 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Done
 
+- `C-043`: Build closed-loop agent repair benchmark corpus (`benchmarks/`, 15 broken/gold `.lam` pairs spanning `E-FLOW-*`, `E-REACTOR-*`, `E-VERIFY-*`, `E-FFI-*`, and `E-CODEGEN-*`) and automated text/JSONL diagnostic & C99/1-2-4-thread gold-repair harness in `crates/laminar-cli/tests/repair_benchmarks.rs` (`6/6` benchmark tests; `222/222` workspace tests, `2026-12-07`).
 - `C-040`: Wire `laminar run --threads <N>` (`1..=256`, deterministic exit code `2` on invalid values/subcommands, Stage-5.5 parallel host diagnostics, `1/2/4`-worker byte-identical stdout) and multi-thousand-step `laminar emit-c --strict-i64` bounded-heap `LAMINAR_TRACE_EPOCHS` e2e checks into `crates/laminar-cli/src/lib.rs` and `crates/laminar-cli/tests/cli_e2e.rs` (`7/7` unit + `4/4` binary e2e + `6/6` gallery; `216/216` workspace tests, `2026-12-07`).
 
 - `C-039`: Implement tag-epoch `!Bytes` slab reclamation (`lam_rt_epoch_reclaim`, `lam_mark_<slug>`, `lam_bytes_compact`, `LAMINAR_TRACE_EPOCHS`, `lam_rt_step_depth` re-entrancy trap, zero GC/refcounting on linear types) in `crates/laminar-codegen/` with multi-thousand-step `cc -std=c99 -Wall -Wextra -Werror -pedantic -O2` bounded-memory oracle tests (`7/7` unit + `19/19` oracle tests, `2026-12-07`).

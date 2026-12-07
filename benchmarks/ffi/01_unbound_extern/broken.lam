@@ -1,0 +1,8 @@
+// Fault [E-FFI-UNBOUND-EXTERN]: declares custom non-builtin `extern proc compute_tag`
+// that is unbound in the default CLI `HostRegistry` when invoked via `laminar run`.
+extern proc compute_tag(x: Int) -> Int;
+
+requires 0 <= x && x <= 1000
+proc packet_tag(x: Int) -> Int {
+  compute_tag(x)
+}

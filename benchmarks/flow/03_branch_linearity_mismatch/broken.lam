@@ -1,0 +1,16 @@
+// Fault [E-FLOW-BRANCH-MISMATCH]: linear `Buf` `b` is consumed in the `then`
+// branch via `checksum_and_free(b)` but remains live in the `else` branch.
+extern proc alloc_buf(seed: Int) -> Buf;
+extern proc append_int(b: Buf / Buf, x: Int) -> 1;
+extern proc checksum_and_free(b: Buf) -> Int;
+
+requires 0 <= x && x <= 1000
+proc maybe_checksum(flag: Bool, x: Int) -> Int {
+  let b = alloc_buf(5);
+  append_int(~b, x);
+  if flag {
+    checksum_and_free(b)
+  } else {
+    0
+  }
+}

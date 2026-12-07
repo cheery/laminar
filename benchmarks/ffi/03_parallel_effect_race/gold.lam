@@ -1,0 +1,36 @@
+// Gold repair [E-FFI-PARALLEL-EFFECT-RACE]: serialize the `EffectRoot` calls
+// along a causal chain `a.done -> b.go` so `a.run < b.run` in `γ_N`.
+extern proc record_audit_seq(seq: Int) -> Int;
+
+reactor WorkerA {
+  state  last : Int = 0;
+  output done : Int;
+
+  reaction run priority 1 (
+    state:    last : Int / Int,
+    triggers: (startup),
+    effects:  (done : OutShare(Int))
+  ) -> 1 {
+    let r = record_audit_seq(10);
+    ~last := r;
+    set(~done, r);
+  }
+}
+
+reactor WorkerB {
+  state last : Int = 0;
+  input go   : Int;
+
+  reaction run priority 1 (
+    state:    last : Int / Int,
+    triggers: (_prev : go)
+  ) -> 1 {
+    ~last := record_audit_seq(20);
+  }
+}
+
+reactor AuditSystem {
+  child a = WorkerA;
+  child b = WorkerB;
+  connect a.done -> b.go;
+}

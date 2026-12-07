@@ -1,0 +1,48 @@
+// Gold repair [E-REACTOR-LINEAR-FANOUT]: freeze `Buf` into shared `!Bytes` via
+// `freeze_buf(b)` and use `OutShare(!Bytes)` so zero-copy multicast fan-out is
+// statically sound.
+extern proc alloc_buf(seed: Int) -> Buf;
+extern proc append_int(b: Buf / Buf, x: Int) -> 1;
+extern proc freeze_buf(b: Buf) -> !Bytes;
+extern proc len_bytes(s: !Bytes) -> Int;
+
+reactor Producer {
+  output pkt : !Bytes;
+
+  reaction emit stateless (
+    triggers: (startup),
+    effects:  (pkt : OutShare(!Bytes))
+  ) -> 1 {
+    let b = alloc_buf(10);
+    append_int(~b, 20);
+    set(~pkt, freeze_buf(b));
+  }
+}
+
+reactor Consumer {
+  state  acc : Int = 0;
+  input  pkt : !Bytes;
+  output tot : Int;
+
+  reaction consume priority 1 (
+    state:    acc : Int / Int,
+    triggers: (s : pkt),
+    effects:  (tot : OutShare(Int))
+  ) -> 1 {
+    let n = len_bytes(s);
+    ~acc := n;
+    set(~tot, n);
+  }
+}
+
+reactor FanoutPipeline {
+  output out_a : Int;
+  output out_b : Int;
+  child src = Producer;
+  child c1  = Consumer;
+  child c2  = Consumer;
+  connect src.pkt -> c1.pkt;
+  connect src.pkt -> c2.pkt;
+  connect c1.tot  -> out_a;
+  connect c2.tot  -> out_b;
+}

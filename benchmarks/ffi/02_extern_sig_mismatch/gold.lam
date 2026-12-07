@@ -1,0 +1,7 @@
+// Gold repair [E-FFI-SIG-MISMATCH]: align `extern proc score_packet` return type
+// to `Int` so it matches the registered host callback signature.
+extern proc score_packet(pkt: !Bytes) -> Int;
+
+proc inspect_score(pkt: !Bytes) -> Int {
+  score_packet(pkt)
+}

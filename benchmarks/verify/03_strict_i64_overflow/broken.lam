@@ -1,0 +1,14 @@
+// Fault [E-VERIFY-INT-OVERFLOW]: under `--strict-i64`, `off + pay_len` has no
+// upper bound and can overflow `i64::MAX` (`9223372036854775807`).
+extern proc len_bytes(s: !Bytes) -> Int;
+extern proc slice_bytes(s: !Bytes, off: Int, n: Int) -> !Bytes;
+
+requires 0 <= off && 1 <= pay_len
+proc slice_payload(frame: !Bytes, off: Int, pay_len: Int) -> !Bytes {
+  let end = off + pay_len;
+  if end <= len_bytes(frame) {
+    slice_bytes(frame, off, pay_len)
+  } else {
+    b""
+  }
+}

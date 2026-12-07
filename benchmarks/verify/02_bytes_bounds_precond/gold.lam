@@ -1,0 +1,12 @@
+// Gold repair [E-VERIFY-PRECOND-UNMET]: guard `len_bytes(pkt) < 4` before
+// indexing byte `3` so `Oct_≠` discharges `0 <= 3 < len(pkt)`.
+extern proc len_bytes(s: !Bytes) -> Int;
+extern proc get_byte(s: !Bytes, idx: Int) -> Int;
+
+proc read_version_byte(pkt: !Bytes) -> Int {
+  if len_bytes(pkt) < 4 {
+    0
+  } else {
+    get_byte(pkt, 3)
+  }
+}

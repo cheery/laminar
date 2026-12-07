@@ -1,0 +1,11 @@
+// Fault [E-FFI-SIG-MISMATCH]: declares `extern proc score_packet(pkt: !Bytes) -> Bool`,
+// mismatching the host registry's `(!Bytes) -> Int` ABI signature.
+extern proc score_packet(pkt: !Bytes) -> Bool;
+
+proc inspect_score(pkt: !Bytes) -> Int {
+  if score_packet(pkt) {
+    1
+  } else {
+    0
+  }
+}

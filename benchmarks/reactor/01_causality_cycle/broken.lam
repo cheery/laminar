@@ -1,0 +1,23 @@
+// Fault [E-REACTOR-CAUSALITY-CYCLE]: zero-delay combinational feedback loop
+// between `a.out -> b.inp` and `b.out -> a.inp` creates an instantaneous cycle.
+reactor Relay {
+  state last : Int = 0;
+  input  inp : Int;
+  output out : Int;
+
+  reaction forward priority 1 (
+    state:    last : Int / Int,
+    triggers: (v : inp),
+    effects:  (out : OutShare(Int))
+  ) -> 1 {
+    ~last := v;
+    set(~out, v);
+  }
+}
+
+reactor FeedbackLoop {
+  child a = Relay;
+  child b = Relay;
+  connect a.out -> b.inp;
+  connect b.out -> a.inp;
+}

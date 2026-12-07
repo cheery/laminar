@@ -1,0 +1,23 @@
+// Gold repair [E-REACTOR-PHYSICAL-SCHEDULE]: change `physical action pulse` to
+// `logical action pulse` (without `capacity`) for deterministic internal scheduling.
+reactor PulseDriver {
+  state  count : Int = 0;
+  output fired : Int;
+  logical action pulse : Int [min_delay: 1, min_spacing: 0, policy: Defer];
+
+  reaction boot priority 1 (
+    triggers: (startup),
+    actions:  (pulse : ActCap(Int))
+  ) -> 1 {
+    schedule(~pulse, 0, 7);
+  }
+
+  reaction on_pulse priority 2 (
+    state:    count : Int / Int,
+    triggers: (v : pulse),
+    effects:  (fired : OutShare(Int))
+  ) -> 1 {
+    ~count := v;
+    set(~fired, v);
+  }
+}

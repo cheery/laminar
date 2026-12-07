@@ -1,0 +1,7 @@
+// Fault [E-CODEGEN-ENTRY-NOT-FOUND]: procedure is misspelled as `encode_sampl`
+// instead of the requested C99 entry symbol `encode_sample`.
+requires 0 <= x && x <= 1000
+ensures  0 <= result && result <= 2001
+proc encode_sampl(x: Int) -> Int {
+  x * 2 + 1
+}

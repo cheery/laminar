@@ -1,0 +1,23 @@
+// Fault [E-REACTOR-PHYSICAL-SCHEDULE]: reaction `boot` attempts to schedule
+// `physical action pulse`, which is reserved exclusively for host ingress.
+reactor PulseDriver {
+  state  count : Int = 0;
+  output fired : Int;
+  physical action pulse : Int [min_delay: 1, min_spacing: 0, policy: Defer, capacity: 4];
+
+  reaction boot priority 1 (
+    triggers: (startup),
+    actions:  (pulse : ActCap(Int))
+  ) -> 1 {
+    schedule(~pulse, 0, 7);
+  }
+
+  reaction on_pulse priority 2 (
+    state:    count : Int / Int,
+    triggers: (v : pulse),
+    effects:  (fired : OutShare(Int))
+  ) -> 1 {
+    ~count := v;
+    set(~fired, v);
+  }
+}

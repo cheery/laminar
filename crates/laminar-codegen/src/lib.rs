@@ -176,6 +176,7 @@ pub fn emit_c_module(
     let mut out = String::with_capacity(8192);
     prelude::emit_prelude(&mut out);
     type_reg.emit_typedefs(&mut out);
+    type_reg.emit_mark_helpers(&mut out);
 
     match &opts.entry_mode {
         EntryMode::Library => {}

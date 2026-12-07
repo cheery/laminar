@@ -325,6 +325,35 @@ pub fn pack_znext_fn(elem: &PlainType) -> String {
     format!("lam_pack_znext_{}", list_elem_slug(elem))
 }
 
+/// Returns `true` iff values of `ty` may reach a `!Bytes` leaf at runtime
+/// (`specs/014-c99-epoch-reclamation.md` §3.2).
+pub fn type_contains_bytes(ty: &PlainType) -> bool {
+    match classify_type(ty) {
+        Some(CTypeKind::Bytes) => true,
+        Some(CTypeKind::Tensor(a, b)) => type_contains_bytes(&a) || type_contains_bytes(&b),
+        Some(CTypeKind::Sum(SumLayout::BothUnit)) => false,
+        Some(CTypeKind::Sum(SumLayout::LeftUnit(b))) => type_contains_bytes(&b),
+        Some(CTypeKind::Sum(SumLayout::RightUnit(a))) => type_contains_bytes(&a),
+        Some(CTypeKind::Sum(SumLayout::General(a, b))) => {
+            type_contains_bytes(&a) || type_contains_bytes(&b)
+        }
+        Some(CTypeKind::List(elem)) | Some(CTypeKind::Zip(elem)) => type_contains_bytes(&elem),
+        Some(
+            CTypeKind::Int
+            | CTypeKind::Bool
+            | CTypeKind::Buf
+            | CTypeKind::Handle
+            | CTypeKind::Receipt,
+        )
+        | None => false,
+    }
+}
+
+/// Returns the C99 `lam_mark_<slug>` helper name for tag-epoch `!Bytes` root marking.
+pub fn mark_fn_name(ty: &PlainType) -> String {
+    format!("lam_mark_{}", type_slug(ty))
+}
+
 /// Returns the C99 `lam_fmt_<slug>` helper name for harness formatting.
 pub fn fmt_fn_name(ty: &PlainType) -> String {
     format!("lam_fmt_{}", type_slug(ty))
@@ -582,6 +611,18 @@ impl TypeRegistry {
         }
     }
 
+    /// Emits `static inline void lam_mark_<slug>(<cty> v)` root-marking helpers in
+    /// topological post-order across all `EntryMode`s (`specs/014-c99-epoch-reclamation.md` §3.2).
+    pub fn emit_mark_helpers(&self, out: &mut String) {
+        if self.ordered_all_types.is_empty() {
+            return;
+        }
+        out.push_str("/* Tag-epoch `!Bytes` root-marking helpers (topological post-order) */\n");
+        for ty in &self.ordered_all_types {
+            emit_mark_helper(ty, out);
+        }
+    }
+
     /// Emits `static inline` value formatters, leak-free destructors, and capability counters
     /// in post-order for standalone `EntryMode::{ProcEntry, ReactorSteps}` drivers.
     pub fn emit_harness_type_helpers(&self, out: &mut String, include_counters: bool) {
@@ -598,6 +639,97 @@ impl TypeRegistry {
             }
         }
     }
+}
+
+fn emit_mark_helper(ty: &PlainType, out: &mut String) {
+    let fname = mark_fn_name(ty);
+    let cty = c_type_name(ty);
+    let _ = writeln!(out, "static inline void {fname}({cty} v) {{");
+    if !type_contains_bytes(ty) {
+        let _ = writeln!(out, "    (void)v;");
+        let _ = writeln!(out, "}}\n");
+        return;
+    }
+    match classify_type(ty) {
+        Some(CTypeKind::Bytes) => {
+            let _ = writeln!(out, "    lam_rt_mark_bytes(v);");
+        }
+        Some(CTypeKind::Tensor(a, b)) => {
+            if type_contains_bytes(&a) {
+                let _ = writeln!(out, "    {}(v.fst);", mark_fn_name(&a));
+            }
+            if type_contains_bytes(&b) {
+                let _ = writeln!(out, "    {}(v.snd);", mark_fn_name(&b));
+            }
+        }
+        Some(CTypeKind::Sum(layout)) => match layout {
+            SumLayout::BothUnit => {
+                let _ = writeln!(out, "    (void)v;");
+            }
+            SumLayout::LeftUnit(b) => {
+                let _ = writeln!(out, "    if (v.tag != INT64_C(0)) {{");
+                let _ = writeln!(out, "        {}(v.inr);", mark_fn_name(&b));
+                let _ = writeln!(out, "    }}");
+            }
+            SumLayout::RightUnit(a) => {
+                let _ = writeln!(out, "    if (v.tag == INT64_C(0)) {{");
+                let _ = writeln!(out, "        {}(v.inl);", mark_fn_name(&a));
+                let _ = writeln!(out, "    }}");
+            }
+            SumLayout::General(a, b) => {
+                let has_a = type_contains_bytes(&a);
+                let has_b = type_contains_bytes(&b);
+                match (has_a, has_b) {
+                    (true, true) => {
+                        let _ = writeln!(out, "    if (v.tag == INT64_C(0)) {{");
+                        let _ = writeln!(out, "        {}(v.u.inl);", mark_fn_name(&a));
+                        let _ = writeln!(out, "    }} else {{");
+                        let _ = writeln!(out, "        {}(v.u.inr);", mark_fn_name(&b));
+                        let _ = writeln!(out, "    }}");
+                    }
+                    (true, false) => {
+                        let _ = writeln!(out, "    if (v.tag == INT64_C(0)) {{");
+                        let _ = writeln!(out, "        {}(v.u.inl);", mark_fn_name(&a));
+                        let _ = writeln!(out, "    }}");
+                    }
+                    (false, true) => {
+                        let _ = writeln!(out, "    if (v.tag != INT64_C(0)) {{");
+                        let _ = writeln!(out, "        {}(v.u.inr);", mark_fn_name(&b));
+                        let _ = writeln!(out, "    }}");
+                    }
+                    (false, false) => {
+                        let _ = writeln!(out, "    (void)v;");
+                    }
+                }
+            }
+        },
+        Some(CTypeKind::List(elem)) => {
+            let elem_slug = list_elem_slug(&elem);
+            let _ = writeln!(
+                out,
+                "    for (lam_list_{elem_slug}_t cur = v; cur != NULL; cur = cur->tail) {{"
+            );
+            let _ = writeln!(out, "        {}(cur->head);", mark_fn_name(&elem));
+            let _ = writeln!(out, "    }}");
+        }
+        Some(CTypeKind::Zip(elem)) => {
+            let elem_slug = list_elem_slug(&elem);
+            let list_ty = list_type_of(&elem);
+            let _ = writeln!(out, "    lam_zip_{elem_slug}_t cur = v;");
+            let _ = writeln!(out, "    while (cur != NULL) {{");
+            let _ = writeln!(out, "        if (cur->tag == INT64_C(0)) {{");
+            let _ = writeln!(out, "            {}(cur->u.tail);", mark_fn_name(&list_ty));
+            let _ = writeln!(out, "            break;");
+            let _ = writeln!(out, "        }}");
+            let _ = writeln!(out, "        {}(cur->u.next.head);", mark_fn_name(&elem));
+            let _ = writeln!(out, "        cur = cur->u.next.rest;");
+            let _ = writeln!(out, "    }}");
+        }
+        _ => {
+            let _ = writeln!(out, "    (void)v;");
+        }
+    }
+    let _ = writeln!(out, "}}\n");
 }
 
 fn emit_fmt_helper(ty: &PlainType, out: &mut String) {
@@ -1001,7 +1133,9 @@ fn split_top_level_infix<'a>(s: &'a str, sep: &str) -> Option<(&'a str, &'a str)
 mod tests {
     use laminar_core::{ParamType, PlainType, RetType, Span};
 
-    use super::{c_type_name, list_type_of, type_slug, validate_type, TypeRegistry};
+    use super::{
+        c_type_name, list_type_of, type_contains_bytes, type_slug, validate_type, TypeRegistry,
+    };
     use crate::E_CODEGEN_UNSUPPORTED;
 
     #[test]
@@ -1073,5 +1207,130 @@ mod tests {
         let list_pos = c.find("typedef lam_list_Buf_node_t *lam_list_Buf_t;").unwrap();
         let zip_pos = c.find("typedef lam_zip_Buf_node_t *lam_zip_Buf_t;").unwrap();
         assert!(list_pos < zip_pos);
+    }
+
+    #[test]
+    fn type_contains_bytes_covers_all_scalars_resources_and_composites() {
+        let bytes = PlainType::shared(PlainType::resource("Bytes"));
+        let buf = PlainType::resource("Buf");
+        let fn_ty = PlainType::func(
+            vec![ParamType::value(bytes.clone())],
+            RetType::Plain(bytes.clone()),
+        );
+
+        assert!(!type_contains_bytes(&PlainType::int()));
+        assert!(!type_contains_bytes(&PlainType::bool_ty()));
+        assert!(!type_contains_bytes(&PlainType::unit()));
+        assert!(!type_contains_bytes(&PlainType::Empty));
+        assert!(!type_contains_bytes(&fn_ty));
+        assert!(!type_contains_bytes(&buf));
+        assert!(!type_contains_bytes(&PlainType::resource("Handle")));
+        assert!(!type_contains_bytes(&PlainType::resource("ClosedReceipt")));
+        assert!(!type_contains_bytes(&PlainType::shared(PlainType::int())));
+        assert!(!type_contains_bytes(&PlainType::sum(
+            PlainType::unit(),
+            PlainType::unit()
+        )));
+        assert!(!type_contains_bytes(&PlainType::sum(
+            PlainType::unit(),
+            PlainType::int()
+        )));
+        assert!(!type_contains_bytes(&PlainType::sum(
+            buf.clone(),
+            PlainType::unit()
+        )));
+        assert!(!type_contains_bytes(&PlainType::sum(
+            PlainType::int(),
+            buf.clone()
+        )));
+        assert!(!type_contains_bytes(&PlainType::tensor(
+            PlainType::int(),
+            buf.clone()
+        )));
+        assert!(!type_contains_bytes(&list_type_of(&buf)));
+        assert!(!type_contains_bytes(&PlainType::resource("Zip(Buf)")));
+
+        assert!(type_contains_bytes(&bytes));
+        assert!(type_contains_bytes(&PlainType::tensor(
+            PlainType::int(),
+            bytes.clone()
+        )));
+        assert!(type_contains_bytes(&PlainType::tensor(
+            bytes.clone(),
+            PlainType::int()
+        )));
+        assert!(type_contains_bytes(&PlainType::sum(
+            PlainType::unit(),
+            bytes.clone()
+        )));
+        assert!(type_contains_bytes(&PlainType::sum(
+            bytes.clone(),
+            PlainType::unit()
+        )));
+        assert!(type_contains_bytes(&PlainType::sum(
+            bytes.clone(),
+            PlainType::int()
+        )));
+        assert!(type_contains_bytes(&PlainType::sum(
+            PlainType::int(),
+            bytes.clone()
+        )));
+        assert!(type_contains_bytes(&PlainType::sum(
+            bytes.clone(),
+            bytes.clone()
+        )));
+        assert!(type_contains_bytes(&list_type_of(&bytes)));
+        assert!(type_contains_bytes(&PlainType::resource("Zip(!Bytes)")));
+        assert!(type_contains_bytes(&list_type_of(&PlainType::tensor(
+            PlainType::int(),
+            bytes.clone()
+        ))));
+        assert!(type_contains_bytes(&PlainType::shared(PlainType::tensor(
+            PlainType::int(),
+            bytes
+        ))));
+    }
+
+    #[test]
+    fn emit_mark_helpers_short_circuits_linear_and_uses_iterative_loops() {
+        let bytes = PlainType::shared(PlainType::resource("Bytes"));
+        let mut reg = TypeRegistry::new();
+        reg.register(&PlainType::resource("Zip(Buf)"));
+        reg.register(&PlainType::resource("Zip(!Bytes)"));
+        reg.register(&PlainType::sum(PlainType::unit(), bytes.clone()));
+        reg.register(&PlainType::sum(bytes.clone(), PlainType::unit()));
+        reg.register(&PlainType::sum(bytes.clone(), PlainType::int()));
+        reg.register(&PlainType::sum(PlainType::int(), bytes.clone()));
+        reg.register(&PlainType::sum(bytes.clone(), bytes.clone()));
+        reg.register(&PlainType::tensor(PlainType::int(), bytes));
+
+        let mut c = String::new();
+        reg.emit_mark_helpers(&mut c);
+
+        // Linear-only containers must short-circuit in O(1) without loops.
+        assert!(c.contains("static inline void lam_mark_List_Buf(lam_list_Buf_t v) {\n    (void)v;\n}"));
+        assert!(c.contains("static inline void lam_mark_Zip_Buf(lam_zip_Buf_t v) {\n    (void)v;\n}"));
+
+        // List(!Bytes) and Zip(!Bytes) use O(1)-stack iterative loops in post-order.
+        assert!(c.contains("for (lam_list_Bytes_t cur = v; cur != NULL; cur = cur->tail)"));
+        assert!(c.contains("lam_zip_Bytes_t cur = v;\n    while (cur != NULL)"));
+        let zip_start = c.find("static inline void lam_mark_Zip_Bytes(").unwrap();
+        let zip_end = c[zip_start..].find("\n}\n").unwrap() + zip_start;
+        let zip_body = &c[zip_start..zip_end];
+        assert!(zip_body.contains("lam_mark_List_Bytes(cur->u.tail);"));
+        assert!(zip_body.contains("lam_mark_Bytes(cur->u.next.head);"));
+        assert!(!zip_body["static inline void lam_mark_Zip_Bytes(".len()..].contains("lam_mark_Zip_Bytes("));
+
+        let bytes_pos = c.find("static inline void lam_mark_Bytes(").unwrap();
+        let list_pos = c.find("static inline void lam_mark_List_Bytes(").unwrap();
+        assert!(bytes_pos < list_pos && list_pos < zip_start);
+
+        // Sum layouts guard active union/payload fields on v.tag.
+        assert!(c.contains("lam_mark_Sum_1_Bytes(lam_ty_Sum_1_Bytes_t v) {\n    if (v.tag != INT64_C(0)) {\n        lam_mark_Bytes(v.inr);\n    }\n}"));
+        assert!(c.contains("lam_mark_Sum_Bytes_1(lam_ty_Sum_Bytes_1_t v) {\n    if (v.tag == INT64_C(0)) {\n        lam_mark_Bytes(v.inl);\n    }\n}"));
+        assert!(c.contains("lam_mark_Sum_Bytes_Int(lam_ty_Sum_Bytes_Int_t v) {\n    if (v.tag == INT64_C(0)) {\n        lam_mark_Bytes(v.u.inl);\n    }\n}"));
+        assert!(c.contains("lam_mark_Sum_Int_Bytes(lam_ty_Sum_Int_Bytes_t v) {\n    if (v.tag != INT64_C(0)) {\n        lam_mark_Bytes(v.u.inr);\n    }\n}"));
+        assert!(c.contains("lam_mark_Sum_Bytes_Bytes(lam_ty_Sum_Bytes_Bytes_t v) {\n    if (v.tag == INT64_C(0)) {\n        lam_mark_Bytes(v.u.inl);\n    } else {\n        lam_mark_Bytes(v.u.inr);\n    }\n}"));
+        assert!(c.contains("lam_mark_Tensor_Int_Bytes(lam_ty_Tensor_Int_Bytes_t v) {\n    lam_mark_Bytes(v.snd);\n}"));
     }
 }

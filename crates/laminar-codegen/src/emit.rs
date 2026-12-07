@@ -111,7 +111,7 @@ impl BytesLiteralPool {
             .copied()
             .expect("all byte literals interned before emission");
         format!(
-            "(lam_bytes_t){{ .data = lam_k_bytes_{id}, .offset = 0, .len = {} }}",
+            "(lam_bytes_t){{ .data = lam_k_bytes_{id}, .offset = 0, .len = {}, .slab = NULL }}",
             format_i64_lit(bytes.len() as i64)
         )
     }

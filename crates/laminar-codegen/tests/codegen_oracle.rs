@@ -2324,3 +2324,1877 @@ fn buf_ops_list_len_pairs_assert_and_non_octet_bytes_oracle() {
     assert_eq!(run_fail.exit_code, 1);
     assert!(run_fail.stderr.contains("LAMINAR RUNTIME TRAP [assert]"));
 }
+
+// ============================================================================
+// Tag-Epoch `!Bytes` Slab Reclamation Oracle Tests (`specs/014-c99-epoch-reclamation.md`)
+// ============================================================================
+
+#[derive(Debug, PartialEq, Eq)]
+struct EpochTraceStats {
+    sweeps: u64,
+    live_slabs: usize,
+    peak_slabs: usize,
+    live_words: usize,
+    peak_words: usize,
+    live_bytes: usize,
+    peak_bytes: usize,
+    total_alloc: u64,
+    total_freed: u64,
+}
+
+fn compile_and_run_c99_with_env(
+    tag: &str,
+    sources: &[(&str, &str)],
+    envs: &[(&str, &str)],
+) -> RunResult {
+    let tmp = TempBuildDir::new(tag);
+    let mut c_paths = Vec::with_capacity(sources.len());
+    for &(fname, code) in sources {
+        c_paths.push(tmp.write_file(fname, code));
+    }
+    let bin_path = tmp.dir.join("prog");
+
+    let mut cmd = Command::new("cc");
+    cmd.args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-pedantic", "-O2"]);
+    for p in &c_paths {
+        cmd.arg(p);
+    }
+    cmd.arg("-o").arg(&bin_path);
+
+    let cc_out = cmd.output().expect("invoke cc");
+    assert!(
+        cc_out.status.success(),
+        "C99 compilation failed for `{tag}`:\nstdout:\n{}\nstderr:\n{}\n--- C99 SOURCE ---\n{}",
+        String::from_utf8_lossy(&cc_out.stdout),
+        String::from_utf8_lossy(&cc_out.stderr),
+        sources[0].1
+    );
+
+    let mut run_cmd = Command::new(&bin_path);
+    run_cmd.env_remove("LAMINAR_TRACE_EPOCHS");
+    for &(k, v) in envs {
+        run_cmd.env(k, v);
+    }
+    let run_out = run_cmd.output().expect("run compiled binary");
+    RunResult {
+        exit_code: run_out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&run_out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&run_out.stderr).into_owned(),
+    }
+}
+
+fn parse_epoch_trace_stats(stderr: &str) -> EpochTraceStats {
+    let line = stderr
+        .lines()
+        .find(|l| l.starts_with("LAMINAR EPOCH STATS:"))
+        .unwrap_or_else(|| panic!("missing LAMINAR EPOCH STATS line in stderr: {stderr:?}"));
+    let mut fields = std::collections::BTreeMap::new();
+    for tok in line.trim_start_matches("LAMINAR EPOCH STATS:").split_whitespace() {
+        let (k, v) = tok
+            .split_once('=')
+            .unwrap_or_else(|| panic!("malformed stat token `{tok}` in `{line}`"));
+        fields.insert(k, v);
+    }
+    let get_u64 = |k: &str| -> u64 {
+        fields
+            .get(k)
+            .unwrap_or_else(|| panic!("missing field `{k}` in `{line}`"))
+            .parse()
+            .unwrap_or_else(|e| panic!("bad u64 for `{k}`: {e}"))
+    };
+    let get_usize = |k: &str| -> usize {
+        fields
+            .get(k)
+            .unwrap_or_else(|| panic!("missing field `{k}` in `{line}`"))
+            .parse()
+            .unwrap_or_else(|e| panic!("bad usize for `{k}`: {e}"))
+    };
+    EpochTraceStats {
+        sweeps: get_u64("sweeps"),
+        live_slabs: get_usize("live_slabs"),
+        peak_slabs: get_usize("peak_slabs"),
+        live_words: get_usize("live_words"),
+        peak_words: get_usize("peak_words"),
+        live_bytes: get_usize("live_bytes"),
+        peak_bytes: get_usize("peak_bytes"),
+        total_alloc: get_u64("total_alloc"),
+        total_freed: get_u64("total_freed"),
+    }
+}
+
+#[test]
+fn epoch_pos_01_ephemeral_freeze_buf_daemon_bounded_10000_steps() {
+    // `specs/014-c99-epoch-reclamation.md` POS-01: FrameCounterDaemon over 10,000 tags.
+    // Every tick allocates an ephemeral 5-word (cap=8, 64-byte) `freeze_buf` slab, slices
+    // and compares it against static `b"LAM\x01"`, emits `get_byte(pkt, 0)` as `Int`, and
+    // drops `pkt` at tag end. Steady-state live slabs must stay strictly 0 (peak = 1).
+    let buf = PlainType::resource("Buf");
+    let bytes = PlainType::shared(PlainType::resource("Bytes"));
+    let sum_1_1 = PlainType::sum(PlainType::unit(), PlainType::unit());
+    let sum_1_int = PlainType::sum(PlainType::unit(), PlainType::int());
+    let list_int = PlainType::resource("List(Int)");
+
+    let id_q = LpvmProc::new(
+        "id_q",
+        vec![TypedReg::new("q_0", list_int.clone())],
+        vec![TypedReg::new("q_0", list_int.clone())],
+        LpvmBody::done(vec![]),
+    );
+
+    // Step 0 (`startup`): schedule `tick` with delay 0 (min_delay=1 -> fires at (1, 0)).
+    // Steps 1..=9999 (`tick`): build ephemeral `pkt`, slice/compare, output `get_byte(pkt, 0)`,
+    // increment `ticks`, reschedule if `ticks < 9998`.
+    let on_tick_body = LpvmBody::switch_cmp(
+        vec![
+            LpvmGoal::UnpackInl {
+                sum_in: "st_trig_1".into(),
+                out: None,
+            },
+            LpvmGoal::UnpackInr {
+                sum_in: "tick_in".into(),
+                out: None,
+            },
+            LpvmGoal::Call {
+                callee: "alloc_buf".into(),
+                inputs: vec![LpvmVal::reg("ticks_0")],
+                outputs: vec![TypedReg::new("b_0", buf.clone())],
+            },
+            LpvmGoal::PrimOp {
+                op: "const_bytes".into(),
+                inputs: vec![LpvmVal::Bytes(b"LAM\x01".to_vec())],
+                outputs: vec![TypedReg::new("k_lam", bytes.clone())],
+            },
+            LpvmGoal::Call {
+                callee: "append_bytes".into(),
+                inputs: vec![LpvmVal::reg("b_0"), LpvmVal::reg("k_lam")],
+                outputs: vec![TypedReg::new("b_1", buf)],
+            },
+            LpvmGoal::Call {
+                callee: "freeze_buf".into(),
+                inputs: vec![LpvmVal::reg("b_1")],
+                outputs: vec![TypedReg::new("pkt_0", bytes.clone())],
+            },
+            LpvmGoal::PrimOp {
+                op: "slice_bytes".into(),
+                inputs: vec![LpvmVal::reg("pkt_0"), LpvmVal::IntLit(1), LpvmVal::IntLit(4)],
+                outputs: vec![TypedReg::new("hdr_0", bytes.clone())],
+            },
+            LpvmGoal::PrimOp {
+                op: "eq_bytes".into(),
+                inputs: vec![LpvmVal::reg("hdr_0"), LpvmVal::reg("k_lam")],
+                outputs: vec![TypedReg::new("ok_hdr", PlainType::bool_ty())],
+            },
+            LpvmGoal::AssertCmp {
+                op: CmpOp::Eq,
+                lhs: LpvmVal::reg("ok_hdr"),
+                rhs: LpvmVal::BoolLit(true),
+            },
+            LpvmGoal::PrimOp {
+                op: "get_byte".into(),
+                inputs: vec![LpvmVal::reg("pkt_0"), LpvmVal::IntLit(0)],
+                outputs: vec![TypedReg::new("b0_val", PlainType::int())],
+            },
+            LpvmGoal::PackInr {
+                in_val: Some(LpvmVal::reg("b0_val")),
+                sum_out: TypedReg::new("out_byte", sum_1_int.clone()),
+            },
+            LpvmGoal::PrimOp {
+                op: "add_int".into(),
+                inputs: vec![LpvmVal::reg("ticks_0"), LpvmVal::IntLit(1)],
+                outputs: vec![TypedReg::new("ticks_next", PlainType::int())],
+            },
+        ],
+        CmpOp::Lt,
+        LpvmVal::reg("ticks_0"),
+        LpvmVal::IntLit(9998),
+        LpvmBody::done(vec![LpvmGoal::PrimOp {
+            op: "pack_cons".into(),
+            inputs: vec![LpvmVal::IntLit(0), LpvmVal::reg("q_in")],
+            outputs: vec![TypedReg::new("q_out", list_int.clone())],
+        }]),
+        LpvmBody::done(vec![LpvmGoal::Call {
+            callee: "id_q".into(),
+            inputs: vec![LpvmVal::reg("q_in")],
+            outputs: vec![TypedReg::new("q_out", list_int.clone())],
+        }]),
+    );
+
+    let step_proc = LpvmProc::new(
+        "step_tag_FrameCounterDaemon",
+        vec![
+            TypedReg::new("ticks_0", PlainType::int()),
+            TypedReg::new("st_trig_0", sum_1_1.clone()),
+            TypedReg::new("tick_in", sum_1_1.clone()),
+            TypedReg::new("q_in", list_int.clone()),
+        ],
+        vec![
+            TypedReg::new("ticks_next", PlainType::int()),
+            TypedReg::new("q_out", list_int.clone()),
+            TypedReg::new("out_byte", sum_1_int.clone()),
+        ],
+        LpvmBody::switch_cmp(
+            vec![LpvmGoal::InspectTag {
+                sum_in: "st_trig_0".into(),
+                tag_out: TypedReg::new("st_tag", PlainType::int()),
+                sum_out: TypedReg::new("st_trig_1", sum_1_1),
+            }],
+            CmpOp::Ne,
+            LpvmVal::reg("st_tag"),
+            LpvmVal::IntLit(0),
+            // Origin startup step: schedule first tick, keep ticks = 0, output Absent.
+            LpvmBody::done(vec![
+                LpvmGoal::UnpackInr {
+                    sum_in: "st_trig_1".into(),
+                    out: None,
+                },
+                LpvmGoal::UnpackInl {
+                    sum_in: "tick_in".into(),
+                    out: None,
+                },
+                LpvmGoal::PrimOp {
+                    op: "copy_int".into(),
+                    inputs: vec![LpvmVal::reg("ticks_0")],
+                    outputs: vec![TypedReg::new("ticks_next", PlainType::int())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "pack_cons".into(),
+                    inputs: vec![LpvmVal::IntLit(0), LpvmVal::reg("q_in")],
+                    outputs: vec![TypedReg::new("q_out", list_int)],
+                },
+                LpvmGoal::PackInl {
+                    in_val: None,
+                    sum_out: TypedReg::new("out_byte", sum_1_int),
+                },
+            ]),
+            on_tick_body,
+        ),
+    );
+
+    let lpvm = LpvmModule {
+        procs: vec![id_q, step_proc],
+    };
+    verify_module(&lpvm, &[]).expect("FrameCounterDaemon passes Stage-5 verification");
+
+    let harness = ReactorHarnessSpec {
+        step_proc_name: "step_tag_FrameCounterDaemon".into(),
+        state_slots: vec![ReactorStateSlotSpec {
+            qualified_name: "ticks".into(),
+            ty: PlainType::int(),
+            initial: Some(CInitVal::Int(0)),
+            constructed_at_startup: false,
+        }],
+        constructive_startups: vec![],
+        destructive_shutdowns: vec![],
+        uses_startup_trig: true,
+        uses_shutdown_trig: false,
+        triggered_actions: vec![ReactorActionSpec {
+            qualified_name: "tick".into(),
+            payload_ty: PlainType::unit(),
+            min_delay: 1,
+            min_spacing: 0,
+            policy: CSpacingPolicy::Defer,
+        }],
+        scheduled_actions: vec![ReactorActionSpec {
+            qualified_name: "tick".into(),
+            payload_ty: PlainType::unit(),
+            min_delay: 1,
+            min_spacing: 0,
+            policy: CSpacingPolicy::Defer,
+        }],
+        root_inputs: vec![],
+        root_outputs: vec![ReactorPortSpec {
+            name: "last_tag_byte".into(),
+            ty: PlainType::int(),
+        }],
+    };
+
+    let c_src = emit_c_module(
+        &lpvm,
+        &[],
+        &CodegenOptions {
+            overflow_safe: OverflowSafeSet::new(),
+            entry_mode: EntryMode::ReactorSteps {
+                reactor: "FrameCounterDaemon".into(),
+                steps: 10_000,
+                harness: Box::new(harness),
+            },
+        },
+    )
+    .expect("emit FrameCounterDaemon C99");
+
+    let expected_stdout = concat!(
+        "OK: FrameCounterDaemon completed 10000 tag step(s) through (9999, 0)\n",
+        "  state ticks = 9999\n",
+        "  last output last_tag_byte = Present(14)\n",
+        "  live_bufs = 0, leaked = 0\n"
+    );
+
+    // 1. Default run: byte-identical stdout and empty stderr.
+    let run_default = compile_and_run_c99_with_env("epoch_pos_01_default", &[("main.c", &c_src)], &[]);
+    assert_eq!(run_default.exit_code, 0, "stderr: {}", run_default.stderr);
+    assert_eq!(run_default.stdout, expected_stdout);
+    assert!(run_default.stderr.is_empty(), "stderr should be empty: {}", run_default.stderr);
+
+    // 2. LAMINAR_TRACE_EPOCHS=0 also keeps stderr empty.
+    let run_zero = compile_and_run_c99_with_env(
+        "epoch_pos_01_zero",
+        &[("main.c", &c_src)],
+        &[("LAMINAR_TRACE_EPOCHS", "0")],
+    );
+    assert_eq!(run_zero.exit_code, 0);
+    assert_eq!(run_zero.stdout, expected_stdout);
+    assert!(run_zero.stderr.is_empty());
+
+    // 3. LAMINAR_TRACE_EPOCHS=1 proves strict O(1) bounded memory across 10,000 steps.
+    let run_traced = compile_and_run_c99_with_env(
+        "epoch_pos_01_traced",
+        &[("main.c", &c_src)],
+        &[("LAMINAR_TRACE_EPOCHS", "1")],
+    );
+    assert_eq!(run_traced.exit_code, 0, "stderr: {}", run_traced.stderr);
+    assert_eq!(run_traced.stdout, expected_stdout);
+    let stats = parse_epoch_trace_stats(&run_traced.stderr);
+    assert_eq!(
+        stats,
+        EpochTraceStats {
+            sweeps: 10_000,
+            live_slabs: 0,
+            peak_slabs: 1,
+            live_words: 0,
+            peak_words: 5,
+            live_bytes: 0,
+            peak_bytes: 64,
+            total_alloc: 9_999,
+            total_freed: 9_999,
+        }
+    );
+}
+
+#[test]
+fn epoch_pos_02_persistent_composite_state_qe_payloads_and_subslices_3000_steps() {
+    // `specs/014-c99-epoch-reclamation.md` POS-02: PipelineRelay over 3,000 superdense tags.
+    // Tests all 3 root groups simultaneously:
+    //   1. Persistent composite state `Int * (!Bytes * !Bytes)` initialized at constructive startup
+    //      holding sub-slices (`hdr`, `tail`) of a dynamic frozen slab.
+    //   2. Queued `Q_E` `!Bytes` payloads surviving across tags (`pipe : !Bytes`).
+    //   3. Retained final output `lam_last_out_0 : 1 + !Bytes` holding a sub-slice read after loop exit.
+    // Also exercises ephemeral `tmp` slabs (reclaimed every tag), empty `slice_bytes(pkt, 0, 0)`,
+    // and static `b""` literals.
+    let buf = PlainType::resource("Buf");
+    let bytes = PlainType::shared(PlainType::resource("Bytes"));
+    let bytes_pair = PlainType::tensor(bytes.clone(), bytes.clone());
+    let state_ty = PlainType::tensor(PlainType::int(), bytes_pair.clone());
+    let sum_1_1 = PlainType::sum(PlainType::unit(), PlainType::unit());
+    let sum_1_bytes = PlainType::sum(PlainType::unit(), bytes.clone());
+    let act_elem = PlainType::tensor(PlainType::int(), bytes.clone());
+    let act_list = PlainType::resource(format!("List({act_elem})"));
+
+    let id_state = LpvmProc::new(
+        "id_state",
+        vec![TypedReg::new("s_0", state_ty.clone())],
+        vec![TypedReg::new("s_0", state_ty.clone())],
+        LpvmBody::done(vec![]),
+    );
+    let id_act = LpvmProc::new(
+        "id_act",
+        vec![TypedReg::new("q_0", act_list.clone())],
+        vec![TypedReg::new("q_0", act_list.clone())],
+        LpvmBody::done(vec![]),
+    );
+
+    // Constructive startup: initializes `cached = (0, (b"", b""))` and schedules `f0`
+    // (`[65, 'H','D','R','0','P','A','Y']`, 8 words, cap=8, 64 bytes) on `pipe`.
+    let lc_startup = LpvmProc::new(
+        "_lifecycle_startup_0",
+        vec![TypedReg::new("q_0", act_list.clone())],
+        vec![
+            TypedReg::new("st_init", state_ty.clone()),
+            TypedReg::new("q_1", act_list.clone()),
+        ],
+        LpvmBody::done(vec![
+            LpvmGoal::PrimOp {
+                op: "const_bytes".into(),
+                inputs: vec![LpvmVal::Bytes(vec![])],
+                outputs: vec![TypedReg::new("empty_b", bytes.clone())],
+            },
+            LpvmGoal::PackPair {
+                left: LpvmVal::reg("empty_b"),
+                right: LpvmVal::reg("empty_b"),
+                pair_out: TypedReg::new("epair", bytes_pair.clone()),
+            },
+            LpvmGoal::PackPair {
+                left: LpvmVal::IntLit(0),
+                right: LpvmVal::reg("epair"),
+                pair_out: TypedReg::new("st_init", state_ty.clone()),
+            },
+            LpvmGoal::Call {
+                callee: "alloc_buf".into(),
+                inputs: vec![LpvmVal::IntLit(65)],
+                outputs: vec![TypedReg::new("b0_0", buf.clone())],
+            },
+            LpvmGoal::PrimOp {
+                op: "const_bytes".into(),
+                inputs: vec![LpvmVal::Bytes(b"HDR0PAY".to_vec())],
+                outputs: vec![TypedReg::new("k_hdr0", bytes.clone())],
+            },
+            LpvmGoal::Call {
+                callee: "append_bytes".into(),
+                inputs: vec![LpvmVal::reg("b0_0"), LpvmVal::reg("k_hdr0")],
+                outputs: vec![TypedReg::new("b0_1", buf.clone())],
+            },
+            LpvmGoal::Call {
+                callee: "freeze_buf".into(),
+                inputs: vec![LpvmVal::reg("b0_1")],
+                outputs: vec![TypedReg::new("f0", bytes.clone())],
+            },
+            LpvmGoal::PackPair {
+                left: LpvmVal::IntLit(0),
+                right: LpvmVal::reg("f0"),
+                pair_out: TypedReg::new("ev0", act_elem.clone()),
+            },
+            LpvmGoal::PrimOp {
+                op: "pack_cons".into(),
+                inputs: vec![LpvmVal::reg("ev0"), LpvmVal::reg("q_0")],
+                outputs: vec![TypedReg::new("q_1", act_list.clone())],
+            },
+        ]),
+    );
+
+    let relay_body = LpvmBody::switch_cmp(
+        vec![
+            LpvmGoal::UnpackInl {
+                sum_in: "st_trig_1".into(),
+                out: None,
+            },
+            LpvmGoal::UnpackInr {
+                sum_in: "pipe_in".into(),
+                out: Some(TypedReg::new("pkt_0", bytes.clone())),
+            },
+            LpvmGoal::UnpackPair {
+                pair_in: "cached_0".into(),
+                left_out: TypedReg::new("step_cnt", PlainType::int()),
+                right_out: TypedReg::new("old_pair", bytes_pair.clone()),
+            },
+            LpvmGoal::UnpackPair {
+                pair_in: "old_pair".into(),
+                left_out: TypedReg::new("_old_h", bytes.clone()),
+                right_out: TypedReg::new("_old_t", bytes.clone()),
+            },
+            LpvmGoal::PrimOp {
+                op: "slice_bytes".into(),
+                inputs: vec![LpvmVal::reg("pkt_0"), LpvmVal::IntLit(0), LpvmVal::IntLit(4)],
+                outputs: vec![TypedReg::new("hdr_0", bytes.clone())],
+            },
+            LpvmGoal::PrimOp {
+                op: "slice_bytes".into(),
+                inputs: vec![LpvmVal::reg("pkt_0"), LpvmVal::IntLit(4), LpvmVal::IntLit(4)],
+                outputs: vec![TypedReg::new("tail_0", bytes.clone())],
+            },
+            LpvmGoal::PrimOp {
+                op: "slice_bytes".into(),
+                inputs: vec![LpvmVal::reg("pkt_0"), LpvmVal::IntLit(0), LpvmVal::IntLit(0)],
+                outputs: vec![TypedReg::new("nil_0", bytes.clone())],
+            },
+            LpvmGoal::PrimOp {
+                op: "const_bytes".into(),
+                inputs: vec![LpvmVal::Bytes(vec![])],
+                outputs: vec![TypedReg::new("k_empty", bytes.clone())],
+            },
+            LpvmGoal::PrimOp {
+                op: "eq_bytes".into(),
+                inputs: vec![LpvmVal::reg("nil_0"), LpvmVal::reg("k_empty")],
+                outputs: vec![TypedReg::new("nil_ok", PlainType::bool_ty())],
+            },
+            LpvmGoal::AssertCmp {
+                op: CmpOp::Eq,
+                lhs: LpvmVal::reg("nil_ok"),
+                rhs: LpvmVal::BoolLit(true),
+            },
+            LpvmGoal::PackInr {
+                in_val: Some(LpvmVal::reg("hdr_0")),
+                sum_out: TypedReg::new("out_hdr", sum_1_bytes.clone()),
+            },
+            // Ephemeral 4-word (32-byte) slab dropped every step.
+            LpvmGoal::Call {
+                callee: "alloc_buf".into(),
+                inputs: vec![LpvmVal::IntLit(1)],
+                outputs: vec![TypedReg::new("e_0", buf.clone())],
+            },
+            LpvmGoal::PrimOp {
+                op: "const_bytes".into(),
+                inputs: vec![LpvmVal::Bytes(b"TMP".to_vec())],
+                outputs: vec![TypedReg::new("k_tmp", bytes.clone())],
+            },
+            LpvmGoal::Call {
+                callee: "append_bytes".into(),
+                inputs: vec![LpvmVal::reg("e_0"), LpvmVal::reg("k_tmp")],
+                outputs: vec![TypedReg::new("e_1", buf.clone())],
+            },
+            LpvmGoal::Call {
+                callee: "freeze_buf".into(),
+                inputs: vec![LpvmVal::reg("e_1")],
+                outputs: vec![TypedReg::new("_tmp_slab", bytes.clone())],
+            },
+            LpvmGoal::PrimOp {
+                op: "add_int".into(),
+                inputs: vec![LpvmVal::reg("step_cnt"), LpvmVal::IntLit(1)],
+                outputs: vec![TypedReg::new("next_cnt", PlainType::int())],
+            },
+            LpvmGoal::PackPair {
+                left: LpvmVal::reg("hdr_0"),
+                right: LpvmVal::reg("tail_0"),
+                pair_out: TypedReg::new("new_pair", bytes_pair),
+            },
+            LpvmGoal::PackPair {
+                left: LpvmVal::reg("next_cnt"),
+                right: LpvmVal::reg("new_pair"),
+                pair_out: TypedReg::new("cached_out", state_ty.clone()),
+            },
+        ],
+        CmpOp::Lt,
+        LpvmVal::reg("step_cnt"),
+        LpvmVal::IntLit(2998),
+        // Schedule next 8-word (64-byte) dynamic slab on `pipe`.
+        LpvmBody::done(vec![
+            LpvmGoal::PrimOp {
+                op: "get_byte".into(),
+                inputs: vec![LpvmVal::reg("hdr_0"), LpvmVal::IntLit(0)],
+                outputs: vec![TypedReg::new("seed_ch", PlainType::int())],
+            },
+            LpvmGoal::Call {
+                callee: "alloc_buf".into(),
+                inputs: vec![LpvmVal::reg("seed_ch")],
+                outputs: vec![TypedReg::new("nb_0", buf.clone())],
+            },
+            LpvmGoal::PrimOp {
+                op: "const_bytes".into(),
+                inputs: vec![LpvmVal::Bytes(b"HDR1PAY".to_vec())],
+                outputs: vec![TypedReg::new("k_hdr1", bytes.clone())],
+            },
+            LpvmGoal::Call {
+                callee: "append_bytes".into(),
+                inputs: vec![LpvmVal::reg("nb_0"), LpvmVal::reg("k_hdr1")],
+                outputs: vec![TypedReg::new("nb_1", buf)],
+            },
+            LpvmGoal::Call {
+                callee: "freeze_buf".into(),
+                inputs: vec![LpvmVal::reg("nb_1")],
+                outputs: vec![TypedReg::new("next_pkt", bytes.clone())],
+            },
+            LpvmGoal::PackPair {
+                left: LpvmVal::IntLit(0),
+                right: LpvmVal::reg("next_pkt"),
+                pair_out: TypedReg::new("next_ev", act_elem),
+            },
+            LpvmGoal::PrimOp {
+                op: "pack_cons".into(),
+                inputs: vec![LpvmVal::reg("next_ev"), LpvmVal::reg("q_in")],
+                outputs: vec![TypedReg::new("q_out", act_list.clone())],
+            },
+        ]),
+        // Final tick: do not reschedule; keep cached_out and out_hdr live through post-loop print.
+        LpvmBody::done(vec![LpvmGoal::Call {
+            callee: "id_act".into(),
+            inputs: vec![LpvmVal::reg("q_in")],
+            outputs: vec![TypedReg::new("q_out", act_list.clone())],
+        }]),
+    );
+
+    let step_proc = LpvmProc::new(
+        "step_tag_PipelineRelay",
+        vec![
+            TypedReg::new("cached_0", state_ty.clone()),
+            TypedReg::new("st_trig_0", sum_1_1.clone()),
+            TypedReg::new("pipe_in", sum_1_bytes.clone()),
+            TypedReg::new("q_in", act_list.clone()),
+        ],
+        vec![
+            TypedReg::new("cached_out", state_ty.clone()),
+            TypedReg::new("q_out", act_list.clone()),
+            TypedReg::new("out_hdr", sum_1_bytes.clone()),
+        ],
+        LpvmBody::switch_cmp(
+            vec![LpvmGoal::InspectTag {
+                sum_in: "st_trig_0".into(),
+                tag_out: TypedReg::new("st_tag", PlainType::int()),
+                sum_out: TypedReg::new("st_trig_1", sum_1_1),
+            }],
+            CmpOp::Ne,
+            LpvmVal::reg("st_tag"),
+            LpvmVal::IntLit(0),
+            // Origin step: constructive startup already populated `cached_0` and `lam_actq_0`.
+            LpvmBody::done(vec![
+                LpvmGoal::UnpackInr {
+                    sum_in: "st_trig_1".into(),
+                    out: None,
+                },
+                LpvmGoal::UnpackInl {
+                    sum_in: "pipe_in".into(),
+                    out: None,
+                },
+                LpvmGoal::Call {
+                    callee: "id_state".into(),
+                    inputs: vec![LpvmVal::reg("cached_0")],
+                    outputs: vec![TypedReg::new("cached_out", state_ty.clone())],
+                },
+                LpvmGoal::Call {
+                    callee: "id_act".into(),
+                    inputs: vec![LpvmVal::reg("q_in")],
+                    outputs: vec![TypedReg::new("q_out", act_list)],
+                },
+                LpvmGoal::PackInl {
+                    in_val: None,
+                    sum_out: TypedReg::new("out_hdr", sum_1_bytes),
+                },
+            ]),
+            relay_body,
+        ),
+    );
+
+    let lpvm = LpvmModule {
+        procs: vec![id_state, id_act, lc_startup, step_proc],
+    };
+    verify_module(&lpvm, &[]).expect("PipelineRelay passes Stage-5 verification");
+
+    let harness = ReactorHarnessSpec {
+        step_proc_name: "step_tag_PipelineRelay".into(),
+        state_slots: vec![ReactorStateSlotSpec {
+            qualified_name: "cached".into(),
+            ty: state_ty,
+            initial: None,
+            constructed_at_startup: true,
+        }],
+        constructive_startups: vec![LifecycleCallSpec {
+            proc_name: "_lifecycle_startup_0".into(),
+            state_slot: Some(0),
+            takes_state_in: false,
+            produces_state_out: true,
+            source_port_types: vec![],
+            multi_writer_effect_types: vec![],
+            effect_out_types: vec![],
+            scheduled_action_indices: vec![0],
+        }],
+        destructive_shutdowns: vec![],
+        uses_startup_trig: true,
+        uses_shutdown_trig: false,
+        triggered_actions: vec![ReactorActionSpec {
+            qualified_name: "pipe".into(),
+            payload_ty: bytes.clone(),
+            min_delay: 1,
+            min_spacing: 0,
+            policy: CSpacingPolicy::Defer,
+        }],
+        scheduled_actions: vec![ReactorActionSpec {
+            qualified_name: "pipe".into(),
+            payload_ty: bytes.clone(),
+            min_delay: 1,
+            min_spacing: 0,
+            policy: CSpacingPolicy::Defer,
+        }],
+        root_inputs: vec![],
+        root_outputs: vec![ReactorPortSpec {
+            name: "out_hdr".into(),
+            ty: bytes,
+        }],
+    };
+
+    let c_src = emit_c_module(
+        &lpvm,
+        &[],
+        &CodegenOptions {
+            overflow_safe: OverflowSafeSet::new(),
+            entry_mode: EntryMode::ReactorSteps {
+                reactor: "PipelineRelay".into(),
+                steps: 3_000,
+                harness: Box::new(harness),
+            },
+        },
+    )
+    .expect("emit PipelineRelay C99");
+
+    let expected_stdout = concat!(
+        "OK: PipelineRelay completed 3000 tag step(s) through (2999, 0)\n",
+        "  state cached = (2999, (b\"AHDR\", b\"1PAY\"))\n",
+        "  last output out_hdr = Present(b\"AHDR\")\n",
+        "  live_bufs = 0, leaked = 0\n"
+    );
+
+    let run_default = compile_and_run_c99_with_env("epoch_pos_02_default", &[("main.c", &c_src)], &[]);
+    assert_eq!(run_default.exit_code, 0, "stderr: {}", run_default.stderr);
+    assert_eq!(run_default.stdout, expected_stdout);
+    assert!(run_default.stderr.is_empty());
+
+    let run_traced = compile_and_run_c99_with_env(
+        "epoch_pos_02_traced",
+        &[("main.c", &c_src)],
+        &[("LAMINAR_TRACE_EPOCHS", "1")],
+    );
+    assert_eq!(run_traced.exit_code, 0, "stderr: {}", run_traced.stderr);
+    assert_eq!(run_traced.stdout, expected_stdout);
+    let stats = parse_epoch_trace_stats(&run_traced.stderr);
+    assert_eq!(
+        stats,
+        EpochTraceStats {
+            sweeps: 3_000,
+            live_slabs: 1,
+            peak_slabs: 4,
+            live_words: 8,
+            peak_words: 28,
+            live_bytes: 64,
+            peak_bytes: 224,
+            total_alloc: 5_998,
+            total_freed: 5_997,
+        }
+    );
+}
+
+#[test]
+fn epoch_pos_03_and_neg_04_detach_slice_vs_uncompacted_pinning_2000_steps() {
+    // `specs/014-c99-epoch-reclamation.md` POS-03 & NEG-04 Case A (`OQ-009-2`):
+    // Over 2,000 steps, each tick creates a 256-word (2,048-byte) dynamic slab `big` and
+    // retains a 4-word sub-slice `hdr`:
+    //   - With `detach_slice`: live_words == 4, live_bytes == 32 (64x reduction; parent reclaimed).
+    //   - Without `detach_slice`: live_words == 256, live_bytes == 2048 (parent pinned, zero UAF).
+    let buf = PlainType::resource("Buf");
+    let bytes = PlainType::shared(PlainType::resource("Bytes"));
+    let state_ty = PlainType::tensor(PlainType::int(), bytes.clone());
+    let sum_1_1 = PlainType::sum(PlainType::unit(), PlainType::unit());
+    let list_int = PlainType::resource("List(Int)");
+
+    let build_header_cache = |detach: bool| -> String {
+        let fill_words = LpvmProc::new(
+            "fill_words",
+            vec![
+                TypedReg::new("b_0", buf.clone()),
+                TypedReg::new("rem_0", PlainType::int()),
+            ],
+            vec![TypedReg::new("b_out", buf.clone())],
+            LpvmBody::switch_cmp(
+                vec![],
+                CmpOp::Eq,
+                LpvmVal::reg("rem_0"),
+                LpvmVal::IntLit(0),
+                LpvmBody::done(vec![LpvmGoal::Call {
+                    callee: "id_buf".into(),
+                    inputs: vec![LpvmVal::reg("b_0")],
+                    outputs: vec![TypedReg::new("b_out", buf.clone())],
+                }]),
+                LpvmBody::done(vec![
+                    LpvmGoal::Call {
+                        callee: "append_int".into(),
+                        inputs: vec![LpvmVal::reg("b_0"), LpvmVal::reg("rem_0")],
+                        outputs: vec![TypedReg::new("b_1", buf.clone())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "sub_int".into(),
+                        inputs: vec![LpvmVal::reg("rem_0"), LpvmVal::IntLit(1)],
+                        outputs: vec![TypedReg::new("rem_1", PlainType::int())],
+                    },
+                    LpvmGoal::Call {
+                        callee: "fill_words".into(),
+                        inputs: vec![LpvmVal::reg("b_1"), LpvmVal::reg("rem_1")],
+                        outputs: vec![TypedReg::new("b_out", buf.clone())],
+                    },
+                ]),
+            ),
+        );
+
+        let id_buf = LpvmProc::new(
+            "id_buf",
+            vec![TypedReg::new("b_0", buf.clone())],
+            vec![TypedReg::new("b_0", buf.clone())],
+            LpvmBody::done(vec![]),
+        );
+        let id_q = LpvmProc::new(
+            "id_q",
+            vec![TypedReg::new("q_0", list_int.clone())],
+            vec![TypedReg::new("q_0", list_int.clone())],
+            LpvmBody::done(vec![]),
+        );
+        let id_state = LpvmProc::new(
+            "id_state",
+            vec![TypedReg::new("s_0", state_ty.clone())],
+            vec![TypedReg::new("s_0", state_ty.clone())],
+            LpvmBody::done(vec![]),
+        );
+        let detach_slice = LpvmProc::new(
+            "detach_slice",
+            vec![TypedReg::new("s_0", bytes.clone())],
+            vec![TypedReg::new("out_0", bytes.clone())],
+            LpvmBody::done(vec![
+                LpvmGoal::Call {
+                    callee: "alloc_buf".into(),
+                    inputs: vec![],
+                    outputs: vec![TypedReg::new("b_0", buf.clone())],
+                },
+                LpvmGoal::Call {
+                    callee: "append_bytes".into(),
+                    inputs: vec![LpvmVal::reg("b_0"), LpvmVal::reg("s_0")],
+                    outputs: vec![TypedReg::new("b_1", buf.clone())],
+                },
+                LpvmGoal::Call {
+                    callee: "freeze_buf".into(),
+                    inputs: vec![LpvmVal::reg("b_1")],
+                    outputs: vec![TypedReg::new("out_0", bytes.clone())],
+                },
+            ]),
+        );
+
+        let mut ingest_goals = vec![
+            LpvmGoal::UnpackInl {
+                sum_in: "st_trig_1".into(),
+                out: None,
+            },
+            LpvmGoal::UnpackInr {
+                sum_in: "tick_in".into(),
+                out: None,
+            },
+            LpvmGoal::UnpackPair {
+                pair_in: "cached_0".into(),
+                left_out: TypedReg::new("n_0", PlainType::int()),
+                right_out: TypedReg::new("_prev", bytes.clone()),
+            },
+            LpvmGoal::Call {
+                callee: "alloc_buf".into(),
+                inputs: vec![],
+                outputs: vec![TypedReg::new("b_0", buf.clone())],
+            },
+            LpvmGoal::Call {
+                callee: "fill_words".into(),
+                inputs: vec![LpvmVal::reg("b_0"), LpvmVal::IntLit(256)],
+                outputs: vec![TypedReg::new("b_1", buf.clone())],
+            },
+            LpvmGoal::Call {
+                callee: "freeze_buf".into(),
+                inputs: vec![LpvmVal::reg("b_1")],
+                outputs: vec![TypedReg::new("big_0", bytes.clone())],
+            },
+            LpvmGoal::PrimOp {
+                op: "slice_bytes".into(),
+                inputs: vec![LpvmVal::reg("big_0"), LpvmVal::IntLit(0), LpvmVal::IntLit(4)],
+                outputs: vec![TypedReg::new("hdr_0", bytes.clone())],
+            },
+        ];
+        let stored_reg = if detach {
+            ingest_goals.push(LpvmGoal::Call {
+                callee: "detach_slice".into(),
+                inputs: vec![LpvmVal::reg("hdr_0")],
+                outputs: vec![TypedReg::new("compact_0", bytes.clone())],
+            });
+            "compact_0"
+        } else {
+            "hdr_0"
+        };
+        ingest_goals.push(LpvmGoal::PrimOp {
+            op: "add_int".into(),
+            inputs: vec![LpvmVal::reg("n_0"), LpvmVal::IntLit(1)],
+            outputs: vec![TypedReg::new("n_1", PlainType::int())],
+        });
+        ingest_goals.push(LpvmGoal::PackPair {
+            left: LpvmVal::reg("n_1"),
+            right: LpvmVal::reg(stored_reg),
+            pair_out: TypedReg::new("cached_out", state_ty.clone()),
+        });
+
+        let ingest_body = LpvmBody::switch_cmp(
+            ingest_goals,
+            CmpOp::Lt,
+            LpvmVal::reg("n_0"),
+            LpvmVal::IntLit(1998),
+            LpvmBody::done(vec![LpvmGoal::PrimOp {
+                op: "pack_cons".into(),
+                inputs: vec![LpvmVal::IntLit(0), LpvmVal::reg("q_in")],
+                outputs: vec![TypedReg::new("q_out", list_int.clone())],
+            }]),
+            LpvmBody::done(vec![LpvmGoal::Call {
+                callee: "id_q".into(),
+                inputs: vec![LpvmVal::reg("q_in")],
+                outputs: vec![TypedReg::new("q_out", list_int.clone())],
+            }]),
+        );
+
+        let step_proc = LpvmProc::new(
+            "step_tag_HeaderCache",
+            vec![
+                TypedReg::new("cached_0", state_ty.clone()),
+                TypedReg::new("st_trig_0", sum_1_1.clone()),
+                TypedReg::new("tick_in", sum_1_1.clone()),
+                TypedReg::new("q_in", list_int.clone()),
+            ],
+            vec![
+                TypedReg::new("cached_out", state_ty.clone()),
+                TypedReg::new("q_out", list_int.clone()),
+            ],
+            LpvmBody::switch_cmp(
+                vec![LpvmGoal::InspectTag {
+                    sum_in: "st_trig_0".into(),
+                    tag_out: TypedReg::new("st_tag", PlainType::int()),
+                    sum_out: TypedReg::new("st_trig_1", sum_1_1.clone()),
+                }],
+                CmpOp::Ne,
+                LpvmVal::reg("st_tag"),
+                LpvmVal::IntLit(0),
+                LpvmBody::done(vec![
+                    LpvmGoal::UnpackInr {
+                        sum_in: "st_trig_1".into(),
+                        out: None,
+                    },
+                    LpvmGoal::UnpackInl {
+                        sum_in: "tick_in".into(),
+                        out: None,
+                    },
+                    LpvmGoal::Call {
+                        callee: "id_state".into(),
+                        inputs: vec![LpvmVal::reg("cached_0")],
+                        outputs: vec![TypedReg::new("cached_out", state_ty.clone())],
+                    },
+                    LpvmGoal::PrimOp {
+                        op: "pack_cons".into(),
+                        inputs: vec![LpvmVal::IntLit(0), LpvmVal::reg("q_in")],
+                        outputs: vec![TypedReg::new("q_out", list_int.clone())],
+                    },
+                ]),
+                ingest_body,
+            ),
+        );
+
+        let lpvm = LpvmModule {
+            procs: vec![id_buf, id_q, id_state, fill_words, detach_slice, step_proc],
+        };
+        verify_module(&lpvm, &[]).expect("HeaderCache passes Stage-5 verification");
+
+        let harness = ReactorHarnessSpec {
+            step_proc_name: "step_tag_HeaderCache".into(),
+            state_slots: vec![ReactorStateSlotSpec {
+                qualified_name: "cached".into(),
+                ty: state_ty.clone(),
+                initial: Some(CInitVal::Pair(
+                    Box::new(CInitVal::Int(0)),
+                    Box::new(CInitVal::Bytes(vec![])),
+                )),
+                constructed_at_startup: false,
+            }],
+            constructive_startups: vec![],
+            destructive_shutdowns: vec![],
+            uses_startup_trig: true,
+            uses_shutdown_trig: false,
+            triggered_actions: vec![ReactorActionSpec {
+                qualified_name: "tick".into(),
+                payload_ty: PlainType::unit(),
+                min_delay: 1,
+                min_spacing: 0,
+                policy: CSpacingPolicy::Defer,
+            }],
+            scheduled_actions: vec![ReactorActionSpec {
+                qualified_name: "tick".into(),
+                payload_ty: PlainType::unit(),
+                min_delay: 1,
+                min_spacing: 0,
+                policy: CSpacingPolicy::Defer,
+            }],
+            root_inputs: vec![],
+            root_outputs: vec![],
+        };
+
+        emit_c_module(
+            &lpvm,
+            &[],
+            &CodegenOptions {
+                overflow_safe: OverflowSafeSet::new(),
+                entry_mode: EntryMode::ReactorSteps {
+                    reactor: "HeaderCache".into(),
+                    steps: 2_000,
+                    harness: Box::new(harness),
+                },
+            },
+        )
+        .expect("emit HeaderCache C99")
+    };
+
+    let expected_stdout = concat!(
+        "OK: HeaderCache completed 2000 tag step(s) through (1999, 0)\n",
+        "  state cached = (1999, !bytes[256, 255, 254, 253])\n",
+        "  live_bufs = 0, leaked = 0\n"
+    );
+
+    // Compacted (`detach_slice`): steady-state live_bytes == 32 (4 words), parent 2048-byte slab freed every tag.
+    let c_compact = build_header_cache(true);
+    let run_compact = compile_and_run_c99_with_env(
+        "epoch_pos_03_compact",
+        &[("main.c", &c_compact)],
+        &[("LAMINAR_TRACE_EPOCHS", "1")],
+    );
+    assert_eq!(run_compact.exit_code, 0, "stderr: {}", run_compact.stderr);
+    assert_eq!(run_compact.stdout, expected_stdout);
+    let compact_stats = parse_epoch_trace_stats(&run_compact.stderr);
+    assert_eq!(
+        compact_stats,
+        EpochTraceStats {
+            sweeps: 2_000,
+            live_slabs: 1,
+            peak_slabs: 3,
+            live_words: 4,
+            peak_words: 264,
+            live_bytes: 32,
+            peak_bytes: 2_112,
+            total_alloc: 3_998,
+            total_freed: 3_997,
+        }
+    );
+
+    // Uncompacted (`NEG-04` Case A): temporally safe, identical stdout, but parent 2048-byte slab stays pinned.
+    let c_pinned = build_header_cache(false);
+    let run_pinned = compile_and_run_c99_with_env(
+        "epoch_neg_04_pinned",
+        &[("main.c", &c_pinned)],
+        &[("LAMINAR_TRACE_EPOCHS", "1")],
+    );
+    assert_eq!(run_pinned.exit_code, 0, "stderr: {}", run_pinned.stderr);
+    assert_eq!(run_pinned.stdout, expected_stdout);
+    let pinned_stats = parse_epoch_trace_stats(&run_pinned.stderr);
+    assert_eq!(
+        pinned_stats,
+        EpochTraceStats {
+            sweeps: 2_000,
+            live_slabs: 1,
+            peak_slabs: 2,
+            live_words: 256,
+            peak_words: 512,
+            live_bytes: 2_048,
+            peak_bytes: 4_096,
+            total_alloc: 1_999,
+            total_freed: 1_998,
+        }
+    );
+}
+
+#[test]
+fn epoch_library_host_nested_sum_list_zip_compact_and_wraparound_2500_steps() {
+    // Verifies `EntryMode::Library`:
+    //   1. POS-04 mixed linear `Buf` + persistent `Tensor(Int, !Bytes)` over 2,500 steps.
+    //   2. Generated `lam_mark_*` across `Sum(1, !Bytes)`, `Sum(!Bytes, 1)`, `Sum(!Bytes, Int)`,
+    //      `List(!Bytes)` (iterative 500-node list), `Zip(!Bytes)` (iterative ZNext/ZHere chain),
+    //      and `O(1)` no-op `List(Buf)` / `Zip(Buf)`.
+    //   3. `lam_bytes_compact` exact-fit parent detachment + idempotency + static/empty fast paths.
+    //   4. `UINT64_MAX` epoch wraparound totality (no stale mark_epoch collision).
+    //   5. Zero-root stateless `lam_rt_epoch_reclaim()` and static/empty slice safety.
+    let buf = PlainType::resource("Buf");
+    let bytes = PlainType::shared(PlainType::resource("Bytes"));
+    let st_ty = PlainType::tensor(PlainType::int(), bytes.clone());
+    let sum_1_b = PlainType::sum(PlainType::unit(), bytes.clone());
+    let sum_b_1 = PlainType::sum(bytes.clone(), PlainType::unit());
+    let sum_b_i = PlainType::sum(bytes.clone(), PlainType::int());
+    let list_b = PlainType::resource("List(!Bytes)");
+    let zip_b = PlainType::resource("Zip(!Bytes)");
+    let zip_buf = PlainType::resource("Zip(Buf)");
+
+    let step_mixed = LpvmProc::new(
+        "step_mixed",
+        vec![
+            TypedReg::new("st_0", st_ty.clone()),
+            TypedReg::new("work_0", buf.clone()),
+            TypedReg::new("seq_0", PlainType::int()),
+        ],
+        vec![TypedReg::new("st_out", st_ty.clone())],
+        LpvmBody::done(vec![
+            LpvmGoal::UnpackPair {
+                pair_in: "st_0".into(),
+                left_out: TypedReg::new("acc_0", PlainType::int()),
+                right_out: TypedReg::new("_prev", bytes.clone()),
+            },
+            LpvmGoal::Call {
+                callee: "checksum_and_free".into(),
+                inputs: vec![LpvmVal::reg("work_0")],
+                outputs: vec![TypedReg::new("sum_0", PlainType::int())],
+            },
+            LpvmGoal::Call {
+                callee: "alloc_buf".into(),
+                inputs: vec![LpvmVal::reg("seq_0")],
+                outputs: vec![TypedReg::new("b_0", buf.clone())],
+            },
+            LpvmGoal::PrimOp {
+                op: "const_bytes".into(),
+                inputs: vec![LpvmVal::Bytes(b"OK!".to_vec())],
+                outputs: vec![TypedReg::new("k_ok", bytes.clone())],
+            },
+            LpvmGoal::Call {
+                callee: "append_bytes".into(),
+                inputs: vec![LpvmVal::reg("b_0"), LpvmVal::reg("k_ok")],
+                outputs: vec![TypedReg::new("b_1", buf.clone())],
+            },
+            LpvmGoal::Call {
+                callee: "freeze_buf".into(),
+                inputs: vec![LpvmVal::reg("b_1")],
+                outputs: vec![TypedReg::new("next_tag", bytes.clone())],
+            },
+            LpvmGoal::Call {
+                callee: "alloc_buf".into(),
+                inputs: vec![LpvmVal::IntLit(0)],
+                outputs: vec![TypedReg::new("bt_0", buf.clone())],
+            },
+            LpvmGoal::PrimOp {
+                op: "const_bytes".into(),
+                inputs: vec![LpvmVal::Bytes(b"EPHEMERAL".to_vec())],
+                outputs: vec![TypedReg::new("k_eph", bytes.clone())],
+            },
+            LpvmGoal::Call {
+                callee: "append_bytes".into(),
+                inputs: vec![LpvmVal::reg("bt_0"), LpvmVal::reg("k_eph")],
+                outputs: vec![TypedReg::new("bt_1", buf)],
+            },
+            LpvmGoal::Call {
+                callee: "freeze_buf".into(),
+                inputs: vec![LpvmVal::reg("bt_1")],
+                outputs: vec![TypedReg::new("_ephem", bytes)],
+            },
+            LpvmGoal::PrimOp {
+                op: "add_int".into(),
+                inputs: vec![LpvmVal::reg("acc_0"), LpvmVal::reg("sum_0")],
+                outputs: vec![TypedReg::new("acc_1", PlainType::int())],
+            },
+            LpvmGoal::PackPair {
+                left: LpvmVal::reg("acc_1"),
+                right: LpvmVal::reg("next_tag"),
+                pair_out: TypedReg::new("st_out", st_ty),
+            },
+        ]),
+    );
+
+    // Type-anchor proc ensuring Library mode emits all composite `lam_mark_*` helpers.
+    let anchor = LpvmProc::new(
+        "touch_composites",
+        vec![
+            TypedReg::new("a", sum_1_b.clone()),
+            TypedReg::new("b", sum_b_1.clone()),
+            TypedReg::new("c", sum_b_i.clone()),
+            TypedReg::new("d", list_b.clone()),
+            TypedReg::new("e", zip_b.clone()),
+            TypedReg::new("f", zip_buf.clone()),
+        ],
+        vec![
+            TypedReg::new("a", sum_1_b),
+            TypedReg::new("b", sum_b_1),
+            TypedReg::new("c", sum_b_i),
+            TypedReg::new("d", list_b),
+            TypedReg::new("e", zip_b),
+            TypedReg::new("f", zip_buf),
+        ],
+        LpvmBody::done(vec![]),
+    );
+
+    let lpvm = LpvmModule {
+        procs: vec![step_mixed, anchor],
+    };
+    verify_module(&lpvm, &[]).expect("library module passes Stage-5 verification");
+
+    let lib_c = emit_c_module(
+        &lpvm,
+        &[],
+        &CodegenOptions {
+            overflow_safe: OverflowSafeSet::new(),
+            entry_mode: EntryMode::Library,
+        },
+    )
+    .expect("emit Library C99");
+
+    // Verify designated-initializer backwards compatibility (`lam_bytes_t` with 3 fields)
+    // and full epoch reclamation protocol inside the same C99 TU.
+    let host_c = format!(
+        "{lib_c}\n{}",
+        r#"
+static lam_bytes_t make_dyn_slab(int64_t seed, int64_t extra_words) {
+    lam_buf_t b = lam_alloc_buf_seed(seed);
+    for (int64_t i = 0; i < extra_words; i++) {
+        b = lam_append_int(b, seed + i + INT64_C(1));
+    }
+    return lam_freeze_buf(b);
+}
+
+int main(void) {
+    /* 0. Legacy 3-field designated initializer compatibility (zero warnings, .slab == NULL). */
+    static const int64_t legacy_words[2] = { 79, 75 };
+    lam_bytes_t legacy_view = (lam_bytes_t){ .data = legacy_words, .offset = 0, .len = 2 };
+    if (legacy_view.slab != NULL) { return 10; }
+
+    /* 1. POS-04 loop: 2,500 steps mixing linear `Buf` and persistent `Tensor(Int, !Bytes)`. */
+    lam_ty_Tensor_Int_Bytes_t st = {
+        .fst = INT64_C(0),
+        .snd = lam_bytes_from_static(legacy_words, INT64_C(2))
+    };
+    for (int64_t i = 0; i < INT64_C(2500); i++) {
+        lam_buf_t work = lam_alloc_buf_seed(INT64_C(1));
+        lam_rt_epoch_pin_begin();
+        st = lam_p_step_mixed(st, work, i);
+        lam_rt_epoch_pin_end();
+        lam_rt_epoch_begin();
+        lam_mark_Tensor_Int_Bytes(st);
+        (void)lam_rt_epoch_reclaim();
+        lam_rt_epoch_stats_t snap = lam_rt_get_epoch_stats();
+        if (lam_rt_live_bufs != 0 || snap.live_slabs != 1 || snap.peak_live_slabs > 3) {
+            return 11;
+        }
+    }
+    if (st.fst != INT64_C(2500) || lam_get_byte(st.snd, 0, "host") != (INT64_C(2499) & 0xFF)) {
+        return 12;
+    }
+    /* Stateless zero-root reclaim sweeps the surviving `st.snd` slab cleanly. */
+    size_t swept_all = lam_rt_epoch_reclaim();
+    lam_rt_epoch_stats_t after_pos04 = lam_rt_get_epoch_stats();
+    if (swept_all != 1 || after_pos04.live_slabs != 0 || after_pos04.live_bytes != 0 ||
+        after_pos04.total_slabs_alloc != UINT64_C(5000) ||
+        after_pos04.total_slabs_freed != UINT64_C(5000)) {
+        return 13;
+    }
+
+    /* 2. Nested Sum, iterative 500-element List(!Bytes), and Zip(!Bytes) root marking. */
+    lam_ty_Sum_1_Bytes_t s1b = { .tag = INT64_C(1), .inr = make_dyn_slab(10, 2) };
+    lam_ty_Sum_Bytes_1_t sb1 = { .tag = INT64_C(0), .inl = make_dyn_slab(20, 2) };
+    lam_ty_Sum_Bytes_Int_t sbi_l = { .tag = INT64_C(0), .u = { .inl = make_dyn_slab(30, 2) } };
+    lam_ty_Sum_Bytes_Int_t sbi_r = { .tag = INT64_C(1), .u = { .inr = INT64_C(999) } };
+    lam_list_Bytes_t xs = NULL;
+    for (int64_t i = 0; i < INT64_C(500); i++) {
+        xs = lam_pack_cons_Bytes(make_dyn_slab(100 + i, 1), xs);
+    }
+    lam_list_Bytes_t ztail = lam_pack_cons_Bytes(make_dyn_slab(700, 1), NULL);
+    lam_zip_Bytes_t zb = lam_pack_znext_Bytes(
+        make_dyn_slab(701, 1),
+        lam_pack_znext_Bytes(make_dyn_slab(702, 1), lam_pack_zhere_Bytes(ztail))
+    );
+    /* Linear-only Zip(Buf) marker must O(1) short-circuit without touching slabs. */
+    lam_buf_t lb = lam_alloc_buf_seed(42);
+    lam_list_Buf_t lbufs = lam_pack_cons_Buf(lb, NULL);
+    lam_zip_Buf_t zbuf = lam_pack_zhere_Buf(lbufs);
+    /* Unrooted ephemeral slab + empty slice of ephemeral slab (must NOT pin parent). */
+    lam_bytes_t ephem = make_dyn_slab(9000, 15);
+    lam_bytes_t empty_sub = lam_slice_bytes(ephem, 0, 0, "host");
+    if (empty_sub.slab != NULL) { return 14; }
+
+    lam_rt_epoch_begin();
+    lam_mark_Sum_1_Bytes(s1b);
+    lam_mark_Sum_Bytes_1(sb1);
+    lam_mark_Sum_Bytes_Int(sbi_l);
+    lam_mark_Sum_Bytes_Int(sbi_r);
+    lam_mark_List_Bytes(xs);
+    lam_mark_Zip_Bytes(zb);
+    lam_mark_Zip_Buf(zbuf);
+    lam_mark_Bytes(empty_sub);
+    lam_mark_Bytes(legacy_view);
+    size_t freed_ephem = lam_rt_epoch_reclaim();
+    /* Expected live slabs: 3 (sums) + 500 (list) + 3 (zip) = 506; ephem (1) freed. */
+    if (freed_ephem != 1 || lam_rt_get_epoch_stats().live_slabs != 506) {
+        return 15;
+    }
+    /* Verify surviving payloads are intact (zero UAF / corruption). */
+    if (s1b.inr.data[0] != 10 || sb1.inl.data[0] != 20 || sbi_l.u.inl.data[0] != 30) {
+        return 16;
+    }
+    if (xs->head.data[0] != 599 || zb->u.next.head.data[0] != 701 ||
+        zb->u.next.rest->u.next.head.data[0] != 702 ||
+        zb->u.next.rest->u.next.rest->u.tail->head.data[0] != 700) {
+        return 17;
+    }
+    /* Free linear list/zip nodes cleanly and sweep all dynamic slabs. */
+    while (xs != NULL) { lam_list_Bytes_t nx = xs->tail; free(xs); xs = nx; }
+    {
+        lam_zip_Bytes_t z0 = zb;
+        lam_zip_Bytes_t z1 = z0->u.next.rest;
+        lam_zip_Bytes_t z2 = z1->u.next.rest;
+        free(z2->u.tail);
+        free(z2);
+        free(z1);
+        free(z0);
+    }
+    lam_free_buf(zbuf->u.tail->head);
+    free(zbuf->u.tail);
+    free(zbuf);
+    if (lam_rt_epoch_reclaim() != 506 || lam_rt_get_epoch_stats().live_slabs != 0) {
+        return 18;
+    }
+
+    /* 3. `lam_bytes_compact` (`OQ-009-2`): parent detachment, idempotency, static/empty fast paths. */
+    lam_bytes_t big = make_dyn_slab(5000, 1023); /* 1024 words, cap=1024, 8192 bytes */
+    lam_bytes_t hdr = lam_slice_bytes(big, 500, 3, "host");
+    lam_rt_epoch_begin();
+    lam_mark_Bytes(hdr);
+    (void)lam_rt_epoch_reclaim();
+    if (lam_rt_get_epoch_stats().live_slabs != 1 || lam_rt_get_epoch_stats().live_bytes != 8192) {
+        return 19;
+    }
+    lam_bytes_t compact = lam_bytes_compact(hdr);
+    if (compact.len != 3 || compact.offset != 0 || compact.slab == NULL || compact.slab == hdr.slab) {
+        return 20;
+    }
+    if (!lam_eq_bytes(compact, hdr)) { return 21; }
+    lam_rt_epoch_begin();
+    lam_mark_Bytes(compact);
+    size_t freed_parent = lam_rt_epoch_reclaim();
+    lam_rt_epoch_stats_t after_compact = lam_rt_get_epoch_stats();
+    if (freed_parent != 1 || after_compact.live_slabs != 1 ||
+        after_compact.live_words != 3 || after_compact.live_bytes != 24) {
+        return 22;
+    }
+    /* Exact-fit compaction is O(1) zero-copy idempotent. */
+    uint64_t alloc_before = after_compact.total_slabs_alloc;
+    lam_bytes_t compact_again = lam_bytes_compact(compact);
+    if (compact_again.slab != compact.slab ||
+        lam_rt_get_epoch_stats().total_slabs_alloc != alloc_before) {
+        return 23;
+    }
+    /* Static and empty compaction are O(1) zero-copy no-ops. */
+    lam_bytes_t static_c = lam_bytes_compact(legacy_view);
+    lam_bytes_t empty_c = lam_bytes_compact(lam_bytes_empty());
+    if (static_c.slab != NULL || empty_c.slab != NULL ||
+        lam_rt_get_epoch_stats().total_slabs_alloc != alloc_before) {
+        return 24;
+    }
+    (void)lam_rt_epoch_reclaim();
+
+    /* 4. `UINT64_MAX` epoch wraparound totality: no stale mark_epoch == 1 collision. */
+    lam_bytes_t stale = make_dyn_slab(111, 3);
+    lam_bytes_t keeper = make_dyn_slab(222, 3);
+    stale.slab->mark_epoch = UINT64_C(1); /* Would collide after wraparound if not cleared! */
+    lam_rt_epoch_stats.current_epoch = UINT64_MAX;
+    uint64_t wrapped = lam_rt_epoch_begin();
+    if (wrapped != UINT64_C(1)) { return 25; }
+    lam_mark_Bytes(keeper);
+    size_t freed_stale = lam_rt_epoch_reclaim();
+    if (freed_stale != 1 || lam_rt_get_epoch_stats().live_slabs != 1 || keeper.data[0] != 222) {
+        return 26;
+    }
+
+    lam_rt_release_frozen();
+    lam_rt_epoch_stats_t fin = lam_rt_get_epoch_stats();
+    if (fin.live_slabs != 0 || fin.live_words != 0 || fin.live_bytes != 0 ||
+        fin.total_slabs_alloc != fin.total_slabs_freed) {
+        return 27;
+    }
+    return 0;
+}
+"#
+    );
+
+    let run = compile_and_run_c99("epoch_library_host_all", &[("main.c", &host_c)]);
+    assert_eq!(
+        run.exit_code, 0,
+        "host C99 check failed with code {}, stderr: {}",
+        run.exit_code, run.stderr
+    );
+    assert!(run.stderr.is_empty());
+}
+
+#[test]
+fn epoch_qe_drop_and_replace_reclaim_dynamic_bytes_payloads() {
+    // Verifies that when `CSpacingPolicy::Drop` drops a dynamic `!Bytes` event payload or
+    // `CSpacingPolicy::Replace` overwrites an existing queued `!Bytes` payload in `Q_E`,
+    // the evicted slabs are reclaimed at the end of that tag while surviving queued slabs stay live.
+    let buf = PlainType::resource("Buf");
+    let bytes = PlainType::shared(PlainType::resource("Bytes"));
+    let sum_1_1 = PlainType::sum(PlainType::unit(), PlainType::unit());
+    let sum_1_bytes = PlainType::sum(PlainType::unit(), bytes.clone());
+    let act_elem = PlainType::tensor(PlainType::int(), bytes.clone());
+    let act_list = PlainType::resource(format!("List({act_elem})"));
+
+    let id_q = LpvmProc::new(
+        "id_q",
+        vec![TypedReg::new("q_0", act_list.clone())],
+        vec![TypedReg::new("q_0", act_list.clone())],
+        LpvmBody::done(vec![]),
+    );
+
+    // Step 0 (`startup`): schedule two events on `drop_act` (first kept, second dropped -> slab reclaimed)
+    // and two events on `rep_act` (first replaced by second -> first slab reclaimed).
+    // Step 1 (`(5, 0)`): receive `drop_in` (first payload "KEEP") and `rep_in` (second payload "NEW2"),
+    // store `rep_in` in `out_msg`.
+    let step_proc = LpvmProc::new(
+        "step_tag_BytesSpacing",
+        vec![
+            TypedReg::new("st_trig_0", sum_1_1.clone()),
+            TypedReg::new("drop_in", sum_1_bytes.clone()),
+            TypedReg::new("rep_in", sum_1_bytes.clone()),
+            TypedReg::new("q_drop_0", act_list.clone()),
+            TypedReg::new("q_rep_0", act_list.clone()),
+        ],
+        vec![
+            TypedReg::new("q_drop_out", act_list.clone()),
+            TypedReg::new("q_rep_out", act_list.clone()),
+            TypedReg::new("out_msg", sum_1_bytes.clone()),
+        ],
+        LpvmBody::switch_cmp(
+            vec![LpvmGoal::InspectTag {
+                sum_in: "st_trig_0".into(),
+                tag_out: TypedReg::new("st_tag", PlainType::int()),
+                sum_out: TypedReg::new("st_trig_1", sum_1_1),
+            }],
+            CmpOp::Ne,
+            LpvmVal::reg("st_tag"),
+            LpvmVal::IntLit(0),
+            LpvmBody::done(vec![
+                LpvmGoal::UnpackInr {
+                    sum_in: "st_trig_1".into(),
+                    out: None,
+                },
+                LpvmGoal::UnpackInl {
+                    sum_in: "drop_in".into(),
+                    out: None,
+                },
+                LpvmGoal::UnpackInl {
+                    sum_in: "rep_in".into(),
+                    out: None,
+                },
+                // drop_act first ("K1") and second ("D2", dropped) — note ActQ is reversed on enqueue!
+                LpvmGoal::Call {
+                    callee: "alloc_buf".into(),
+                    inputs: vec![LpvmVal::IntLit(75)],
+                    outputs: vec![TypedReg::new("bd1", buf.clone())],
+                },
+                LpvmGoal::Call {
+                    callee: "freeze_buf".into(),
+                    inputs: vec![LpvmVal::reg("bd1")],
+                    outputs: vec![TypedReg::new("fd1", bytes.clone())],
+                },
+                LpvmGoal::Call {
+                    callee: "alloc_buf".into(),
+                    inputs: vec![LpvmVal::IntLit(68)],
+                    outputs: vec![TypedReg::new("bd2", buf.clone())],
+                },
+                LpvmGoal::Call {
+                    callee: "freeze_buf".into(),
+                    inputs: vec![LpvmVal::reg("bd2")],
+                    outputs: vec![TypedReg::new("fd2", bytes.clone())],
+                },
+                LpvmGoal::PackPair {
+                    left: LpvmVal::IntLit(0),
+                    right: LpvmVal::reg("fd1"),
+                    pair_out: TypedReg::new("ed1", act_elem.clone()),
+                },
+                LpvmGoal::PackPair {
+                    left: LpvmVal::IntLit(0),
+                    right: LpvmVal::reg("fd2"),
+                    pair_out: TypedReg::new("ed2", act_elem.clone()),
+                },
+                LpvmGoal::PrimOp {
+                    op: "pack_cons".into(),
+                    inputs: vec![LpvmVal::reg("ed1"), LpvmVal::reg("q_drop_0")],
+                    outputs: vec![TypedReg::new("qd_1", act_list.clone())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "pack_cons".into(),
+                    inputs: vec![LpvmVal::reg("ed2"), LpvmVal::reg("qd_1")],
+                    outputs: vec![TypedReg::new("q_drop_out", act_list.clone())],
+                },
+                // rep_act first ("O" replaced) and second ("N" kept)
+                LpvmGoal::Call {
+                    callee: "alloc_buf".into(),
+                    inputs: vec![LpvmVal::IntLit(79)],
+                    outputs: vec![TypedReg::new("br1", buf.clone())],
+                },
+                LpvmGoal::Call {
+                    callee: "freeze_buf".into(),
+                    inputs: vec![LpvmVal::reg("br1")],
+                    outputs: vec![TypedReg::new("fr1", bytes.clone())],
+                },
+                LpvmGoal::Call {
+                    callee: "alloc_buf".into(),
+                    inputs: vec![LpvmVal::IntLit(78)],
+                    outputs: vec![TypedReg::new("br2", buf)],
+                },
+                LpvmGoal::Call {
+                    callee: "freeze_buf".into(),
+                    inputs: vec![LpvmVal::reg("br2")],
+                    outputs: vec![TypedReg::new("fr2", bytes.clone())],
+                },
+                LpvmGoal::PackPair {
+                    left: LpvmVal::IntLit(0),
+                    right: LpvmVal::reg("fr1"),
+                    pair_out: TypedReg::new("er1", act_elem.clone()),
+                },
+                LpvmGoal::PackPair {
+                    left: LpvmVal::IntLit(0),
+                    right: LpvmVal::reg("fr2"),
+                    pair_out: TypedReg::new("er2", act_elem),
+                },
+                LpvmGoal::PrimOp {
+                    op: "pack_cons".into(),
+                    inputs: vec![LpvmVal::reg("er1"), LpvmVal::reg("q_rep_0")],
+                    outputs: vec![TypedReg::new("qr_1", act_list.clone())],
+                },
+                LpvmGoal::PrimOp {
+                    op: "pack_cons".into(),
+                    inputs: vec![LpvmVal::reg("er2"), LpvmVal::reg("qr_1")],
+                    outputs: vec![TypedReg::new("q_rep_out", act_list.clone())],
+                },
+                LpvmGoal::PackInl {
+                    in_val: None,
+                    sum_out: TypedReg::new("out_msg", sum_1_bytes.clone()),
+                },
+            ]),
+            LpvmBody::done(vec![
+                LpvmGoal::UnpackInl {
+                    sum_in: "st_trig_1".into(),
+                    out: None,
+                },
+                LpvmGoal::UnpackInr {
+                    sum_in: "drop_in".into(),
+                    out: Some(TypedReg::new("dv", bytes.clone())),
+                },
+                LpvmGoal::UnpackInr {
+                    sum_in: "rep_in".into(),
+                    out: Some(TypedReg::new("rv", bytes.clone())),
+                },
+                LpvmGoal::PrimOp {
+                    op: "get_byte".into(),
+                    inputs: vec![LpvmVal::reg("dv"), LpvmVal::IntLit(0)],
+                    outputs: vec![TypedReg::new("d_ch", PlainType::int())],
+                },
+                LpvmGoal::AssertCmp {
+                    op: CmpOp::Eq,
+                    lhs: LpvmVal::reg("d_ch"),
+                    rhs: LpvmVal::IntLit(75), // 'K'
+                },
+                LpvmGoal::Call {
+                    callee: "id_q".into(),
+                    inputs: vec![LpvmVal::reg("q_drop_0")],
+                    outputs: vec![TypedReg::new("q_drop_out", act_list.clone())],
+                },
+                LpvmGoal::Call {
+                    callee: "id_q".into(),
+                    inputs: vec![LpvmVal::reg("q_rep_0")],
+                    outputs: vec![TypedReg::new("q_rep_out", act_list)],
+                },
+                LpvmGoal::PackInr {
+                    in_val: Some(LpvmVal::reg("rv")),
+                    sum_out: TypedReg::new("out_msg", sum_1_bytes),
+                },
+            ]),
+        ),
+    );
+
+    let lpvm = LpvmModule {
+        procs: vec![id_q, step_proc],
+    };
+    verify_module(&lpvm, &[]).expect("BytesSpacing passes Stage-5 verification");
+
+    let harness = ReactorHarnessSpec {
+        step_proc_name: "step_tag_BytesSpacing".into(),
+        state_slots: vec![],
+        constructive_startups: vec![],
+        destructive_shutdowns: vec![],
+        uses_startup_trig: true,
+        uses_shutdown_trig: false,
+        triggered_actions: vec![
+            ReactorActionSpec {
+                qualified_name: "drop_act".into(),
+                payload_ty: bytes.clone(),
+                min_delay: 5,
+                min_spacing: 10,
+                policy: CSpacingPolicy::Drop,
+            },
+            ReactorActionSpec {
+                qualified_name: "rep_act".into(),
+                payload_ty: bytes.clone(),
+                min_delay: 5,
+                min_spacing: 10,
+                policy: CSpacingPolicy::Replace,
+            },
+        ],
+        scheduled_actions: vec![
+            ReactorActionSpec {
+                qualified_name: "drop_act".into(),
+                payload_ty: bytes.clone(),
+                min_delay: 5,
+                min_spacing: 10,
+                policy: CSpacingPolicy::Drop,
+            },
+            ReactorActionSpec {
+                qualified_name: "rep_act".into(),
+                payload_ty: bytes.clone(),
+                min_delay: 5,
+                min_spacing: 10,
+                policy: CSpacingPolicy::Replace,
+            },
+        ],
+        root_inputs: vec![],
+        root_outputs: vec![ReactorPortSpec {
+            name: "out_msg".into(),
+            ty: bytes,
+        }],
+    };
+
+    let c_src = emit_c_module(
+        &lpvm,
+        &[],
+        &CodegenOptions {
+            overflow_safe: OverflowSafeSet::new(),
+            entry_mode: EntryMode::ReactorSteps {
+                reactor: "BytesSpacing".into(),
+                steps: 10,
+                harness: Box::new(harness),
+            },
+        },
+    )
+    .expect("emit BytesSpacing C99");
+
+    let run = compile_and_run_c99_with_env(
+        "epoch_qe_drop_replace",
+        &[("main.c", &c_src)],
+        &[("LAMINAR_TRACE_EPOCHS", "1")],
+    );
+    assert_eq!(run.exit_code, 0, "stderr: {}", run.stderr);
+    assert_eq!(
+        run.stdout,
+        concat!(
+            "OK: BytesSpacing completed 2 tag step(s) through (5, 0)\n",
+            "  last output out_msg = Present(b\"N\")\n",
+            "  live_bufs = 0, leaked = 0\n"
+        )
+    );
+    let stats = parse_epoch_trace_stats(&run.stderr);
+    // 4 slabs allocated on step 0; 2 evicted by Drop/Replace on step 0; 1 (`dv`) freed on step 1;
+    // 1 (`rv` in `lam_last_out_0`) retained until final teardown.
+    assert_eq!(stats.sweeps, 2);
+    assert_eq!(stats.total_alloc, 4);
+    assert_eq!(stats.total_freed, 3);
+    assert_eq!(stats.live_slabs, 1);
+}
+
+#[test]
+fn epoch_neg_02_uninitialized_composite_and_oob_lifecycle_indices_rejected() {
+    // `specs/014-c99-epoch-reclamation.md` NEG-02:
+    //   A. Non-startup `Tensor(!Bytes, !Bytes)` state with `initial: None` -> E-CODEGEN-UNSUPPORTED.
+    //   B. Out-of-bounds `LifecycleCallSpec::state_slot`, `scheduled_action_indices`, and
+    //      `effect_out_types` root output index -> E-CODEGEN-UNSUPPORTED.
+    let bytes = PlainType::shared(PlainType::resource("Bytes"));
+    let pair_bb = PlainType::tensor(bytes.clone(), bytes);
+
+    let step_a = LpvmProc::new(
+        "step_tag_BadState",
+        vec![TypedReg::new("s_0", pair_bb.clone())],
+        vec![TypedReg::new("s_0", pair_bb.clone())],
+        LpvmBody::done(vec![]),
+    );
+    let mod_a = LpvmModule {
+        procs: vec![step_a],
+    };
+    let harness_a = ReactorHarnessSpec {
+        step_proc_name: "step_tag_BadState".into(),
+        state_slots: vec![ReactorStateSlotSpec {
+            qualified_name: "BadState.cached".into(),
+            ty: pair_bb,
+            initial: None,
+            constructed_at_startup: false,
+        }],
+        constructive_startups: vec![],
+        destructive_shutdowns: vec![],
+        uses_startup_trig: false,
+        uses_shutdown_trig: false,
+        triggered_actions: vec![],
+        scheduled_actions: vec![],
+        root_inputs: vec![],
+        root_outputs: vec![],
+    };
+    let err_a = emit_c_module(
+        &mod_a,
+        &[],
+        &CodegenOptions {
+            overflow_safe: OverflowSafeSet::new(),
+            entry_mode: EntryMode::ReactorSteps {
+                reactor: "BadState".into(),
+                steps: 1,
+                harness: Box::new(harness_a),
+            },
+        },
+    )
+    .unwrap_err();
+    assert!(err_a.iter().any(|d| d.code == E_CODEGEN_UNSUPPORTED));
+
+    // Case B: OOB lifecycle indices (`state_slot: Some(3)`, `scheduled_action_indices: vec![2]`,
+    // `effect_out_types: vec![(Int, Some(4))]`).
+    let lc_proc = LpvmProc::new("_lifecycle_startup_bad", vec![], vec![], LpvmBody::done(vec![]));
+    let step_b = LpvmProc::new(
+        "step_tag_BadLifecycle",
+        vec![TypedReg::new("s_0", PlainType::int())],
+        vec![TypedReg::new("s_0", PlainType::int())],
+        LpvmBody::done(vec![]),
+    );
+    let mod_b = LpvmModule {
+        procs: vec![lc_proc, step_b],
+    };
+    let harness_b = ReactorHarnessSpec {
+        step_proc_name: "step_tag_BadLifecycle".into(),
+        state_slots: vec![ReactorStateSlotSpec {
+            qualified_name: "BadLifecycle.x".into(),
+            ty: PlainType::int(),
+            initial: Some(CInitVal::Int(0)),
+            constructed_at_startup: false,
+        }],
+        constructive_startups: vec![LifecycleCallSpec {
+            proc_name: "_lifecycle_startup_bad".into(),
+            state_slot: Some(3),
+            takes_state_in: false,
+            produces_state_out: false,
+            source_port_types: vec![],
+            multi_writer_effect_types: vec![],
+            effect_out_types: vec![(PlainType::int(), Some(4))],
+            scheduled_action_indices: vec![2],
+        }],
+        destructive_shutdowns: vec![],
+        uses_startup_trig: false,
+        uses_shutdown_trig: false,
+        triggered_actions: vec![],
+        scheduled_actions: vec![],
+        root_inputs: vec![],
+        root_outputs: vec![],
+    };
+    let err_b = emit_c_module(
+        &mod_b,
+        &[],
+        &CodegenOptions {
+            overflow_safe: OverflowSafeSet::new(),
+            entry_mode: EntryMode::ReactorSteps {
+                reactor: "BadLifecycle".into(),
+                steps: 1,
+                harness: Box::new(harness_b),
+            },
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err_b.len() >= 3 && err_b.iter().all(|d| d.code == E_CODEGEN_UNSUPPORTED),
+        "expected >= 3 E-CODEGEN-UNSUPPORTED diagnostics for OOB indices, got: {err_b:?}"
+    );
+}
+
+#[test]
+fn epoch_neg_03_reentrant_reclaim_in_extern_callback_and_library_traps() {
+    // `specs/014-c99-epoch-reclamation.md` NEG-03:
+    //   1. Foreign `lam_ext_emit_metric` calling `lam_rt_epoch_reclaim()` while `step_tag_StreamWorker`
+    //      is active (`lam_rt_step_depth == 1`) deterministically aborts with
+    //      `LAMINAR RUNTIME TRAP [epoch_reentrant]` and exit code 1.
+    //   2. Calling `lam_rt_epoch_begin()` or `lam_rt_mark_bytes()` inside `lam_rt_epoch_pin_begin()`
+    //      in `EntryMode::Library` also triggers `LAMINAR RUNTIME TRAP [epoch_reentrant]`.
+    let buf = PlainType::resource("Buf");
+    let bytes = PlainType::shared(PlainType::resource("Bytes"));
+    let sp = Span::point("stream_worker.lam", 1, 1);
+
+    let ext_emit = CodegenExtern {
+        name: "emit_metric".into(),
+        inputs: vec![bytes.clone()],
+        outputs: vec![PlainType::int()],
+        span: sp,
+    };
+
+    let step_proc = LpvmProc::new(
+        "step_tag_StreamWorker",
+        vec![TypedReg::new("cnt_0", PlainType::int())],
+        vec![TypedReg::new("cnt_1", PlainType::int())],
+        LpvmBody::done(vec![
+            LpvmGoal::Call {
+                callee: "alloc_buf".into(),
+                inputs: vec![LpvmVal::reg("cnt_0")],
+                outputs: vec![TypedReg::new("b_0", buf)],
+            },
+            LpvmGoal::Call {
+                callee: "freeze_buf".into(),
+                inputs: vec![LpvmVal::reg("b_0")],
+                outputs: vec![TypedReg::new("frame_0", bytes)],
+            },
+            LpvmGoal::PrimOp {
+                op: "emit_metric".into(),
+                inputs: vec![LpvmVal::reg("frame_0")],
+                outputs: vec![TypedReg::new("cnt_1", PlainType::int())],
+            },
+        ]),
+    );
+
+    let lpvm = LpvmModule {
+        procs: vec![step_proc],
+    };
+    let harness = ReactorHarnessSpec {
+        step_proc_name: "step_tag_StreamWorker".into(),
+        state_slots: vec![ReactorStateSlotSpec {
+            qualified_name: "cnt".into(),
+            ty: PlainType::int(),
+            initial: Some(CInitVal::Int(1)),
+            constructed_at_startup: false,
+        }],
+        constructive_startups: vec![],
+        destructive_shutdowns: vec![],
+        uses_startup_trig: false,
+        uses_shutdown_trig: false,
+        triggered_actions: vec![],
+        scheduled_actions: vec![],
+        root_inputs: vec![],
+        root_outputs: vec![],
+    };
+
+    let reactor_c = emit_c_module(
+        &lpvm,
+        std::slice::from_ref(&ext_emit),
+        &CodegenOptions {
+            overflow_safe: OverflowSafeSet::new(),
+            entry_mode: EntryMode::ReactorSteps {
+                reactor: "StreamWorker".into(),
+                steps: 5,
+                harness: Box::new(harness),
+            },
+        },
+    )
+    .expect("emit StreamWorker C99");
+
+    // Append buggy callback in the same translation unit so it shares `lam_rt_step_depth`.
+    let buggy_tu = format!(
+        "{reactor_c}\nint64_t lam_ext_emit_metric(lam_bytes_t frame) {{\n    int64_t n = frame.len;\n    (void)lam_rt_epoch_reclaim();\n    return n;\n}}\n"
+    );
+    let run_reactor = compile_and_run_c99("epoch_neg_03_reactor", &[("main.c", &buggy_tu)]);
+    assert_eq!(run_reactor.exit_code, 1);
+    assert!(
+        run_reactor
+            .stderr
+            .contains("LAMINAR RUNTIME TRAP [epoch_reentrant]: `lam_rt_epoch_reclaim` called while a reactor step is active (depth=1)"),
+        "unexpected stderr: {}",
+        run_reactor.stderr
+    );
+
+    // Also test `lam_rt_epoch_begin` and `lam_rt_mark_bytes` re-entrancy traps under `Library`.
+    let lib_c = emit_c_module(
+        &lpvm,
+        &[ext_emit],
+        &CodegenOptions {
+            overflow_safe: OverflowSafeSet::new(),
+            entry_mode: EntryMode::Library,
+        },
+    )
+    .expect("emit StreamWorker library");
+
+    let begin_trap_c = format!(
+        "{lib_c}\n{}",
+        r#"
+int64_t lam_ext_emit_metric(lam_bytes_t frame) { return frame.len; }
+int main(void) {
+    lam_rt_epoch_pin_begin();
+    (void)lam_rt_epoch_begin();
+    lam_rt_epoch_pin_end();
+    return 0;
+}
+"#
+    );
+    let run_begin = compile_and_run_c99("epoch_neg_03_begin_trap", &[("main.c", &begin_trap_c)]);
+    assert_eq!(run_begin.exit_code, 1);
+    assert!(run_begin.stderr.contains("LAMINAR RUNTIME TRAP [epoch_reentrant]"));
+
+    let mark_trap_c = format!(
+        "{lib_c}\n{}",
+        r#"
+int64_t lam_ext_emit_metric(lam_bytes_t frame) { return frame.len; }
+int main(void) {
+    lam_rt_epoch_pin_begin();
+    lam_rt_mark_bytes(lam_bytes_empty());
+    lam_rt_epoch_pin_end();
+    return 0;
+}
+"#
+    );
+    let run_mark = compile_and_run_c99("epoch_neg_03_mark_trap", &[("main.c", &mark_trap_c)]);
+    assert_eq!(run_mark.exit_code, 1);
+    assert!(run_mark.stderr.contains("LAMINAR RUNTIME TRAP [epoch_reentrant]"));
+}

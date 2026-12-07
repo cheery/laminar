@@ -9,8 +9,9 @@ use crate::emit::BytesLiteralPool;
 use crate::mangle::{format_c_str, format_i64_lit, proc_fn_name, proc_ret_type};
 use crate::types::{
     c_type_name, classify_type, count_bufs_fn_name, count_linear_fn_name, drop_fn_name,
-    fmt_fn_name, list_type_of, pack_cons_fn, validate_maybe_unit_type, validate_type, CTypeKind,
-    SumLayout, TypeRegistry, UNSUPPORTED_BLIND_SPOT,
+    fmt_fn_name, list_type_of, mark_fn_name, pack_cons_fn, type_contains_bytes,
+    validate_maybe_unit_type, validate_type, CTypeKind, SumLayout, TypeRegistry,
+    UNSUPPORTED_BLIND_SPOT,
 };
 use crate::{
     CInitVal, CSpacingPolicy, EntryMode, LifecycleCallSpec, ReactorHarnessSpec,
@@ -195,6 +196,84 @@ fn validate_reactor_harness(
                 ])
                 .with_blind_spot(ENTRY_NOT_FOUND_BLIND_SPOT),
             );
+        }
+        if let Some(slot_idx) = lc.state_slot {
+            if slot_idx >= harness.state_slots.len() {
+                diags.push(
+                    Diagnostic::new(
+                        E_CODEGEN_UNSUPPORTED,
+                        step_proc.span.clone(),
+                        format!(
+                            "Reactor `{reactor}` lifecycle procedure `{}` references out-of-bounds state slot `{slot_idx}` (`state_slots.len() == {}`).",
+                            lc.proc_name,
+                            harness.state_slots.len()
+                        ),
+                    )
+                    .with_repairs([
+                        "Build `ReactorHarnessSpec` from a verified `StepTagAbi`",
+                        "ensure every `LifecycleCallSpec::state_slot` is `< state_slots.len()`",
+                    ])
+                    .with_blind_spot(UNSUPPORTED_BLIND_SPOT),
+                );
+            }
+        } else if lc.takes_state_in || lc.produces_state_out {
+            diags.push(
+                Diagnostic::new(
+                    E_CODEGEN_UNSUPPORTED,
+                    step_proc.span.clone(),
+                    format!(
+                        "Reactor `{reactor}` lifecycle procedure `{}` requires a `state_slot` when `takes_state_in` or `produces_state_out` is true.",
+                        lc.proc_name
+                    ),
+                )
+                .with_repairs([
+                    "Build `ReactorHarnessSpec` from a verified `StepTagAbi`",
+                    "set `LifecycleCallSpec::state_slot` to a valid index in `0..state_slots.len()`",
+                ])
+                .with_blind_spot(UNSUPPORTED_BLIND_SPOT),
+            );
+        }
+        for &sched_idx in &lc.scheduled_action_indices {
+            if sched_idx >= harness.scheduled_actions.len() {
+                diags.push(
+                    Diagnostic::new(
+                        E_CODEGEN_UNSUPPORTED,
+                        step_proc.span.clone(),
+                        format!(
+                            "Reactor `{reactor}` lifecycle procedure `{}` references out-of-bounds scheduled action index `{sched_idx}` (`scheduled_actions.len() == {}`).",
+                            lc.proc_name,
+                            harness.scheduled_actions.len()
+                        ),
+                    )
+                    .with_repairs([
+                        "Build `ReactorHarnessSpec` from a verified `StepTagAbi`",
+                        "ensure every `scheduled_action_indices` entry is `< scheduled_actions.len()`",
+                    ])
+                    .with_blind_spot(UNSUPPORTED_BLIND_SPOT),
+                );
+            }
+        }
+        for &(_, opt_root) in &lc.effect_out_types {
+            if let Some(root_idx) = opt_root {
+                if root_idx >= harness.root_outputs.len() {
+                    diags.push(
+                        Diagnostic::new(
+                            E_CODEGEN_UNSUPPORTED,
+                            step_proc.span.clone(),
+                            format!(
+                                "Reactor `{reactor}` lifecycle procedure `{}` references out-of-bounds root output index `{root_idx}` (`root_outputs.len() == {}`).",
+                                lc.proc_name,
+                                harness.root_outputs.len()
+                            ),
+                        )
+                        .with_repairs([
+                            "Build `ReactorHarnessSpec` from a verified `StepTagAbi`",
+                            "ensure every `effect_out_types` root output index is `< root_outputs.len()`",
+                        ])
+                        .with_blind_spot(UNSUPPORTED_BLIND_SPOT),
+                    );
+                }
+            }
         }
     }
 
@@ -509,6 +588,7 @@ fn emit_proc_entry_main(
     let fn_name = proc_fn_name(&proc_ir.name);
     let call_expr = format!("{fn_name}({})", arg_vars.join(", "));
     let mut out_vars = Vec::with_capacity(proc_ir.outputs.len());
+    out.push_str("    lam_rt_epoch_pin_begin();\n");
     match proc_ir.outputs.len() {
         0 => {
             let _ = writeln!(out, "    {call_expr};");
@@ -528,6 +608,7 @@ fn emit_proc_entry_main(
             }
         }
     }
+    out.push_str("    lam_rt_epoch_pin_end();\n");
 
     let _ = writeln!(
         out,
@@ -549,6 +630,7 @@ fn emit_proc_entry_main(
     for (var, oreg) in out_vars.iter().zip(proc_ir.outputs.iter()) {
         let _ = writeln!(out, "    {}({var});", drop_fn_name(&oreg.ty));
     }
+    out.push_str("    lam_rt_maybe_trace_epochs();\n");
     out.push_str("    lam_rt_release_frozen();\n");
     out.push_str("    return 0;\n");
     out.push_str("}\n");
@@ -790,6 +872,7 @@ fn emit_reactor_steps_main(
 
         if !harness.constructive_startups.is_empty() {
             out.push_str("        if (lam_is_origin) {\n");
+            out.push_str("            lam_rt_epoch_pin_begin();\n");
             for (lc_idx, lc) in harness.constructive_startups.iter().enumerate() {
                 let lc_proc = module
                     .procs
@@ -798,6 +881,7 @@ fn emit_reactor_steps_main(
                     .expect("validated lifecycle proc");
                 emit_lifecycle_call(lc, lc_proc, lc_idx, harness, out);
             }
+            out.push_str("            lam_rt_epoch_pin_end();\n");
             out.push_str("        }\n");
         }
 
@@ -897,6 +981,7 @@ fn emit_reactor_steps_main(
         let n_out = harness.root_outputs.len();
         let total_out = n_state + n_sched + n_out;
 
+        out.push_str("        lam_rt_epoch_pin_begin();\n");
         match total_out {
             0 => {
                 let _ = writeln!(out, "        {step_call};");
@@ -917,6 +1002,7 @@ fn emit_reactor_steps_main(
                 }
             }
         }
+        out.push_str("        lam_rt_epoch_pin_end();\n");
 
         // Update states from `lam_step_out_0 .. n_state`.
         for idx in 0..n_state {
@@ -996,6 +1082,28 @@ fn emit_reactor_steps_main(
                 "        lam_actq_enqueue_list_{idx}(&lam_actq_{idx}, lam_cur_tag, lam_step_out_{out_idx});"
             );
         }
+
+        // Tag-end epoch `!Bytes` reclamation barrier (`specs/014-c99-epoch-reclamation.md` §3.3).
+        out.push_str("        (void)lam_rt_epoch_begin();\n");
+        for (idx, slot) in harness.state_slots.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "        if (lam_st_init_{idx}) {{ {}(lam_st_{idx}); }}",
+                mark_fn_name(&slot.ty)
+            );
+        }
+        for idx in 0..n_sched {
+            let _ = writeln!(out, "        lam_actq_mark_{idx}(&lam_actq_{idx});");
+        }
+        for (j, port) in harness.root_outputs.iter().enumerate() {
+            let sum_ty = PlainType::sum(PlainType::unit(), port.ty.clone());
+            let _ = writeln!(
+                out,
+                "        {}(lam_last_out_{j});",
+                mark_fn_name(&sum_ty)
+            );
+        }
+        out.push_str("        (void)lam_rt_epoch_reclaim();\n");
 
         out.push_str("        lam_last_tag = lam_cur_tag;\n");
         out.push_str("        lam_has_last_tag = true;\n");
@@ -1089,6 +1197,7 @@ fn emit_reactor_steps_main(
         );
         out.push_str("    }\n");
     }
+    out.push_str("    lam_rt_maybe_trace_epochs();\n");
     out.push_str("    lam_rt_release_frozen();\n");
     out.push_str("    return 0;\n");
     out.push_str("}\n");
@@ -1454,6 +1563,26 @@ fn emit_reactor_action_queues(harness: &ReactorHarnessSpec, out: &mut String) {
             let _ = writeln!(out, "        cur = cur->next;");
             let _ = writeln!(out, "    }}");
             let _ = writeln!(out, "    return acc;");
+        }
+        let _ = writeln!(out, "}}\n");
+
+        // Tag-epoch `!Bytes` root marker over pending `Q_E` payloads (`specs/014` §3.3):
+        let _ = writeln!(
+            out,
+            "static inline void lam_actq_mark_{idx}(const lam_actq_{idx}_t *q) {{"
+        );
+        if is_unit || !type_contains_bytes(&act.payload_ty) {
+            let _ = writeln!(out, "    (void)q;");
+        } else {
+            let _ = writeln!(out, "    const lam_actq_node_{idx}_t *cur = q->head;");
+            let _ = writeln!(out, "    while (cur != NULL) {{");
+            let _ = writeln!(
+                out,
+                "        {}(cur->payload);",
+                mark_fn_name(&act.payload_ty)
+            );
+            let _ = writeln!(out, "        cur = cur->next;");
+            let _ = writeln!(out, "    }}");
         }
         let _ = writeln!(out, "}}\n");
 

@@ -12,22 +12,6 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Ready
 
-### C-038: Implement multi-worker `std::thread::scope` reactor scheduler over 64-bit `γ_N` chain masks
-- **depends_on**: `C-035`
-- **owns**: `crates/laminar-lpvm/`, `crates/laminar-reactor/`, `crates/laminar-pipeline/`
-- **effort**: `standard`
-- **because**: Realizing `C-035` delivers true multi-core deterministic execution of causally independent `γ_N(r)` reactions without `unsafe` Rust or lock-based data races (`docs/roadmap.md` Bridge 1).
-- **postcondition**: `crates/laminar-lpvm/`, `crates/laminar-reactor/`, and `crates/laminar-pipeline/` implement the `C-035` `std::thread::scope` multi-worker tag scheduler over 64-bit `γ_N` chain masks (`M_pending & i_anc == 0`), update `HostRegistry`/`ExecState` for thread-safe parallel reaction execution, and pass automated `1`-vs-`2`/`4`/`8`-worker trace-equivalence tests.
-- **verify**: `cargo test --offline -p laminar-lpvm && cargo test --offline -p laminar-reactor && cargo test --offline -p laminar-pipeline`
-
-### C-039: Implement tag-epoch `!Bytes` slab reclamation in `crates/laminar-codegen/`
-- **depends_on**: `C-036`
-- **owns**: `crates/laminar-codegen/`
-- **effort**: `standard`
-- **because**: Implementing `C-036` discharges `OQ-012-2` so native C99 reactor daemons emitting dynamic `freeze_buf` payloads execute indefinitely with strictly bounded heap usage and zero linear-type refcounting (`docs/roadmap.md` Bridge 2).
-- **postcondition**: `crates/laminar-codegen/` emits `C-036` tag-epoch `!Bytes` slab reclamation (`lam_rt_epoch_reclaim`) retaining persistent `state` and queued `Q_E` payloads while freeing unreachable ephemeral slabs each tag, locked by multi-thousand-step `cc -std=c99 -Wall -Wextra -Werror -pedantic -O2` bounded-memory oracle tests.
-- **verify**: `cargo test --offline -p laminar-codegen`
-
 ### C-040: Wire `laminar run --threads <N>` and C99 epoch-reclamation CLI e2e checks
 - **depends_on**: `C-037`, `C-038`, `C-039`
 - **owns**: `crates/laminar-cli/src/`, `crates/laminar-cli/tests/cli_e2e.rs`
@@ -38,6 +22,8 @@ _Empty (WIP 0/1 — run `./gate --ready` and pull an unblocked card, or dispatch
 
 ## Done
 
+- `C-039`: Implement tag-epoch `!Bytes` slab reclamation (`lam_rt_epoch_reclaim`, `lam_mark_<slug>`, `lam_bytes_compact`, `LAMINAR_TRACE_EPOCHS`, `lam_rt_step_depth` re-entrancy trap, zero GC/refcounting on linear types) in `crates/laminar-codegen/` with multi-thousand-step `cc -std=c99 -Wall -Wextra -Werror -pedantic -O2` bounded-memory oracle tests (`7/7` unit + `19/19` oracle tests, `2026-12-07`).
+- `C-038`: Implement `#![forbid(unsafe_code)]` multi-worker `std::thread::scope` reactor scheduler over stratified 64-bit `γ_N` chain masks (`StratifiedPendingMasks`, `ParallelHostView: Send + Sync`, `ParallelTagPlan`, `E-FFI-NOT-THREAD-SAFE`, `E-FFI-PARALLEL-EFFECT-RACE`, `E-SCHED-INVALID-THREADS`, deterministic `earliest_fault_rank`) across `crates/laminar-lpvm/`, `crates/laminar-reactor/`, and `crates/laminar-pipeline/` (`20/20` lpvm + `32/32` reactor + `29/29` pipeline tests, `2026-12-07`).
 - `C-037`: Create curated runnable `.lam` `examples/` gallery (`examples/buf_frame_codec.lam`, `examples/zip_list_lens.lam`, `examples/bytes_router/` multi-file package, `examples/zeno_retry_reactor.lam`, `examples/strict_i64_kernel.lam`, `examples/README.md`) and automated CLI/`cc -std=c99 -Wall -Wextra -Werror -pedantic` differential test suite in `crates/laminar-cli/tests/examples_gallery.rs` (`6/6` gallery tests, `2026-12-07`).
 - `C-036`: Specify tag-epoch `!Bytes` slab reclamation (`lam_rt_epoch_reclaim`), persistent `state` / queued `Q_E` payload retention, bounded long-running heap counters, and `OQ-009-2` compaction interaction for C99 reactors in `specs/014-c99-epoch-reclamation.md` (`2026-12-07`).
 - `C-035`: Specify multi-worker parallel `std::thread::scope` `ReactorSim` tag execution over 64-bit `γ_N` chain masks (`M_pending & i_anc == 0`), `HostRegistry` `Send + Sync` purity rules, `--threads <N>` CLI semantics, and Banach `1`-vs-`N` trace determinism in `specs/013-parallel-reactor-scheduler.md` (`2026-12-07`).
